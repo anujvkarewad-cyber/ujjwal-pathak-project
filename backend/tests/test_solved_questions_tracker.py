@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta
 
-from db import DASHBOARD_STUDENTS, STUDENT_ACCOUNTS, get_db
+from db import DASHBOARD_STUDENTS, STUDENT_ACCOUNTS, STUDENT_SOLVED_SHEETS, get_db
 from routers import attendance as attendance_lib
 from routers import student_dashboard
 from routers.student_auth import StudentImportItem, upsert_student_account
@@ -95,89 +95,95 @@ def test_canonical_eight_subjects_keep_dt_and_gst_separate():
     assert _resolve_mentor_proof_url("/api/proof-file?fileId=abc123XYZ") == "https://drive.google.com/file/d/abc123XYZ/view"
 
 
-def test_student_write_persists_subject_wise_solved_questions_and_updates_same_day(client, mentor_headers, monkeypatch):
+def test_solved_sheets_are_strictly_separate_from_daily_study_tracker(client, mentor_headers, monkeypatch):
     _seed_cohort()
     monkeypatch.setattr(student_dashboard, "_fetch_tracker_submissions_sync", lambda: [])
     monkeypatch.setattr(student_dashboard, "_fetch_tracker_roster_sync", lambda: [])
     today = datetime.now(IST).date().isoformat()
 
-    student_headers = {
-        "X-Student-Id": "UMP1001",
-        "X-Session-Password": "Pass@1001",
-    }
+    h_1001 = {"X-Student-Id": "UMP1001", "X-Session-Password": "Pass@1001"}
+    h_1002 = {"X-Student-Id": "UMP1002", "X-Session-Password": "Pass@1002"}
 
-    # First submission: DT=10, GST=8
-    res1 = client.post(
+    # UMP1002 submits ONLY Daily Study Tracker (hours) -> must NOT count as Solved Sheets submission!
+    tracker_res = client.post(
         "/api/student-dashboard/write",
-        headers=student_headers,
+        headers=h_1002,
         json={
             "action": "addStudyLog",
             "payload": {
+                "studentId": "UMP1002",
+                "date": today,
+                "hours": 5.5,
+                "subjects": "Costing, Audit",
+                "targetCompleted": "Yes",
+            },
+        },
+    )
+    assert tracker_res.status_code == 200, tracker_res.text
+
+    # UMP1001 submits ONLY Solved Sheets (DT=10, GST=8) -> must NOT add rows to Daily Study Tracker!
+    res1 = client.post(
+        "/api/student-dashboard/write",
+        headers=h_1001,
+        json={
+            "action": "addSolvedQuestions",
+            "payload": {
                 "studentId": "UMP1001",
                 "date": today,
-                "hours": 5.0,
-                "studiedAsPlanned": "Yes",
-                "subjects": "DT, GST",
-                "targetCompleted": "Yes",
-                "tomorrowTarget": "Accounts Ch 3",
-                "proofUrl": "/api/proof-file?fileId=sheetFileOne123",
                 "solvedQuestions": [
-                    {"subject": "DT", "count": 10, "sheetName": "DT Sheet 1"},
+                    {"subject": "DT", "count": 10, "sheetName": "DT Sheet 1", "proofUrl": "/api/proof-file?fileId=sheetFileOne123"},
                     {"subject": "GST", "count": 8, "sheetName": "GST Sheet 1"},
                 ],
             },
         },
     )
     assert res1.status_code == 200, res1.text
-    body1 = res1.json()["result"]
-    assert body1["success"] is True
-    assert body1["totalSolved"] == 18
+    assert res1.json()["result"]["totalSolved"] == 18
 
-    # Second submission same day with updated hours & DT=15 (must NOT double count 10+15=25)
+    # Update DT=15 same day (must merge cleanly, keeping GST=8 -> total 23)
     res2 = client.post(
         "/api/student-dashboard/write",
-        headers=student_headers,
+        headers=h_1001,
         json={
-            "action": "addStudyLog",
+            "action": "addSolvedQuestions",
             "payload": {
                 "studentId": "UMP1001",
                 "date": today,
-                "hours": 6.5,
-                "studiedAsPlanned": "Yes",
-                "subjects": "DT, GST",
-                "targetCompleted": "Yes",
-                "proofUrl": "/api/proof-file?fileId=sheetFileTwo456",
                 "solvedQuestions": [
                     {"subject": "DT", "count": 15, "sheetName": "DT Sheet 1+2", "proofUrl": "/api/proof-file?fileId=dtSpecific789"},
-                    {"subject": "GST", "count": 8, "sheetName": "GST Sheet 1"},
                 ],
             },
         },
     )
     assert res2.status_code == 200, res2.text
+    assert res2.json()["result"]["totalSolved"] == 23
 
-    # Student reads own study log back
-    read_res = client.post(
+    # Verify UMP1001 studyLog (Daily Tracker) is still EMPTY!
+    tracker_read = client.post(
         "/api/student-dashboard/get",
-        headers=student_headers,
+        headers=h_1001,
         json={"action": "getStudyLog", "payload": {"studentId": "UMP1001"}},
     )
-    assert read_res.status_code == 200
-    logs = read_res.json()["result"]
-    assert logs[0]["totalSolved"] == 23
-    assert logs[0]["solvedQuestions"]["DT"]["count"] == 15
+    assert tracker_read.status_code == 200
+    assert tracker_read.json()["result"] == []
 
-    # Leave for UMP1004 today; hours-only log (old APK style) for UMP1002
+    # Verify UMP1001 getSolvedQuestions returns the dedicated Solved Sheets summary
+    sq_read = client.post(
+        "/api/student-dashboard/get",
+        headers=h_1001,
+        json={"action": "getSolvedQuestions", "payload": {"studentId": "UMP1001"}},
+    )
+    assert sq_read.status_code == 200
+    sq_summary = sq_read.json()["result"]
+    assert sq_summary["totalQuestions"] == 23
+    assert sq_summary["bySubject"]["DT"] == 15
+    assert sq_summary["bySubject"]["GST"] == 8
+    assert sq_summary["todaySubmitted"] is True
+    assert set(sq_summary["todaySubjects"]) == {"DT", "GST"}
+
+    # Leave for UMP1004 today
     asyncio.run(
         attendance_lib.request_leave(get_db(), "UMP1004", today, today, "Family function", "student")
-    )
-    asyncio.run(
-        get_db()[DASHBOARD_STUDENTS].insert_one(
-            {
-                "studentId": "UMP1002",
-                "studyLog": [{"date": today, "hours": 4.0, "topic": "Costing", "proof": "https://example.test/cost-proof.pdf"}],
-            }
-        )
     )
 
     # Mentor solved-questions-report (All Subjects)
@@ -187,27 +193,24 @@ def test_student_write_persists_subject_wise_solved_questions_and_updates_same_d
     )
     assert rep.status_code == 200, rep.text
     report = rep.json()
+    assert report["sources"]["separateFromTracker"] is True
     assert report["summary"]["expectedCount"] == 4  # UMP1005 is access-off
-    assert report["summary"]["submittedSolvedCount"] == 1  # UMP1001
-    assert report["summary"]["loggedOnlyCount"] == 1  # UMP1002
+    assert report["summary"]["submittedCount"] == 1  # ONLY UMP1001 (UMP1002 only submitted Daily Tracker!)
+    assert report["summary"]["submittedSolvedCount"] == 1
     assert report["summary"]["excusedCount"] == 1  # UMP1004 on leave
-    assert report["summary"]["notSubmittedCount"] == 1  # UMP1003 missed
+    assert report["summary"]["notSubmittedCount"] == 2  # UMP1002 & UMP1003 missed Solved Sheets
     assert report["summary"]["totalQuestionsSolved"] == 23
 
     by_id = {item["studentId"]: item for item in report["items"]}
     assert by_id["UMP1001"]["status"] == "submitted"
     assert by_id["UMP1001"]["bySubject"]["DT"] == 15
     assert by_id["UMP1001"]["bySubject"]["GST"] == 8
-    assert by_id["UMP1001"]["latestMentorProofUrl"] == "https://drive.google.com/file/d/sheetFileTwo456/view"
-    assert any(
-        s["subject"] == "DT" and s["mentorProofUrl"] == "https://drive.google.com/file/d/dtSpecific789/view"
-        for s in by_id["UMP1001"]["sheets"]
-    )
-    assert by_id["UMP1002"]["status"] == "logged_only"
+    assert by_id["UMP1001"]["latestMentorProofUrl"] == "https://drive.google.com/file/d/dtSpecific789/view"
+    assert by_id["UMP1002"]["status"] == "not_submitted"
     assert by_id["UMP1003"]["status"] == "not_submitted"
     assert by_id["UMP1004"]["status"] == "leave"
 
-    # Subject-specific filter: DT -> excludes Group 2-only UMP1002 so they aren't falsely flagged
+    # Subject-specific filter: DT -> excludes Group 2-only UMP1002
     dt_rep = client.get(
         f"/api/student-dashboard/solved-questions-report?from={today}&to={today}&subject=DT",
         headers=mentor_headers,
@@ -219,6 +222,18 @@ def test_student_write_persists_subject_wise_solved_questions_and_updates_same_d
     assert dt_ids["UMP1003"] == "not_submitted"
     assert dt_ids["UMP1004"] == "leave"
 
+    # Student deletes GST from today -> DT remains
+    del_res = client.post(
+        "/api/student-dashboard/write",
+        headers=h_1001,
+        json={
+            "action": "deleteSolvedQuestions",
+            "payload": {"studentId": "UMP1001", "date": today, "subject": "GST"},
+        },
+    )
+    assert del_res.status_code == 200
+    assert del_res.json()["result"]["summary"]["totalQuestions"] == 15
+
 
 def test_multi_day_aggregation_and_mentor_reminder(client, mentor_headers, monkeypatch):
     _seed_cohort()
@@ -228,28 +243,22 @@ def test_multi_day_aggregation_and_mentor_reminder(client, mentor_headers, monke
     yesterday = today - timedelta(days=1)
 
     async def _seed_two_days():
-        await get_db()[DASHBOARD_STUDENTS].insert_one(
-            {
-                "studentId": "UMP1003",
-                "studyLog": [
-                    {
-                        "date": today.isoformat(),
-                        "hours": 5,
-                        "topic": "DT, Costing",
-                        "proof": "",
-                        "solvedQuestions": {"DT": {"count": 12}, "Costing": {"count": 7}},
-                        "totalSolved": 19,
-                    },
-                    {
-                        "date": yesterday.isoformat(),
-                        "hours": 4,
-                        "topic": "DT, Audit",
-                        "proof": "",
-                        "solvedQuestions": {"DT": {"count": 8}, "Audit": {"count": 5}},
-                        "totalSolved": 13,
-                    },
-                ],
-            }
+        db = get_db()
+        await db[STUDENT_SOLVED_SHEETS].insert_many(
+            [
+                {
+                    "studentId": "UMP1003",
+                    "date": today.isoformat(),
+                    "subjects": {"DT": {"count": 12}, "Costing": {"count": 7}},
+                    "totalSolved": 19,
+                },
+                {
+                    "studentId": "UMP1003",
+                    "date": yesterday.isoformat(),
+                    "subjects": {"DT": {"count": 8}, "Audit": {"count": 5}},
+                    "totalSolved": 13,
+                },
+            ]
         )
 
     asyncio.run(_seed_two_days())
@@ -265,7 +274,6 @@ def test_multi_day_aggregation_and_mentor_reminder(client, mentor_headers, monke
     assert by_id["UMP1003"]["bySubject"]["Audit"] == 5
     assert by_id["UMP1003"]["totalSolved"] == 32
 
-    # Mentor sends reminder to non-submitters (UMP1001, UMP1002, and access-off UMP1005 which must be skipped)
     rem = client.post(
         "/api/student-dashboard/solved-questions-remind",
         headers=mentor_headers,
@@ -281,7 +289,6 @@ def test_multi_day_aggregation_and_mentor_reminder(client, mentor_headers, monke
     assert rem_body["remindedCount"] == 2
     assert set(rem_body["studentIds"]) == {"UMP1001", "UMP1002"}
 
-    # Verify in-app feedback was recorded for UMP1001
     fb_res = client.post(
         "/api/student-dashboard/get",
         headers={"X-Student-Id": "UMP1001", "X-Session-Password": "Pass@1001"},
@@ -291,3 +298,143 @@ def test_multi_day_aggregation_and_mentor_reminder(client, mentor_headers, monke
     feedback_items = fb_res.json()["result"]
     assert len(feedback_items) == 1
     assert "DT" in feedback_items[0]["message"]
+
+
+def test_mentor_chapter_creation_and_per_chapter_submission_tracking(client, mentor_headers, monkeypatch):
+    _seed_cohort()
+    monkeypatch.setattr(student_dashboard, "_fetch_tracker_submissions_sync", lambda: [])
+    monkeypatch.setattr(student_dashboard, "_fetch_tracker_roster_sync", lambda: [])
+    today = datetime.now(IST).date()
+
+    # 1. Mentor creates two DT chapters and one GST chapter (DT & GST strictly separate)
+    res_dt1 = client.post(
+        "/api/student-dashboard/solved-question-chapters",
+        headers=mentor_headers,
+        json={
+            "subject": "DT",
+            "chapterName": "Ch 4: Income under Head PGBP",
+            "batch": "All Batches",
+            "group": "Group 1",
+            "targetQuestions": 25,
+            "dueDate": today.isoformat(),
+        },
+    )
+    assert res_dt1.status_code == 200, res_dt1.text
+    dt_ch1 = res_dt1.json()["chapter"]
+    assert dt_ch1["subject"] == "DT"
+    assert dt_ch1["chapterId"].startswith("SQCH-")
+
+    res_dt2 = client.post(
+        "/api/student-dashboard/solved-question-chapters",
+        headers=mentor_headers,
+        json={
+            "subject": "DT",
+            "chapterName": "Ch 5: Capital Gains",
+            "batch": "All Batches",
+            "group": "Group 1",
+            "targetQuestions": 20,
+        },
+    )
+    assert res_dt2.status_code == 200, res_dt2.text
+    dt_ch2 = res_dt2.json()["chapter"]
+
+    res_gst = client.post(
+        "/api/student-dashboard/solved-question-chapters",
+        headers=mentor_headers,
+        json={
+            "subject": "GST",
+            "chapterName": "Ch 6: Input Tax Credit",
+            "batch": "All Batches",
+            "group": "Group 1",
+            "targetQuestions": 18,
+        },
+    )
+    assert res_gst.status_code == 200, res_gst.text
+    gst_ch = res_gst.json()["chapter"]
+    assert gst_ch["subject"] == "GST"
+
+    # 2. Student UMP1001 (Group 1) fetches getSolvedQuestions and sees all 3 Group 1 chapters pending
+    s1_headers = {"X-Student-Id": "UMP1001", "X-Session-Password": "Pass@1001"}
+    sq_get = client.post(
+        "/api/student-dashboard/get",
+        headers=s1_headers,
+        json={"action": "getSolvedQuestions", "payload": {"studentId": "UMP1001"}},
+    )
+    assert sq_get.status_code == 200
+    assigned = sq_get.json()["result"]["assignedChapters"]
+    assert len(assigned) == 3
+    assert all(ch["submitted"] is False for ch in assigned)
+
+    # Group 2 student UMP1002 does NOT get Group 1 DT/GST chapters assigned
+    s2_headers = {"X-Student-Id": "UMP1002", "X-Session-Password": "Pass@1002"}
+    sq_get_g2 = client.post(
+        "/api/student-dashboard/get",
+        headers=s2_headers,
+        json={"action": "getSolvedQuestions", "payload": {"studentId": "UMP1002"}},
+    )
+    assert sq_get_g2.status_code == 200
+    assert sq_get_g2.json()["result"]["assignedChapters"] == []
+
+    # 3. Student UMP1001 submits BOTH DT Ch 4 and DT Ch 5 on the same day without overwriting
+    sub1 = client.post(
+        "/api/student-dashboard/write",
+        headers=s1_headers,
+        json={
+            "action": "addSolvedQuestions",
+            "payload": {
+                "studentId": "UMP1001",
+                "date": today.isoformat(),
+                "chapterId": dt_ch1["chapterId"],
+                "count": 26,
+                "proofUrl": "https://drive.google.com/file/d/pgbp-sheet/view",
+            },
+        },
+    )
+    assert sub1.status_code == 200, sub1.text
+
+    sub2 = client.post(
+        "/api/student-dashboard/write",
+        headers=s1_headers,
+        json={
+            "action": "addSolvedQuestions",
+            "payload": {
+                "studentId": "UMP1001",
+                "date": today.isoformat(),
+                "chapterId": dt_ch2["chapterId"],
+                "count": 19,
+                "proofUrl": "https://drive.google.com/file/d/cg-sheet/view",
+            },
+        },
+    )
+    assert sub2.status_code == 200, sub2.text
+    s1_summary = sub2.json()["result"]["summary"]
+    assert s1_summary["bySubject"]["DT"] == 45
+    assert s1_summary["chaptersCompleted"] == 2
+    assert s1_summary["chaptersPending"] == 1
+
+    # 4. Mentor queries solved-questions-report for DT Ch 4 -> sees UMP1001 submitted & UMP1003 not_submitted
+    rep_ch1 = client.get(
+        f"/api/student-dashboard/solved-questions-report?from={today.isoformat()}&to={today.isoformat()}&chapterId={dt_ch1['chapterId']}",
+        headers=mentor_headers,
+    )
+    assert rep_ch1.status_code == 200, rep_ch1.text
+    data_ch1 = rep_ch1.json()
+    assert data_ch1["selectedChapter"]["chapterId"] == dt_ch1["chapterId"]
+    assert data_ch1["summary"]["expectedCount"] == 3  # UMP1001 + UMP1004 (Group 1) + UMP1003 (Both Groups)
+    assert data_ch1["summary"]["submittedCount"] == 1
+    assert data_ch1["summary"]["notSubmittedCount"] == 2
+    by_sid = {r["studentId"]: r for r in data_ch1["items"]}
+    assert by_sid["UMP1001"]["status"] == "submitted"
+    assert by_sid["UMP1001"]["totalSolved"] == 26
+    assert by_sid["UMP1003"]["status"] == "not_submitted"
+    assert by_sid["UMP1004"]["status"] == "not_submitted"
+
+    # 5. Mentor deletes GST chapter
+    del_res = client.delete(
+        f"/api/student-dashboard/solved-question-chapters/{gst_ch['chapterId']}",
+        headers=mentor_headers,
+    )
+    assert del_res.status_code == 200
+    list_res = client.get("/api/student-dashboard/solved-question-chapters", headers=mentor_headers)
+    assert len(list_res.json()["chapters"]) == 2
+

@@ -1,41 +1,68 @@
 diff --git a/api.js b/api.js
-index 2c3ab7b..3fd92c3 100644
+index 2c3ab7b..62ed29d 100644
 --- a/api.js
 +++ b/api.js
-@@ -237,9 +237,23 @@ window.UMP_API = {
-   },
- 
-   async addStudyLog(studentId, entry) {
--    if(!entry.proofFile) return callAPI("addStudyLog", {studentId,...entry});
--    const proofUrl=await uploadStudyProof(studentId,entry.proofFile);
--    const {proofFile,...fields}=entry;
-+    let normalizedEntry = entry;
-+    if (Array.isArray(entry.solvedQuestions) && entry.solvedQuestions.some(item => item && item.sheetFile)) {
-+      const uploadedItems = [];
-+      for (const item of entry.solvedQuestions) {
-+        if (item && item.sheetFile) {
-+          const sheetUrl = await uploadStudyProof(studentId, item.sheetFile);
-+          const { sheetFile, ...restItem } = item;
-+          uploadedItems.push({ ...restItem, proofUrl: sheetUrl });
-+        } else {
-+          uploadedItems.push(item);
-+        }
-+      }
-+      normalizedEntry = { ...entry, solvedQuestions: uploadedItems };
-+    }
-+    if(!normalizedEntry.proofFile) return callAPI("addStudyLog", {studentId,...normalizedEntry});
-+    const proofUrl=await uploadStudyProof(studentId,normalizedEntry.proofFile);
-+    const {proofFile,...fields}=normalizedEntry;
+@@ -1,5 +1,5 @@
+ const APPS_SCRIPT_URL = "/api/proxy";
+-const PRIVATE_ACTIONS = new Set(['getStats','getStudyLog','getWeeklyReports','getStudentMentorNotes','getStudentFeedback','getAnnouncements','getLeaderboard','notes.listForStudent','attendance.status','addStudyLog','deleteStudyLog','attendance.markAbsent','attendance.requestLeave','attendance.cancelLeave','feedback.read','saveDeviceToken','messages.thread','messages.send','ai.ask','ai.dailyTarget','ai.evaluate','revision.plan']);
++const PRIVATE_ACTIONS = new Set(['getStats','getStudyLog','getSolvedQuestions','getWeeklyReports','getStudentMentorNotes','getStudentFeedback','getAnnouncements','getLeaderboard','notes.listForStudent','attendance.status','addStudyLog','deleteStudyLog','addSolvedQuestions','deleteSolvedQuestions','attendance.markAbsent','attendance.requestLeave','attendance.cancelLeave','feedback.read','saveDeviceToken','messages.thread','messages.send','ai.ask','ai.dailyTarget','ai.evaluate','revision.plan']);
+ let privateGeneration = 0;
+ const pushRequests = new Map();
+ async function retireWebPush(actor) {
+@@ -243,6 +243,35 @@ window.UMP_API = {
      return callAPI("addStudyLog",{studentId,...fields,proofUrl});
    },
  
++  getSolvedQuestions(studentId) {
++    return callAPI("getSolvedQuestions", { studentId });
++  },
++
++  async addSolvedQuestions(studentId, entry) {
++    const rawItems = Array.isArray(entry?.solvedQuestions) ? entry.solvedQuestions : [];
++    const uploadedItems = [];
++    for (const item of rawItems) {
++      if (!item) continue;
++      if (item.sheetFile) {
++        const sheetUrl = await uploadStudyProof(studentId, item.sheetFile);
++        const { sheetFile, ...restItem } = item;
++        uploadedItems.push({ ...restItem, proofUrl: sheetUrl });
++      } else {
++        uploadedItems.push(item);
++      }
++    }
++    const { solvedQuestions: _ignored, ...restEntry } = entry || {};
++    return callAPI("addSolvedQuestions", {
++      studentId,
++      ...restEntry,
++      solvedQuestions: uploadedItems,
++    });
++  },
++
++  deleteSolvedQuestions(studentId, entry) {
++    return callAPI("deleteSolvedQuestions", { studentId, ...entry });
++  },
++
+   getPrivateProof(value) { return readPrivateStudyProof(value); },
+ 
+   deleteStudyLog(studentId, entry) {
 diff --git a/api/proxy.js b/api/proxy.js
-index e2a6e0f..66db210 100644
+index e2a6e0f..00b8e5b 100644
 --- a/api/proxy.js
 +++ b/api/proxy.js
-@@ -33,6 +33,66 @@ const MONGO_DASHBOARD_ACTIONS = new Set([
+@@ -20,6 +20,7 @@ const MENTOR_API_URL = String(process.env.MENTOR_API_URL || "").replace(/\/$/, "
+ const MONGO_DASHBOARD_ACTIONS = new Set([
+   "getStats",
+   "getStudyLog",
++  "getSolvedQuestions",
+   "getWeeklyReports",
+   "getAnnouncements",
+   "getLeaderboard",
+@@ -31,8 +32,68 @@ const MONGO_DASHBOARD_ACTIONS = new Set([
+ ]);
+ 
  const STUDENT_TOOLS = new Set(["messages.thread", "messages.send", "ai.ask", "ai.dailyTarget", "ai.evaluate", "revision.plan"]);
- const STUDENT_WRITES = new Set(["addStudyLog", "deleteStudyLog", "attendance.markAbsent", "attendance.requestLeave", "attendance.cancelLeave", "feedback.read"]);
+-const STUDENT_WRITES = new Set(["addStudyLog", "deleteStudyLog", "attendance.markAbsent", "attendance.requestLeave", "attendance.cancelLeave", "feedback.read"]);
++const STUDENT_WRITES = new Set(["addStudyLog", "deleteStudyLog", "addSolvedQuestions", "deleteSolvedQuestions", "attendance.markAbsent", "attendance.requestLeave", "attendance.cancelLeave", "feedback.read"]);
  const BLOCKED_MENTOR_WRITES = new Set(["announcements.create", "notes.create", "notes.finalizeUpload", "notes.delete", "students.addNote", "feedback.send"]);
 +const PASSWORD_RECOVERY_ROUTES = {
 +  forgotPassword: "/api/student-auth/forgot-password",
@@ -100,7 +127,47 @@ index e2a6e0f..66db210 100644
  function studentHeaders(req) {
    return {
      "X-Student-Id": String(req.headers?.["x-student-id"] || req.headers?.["X-Student-Id"] || "").trim(),
-@@ -532,52 +592,13 @@ const updateAction = req.body?.action || req.query?.action;
+@@ -83,7 +144,20 @@ async function postAppsScript(url, body) {
+ // Every protected dashboard read reaches the current-account boundary.
+ // No private cache or ID-keyed in-flight sharing, and no legacy read fallback.
+ function emptyReadResult(action) {
+-  return action === "getStats" ? {} : [];
++  if (action === "getStats") return {};
++  if (action === "getSolvedQuestions") {
++    return {
++      entries: [],
++      bySubject: {},
++      todaySubjects: [],
++      todaySubmitted: false,
++      totalQuestions: 0,
++      totalSheets: 0,
++      daysSubmitted: 0,
++      streak: 0,
++    };
++  }
++  return [];
+ }
+ 
+ async function mongoDashboardRead(action, req) {
+@@ -370,13 +444,10 @@ const updateAction = req.body?.action || req.query?.action;
+     }
+     if (MONGO_DASHBOARD_ACTIONS.has(updateAction) || STUDENT_WRITES.has(updateAction) || updateAction === "saveDeviceToken" || STUDENT_TOOLS.has(updateAction)) {
+       res.setHeader("Cache-Control", "no-store");
+-      // Compatibility: installed v1.15.2 (build 46) apps send NO session headers —
+-      // their generic call() predates the header mechanism. Hard-rejecting them
+-      // blanks those students' dashboards ("Student authentication required").
+-      // Until the new session-header APK is rolled out fleet-wide, serve
+-      // headerless calls exactly like the 15-Oct gateway did — forward as-is;
+-      // the backend read/write path performs no header check of its own.
+-      // When every student is on the session-header APK, fail closed here again.
++      const hdrs = studentHeaders(req);
++      if (hdrs["X-Student-Id"] && !hdrs["X-Session-Password"]) {
++        return res.status(401).json({ error: "Student authentication required." });
++      }
+     }
+     if (updateAction === "ai.ask" || updateAction === "ai.dailyTarget" || updateAction === "ai.evaluate" || updateAction === "revision.plan" || updateAction === "messages.thread" || updateAction === "messages.send") {
+       await serveMentorTool(req, res, updateAction);
+@@ -532,52 +603,10 @@ const updateAction = req.body?.action || req.query?.action;
      }
  
      if (updateAction === "validateStudent") return res.status(503).json({ error: "Student lookup verification unavailable." });
@@ -124,7 +191,9 @@ index e2a6e0f..66db210 100644
 -      return res.status(502).json({
 -        error: "Google server busy hai. 15 second wait karke ek baar phir try karo."
 -      });
--    }
++    if (Object.prototype.hasOwnProperty.call(PASSWORD_RECOVERY_ROUTES, updateAction)) {
++      return await servePasswordRecovery(req, res, updateAction);
+     }
 -
 -    if (!response.ok) {
 -      return res.status(502).json({
@@ -139,12 +208,7 @@ index e2a6e0f..66db210 100644
 -      return res.status(502).json({
 -        error: "Apps Script returned a non-JSON response."
 -      });
-+    if (Object.prototype.hasOwnProperty.call(PASSWORD_RECOVERY_ROUTES, updateAction)) {
-+      // Account recovery is handled authoritatively via MENTOR_API_URL
-+      // (/api/student-auth/{forgot-password,verify-otp,reset-password} -> Super 75 Password Reset).
-+      // Never fall through to APPS_SCRIPT_URL, which is scoped to ump-proof-service (uploadProof only).
-+      return await servePasswordRecovery(req, res, updateAction);
-     }
+-    }
 -
 -    if (updateAction === "validateLogin") {
 -      const result = data && data.result;
@@ -160,389 +224,2131 @@ index e2a6e0f..66db210 100644
      return res.status(500).json({
        error: err.message
 diff --git a/app.js b/app.js
-index 0d4a356..7d6f952 100644
+index 0d4a356..d82d0c6 100644
 --- a/app.js
 +++ b/app.js
-@@ -1,4 +1,4 @@
+@@ -1,4 +1,5 @@
 -const APP_VERSION = "2.8.7";
-+const APP_VERSION = "2.8.8";
++const APP_VERSION = "2.9.0";
++const LIVE_QUIZ_ENABLED = false;
  
  (function () {
    "use strict";
-@@ -613,6 +613,11 @@ const APP_VERSION = "2.8.7";
+@@ -53,6 +54,8 @@ const APP_VERSION = "2.8.7";
+       timerId: null,
+       timeLeft: 0,
+     },
++    solvedQuestions: null,
++    solvedSubjectFilter: "All",
+   };
+ 
+   // ✅ FIX: Add request guard flags
+@@ -62,10 +65,12 @@ const APP_VERSION = "2.8.7";
+   const VIEW_TITLES = {
+     dashboard: "Dashboard",
+     tracker: "Daily Study Tracker",
++    solved: "Solved Questions",
+     focus: "Focus Room",
+     tutor: "Tutor & Messages",
+     tests: "Tests",
+     mcq: "Daily & Practice MCQ",
++    livequiz: "Live Quiz",
+     written: "Written Answers",
+     revision: "Revision Planner",
+     performance: "Performance",
+@@ -88,6 +93,14 @@ const APP_VERSION = "2.8.7";
+     const loader = $("#boot-loader");
+     const loginScreen = $("#login-screen");
+ 
++    if (!savedStudent && window.UMP_PREVIEW_DEMO?.studentId && window.UMP_PREVIEW_DEMO?.password) {
++      savedStudent = {
++        studentId: window.UMP_PREVIEW_DEMO.studentId,
++        password: window.UMP_PREVIEW_DEMO.password,
++      };
++      localStorage.setItem("ump_student", JSON.stringify(savedStudent));
++    }
++
+     if (savedStudent?.studentId) localStorage.removeItem(`ump_cache_${savedStudent.studentId}`);
+     if (!savedStudent) {
+       if (loader) loader.hidden = true;
+@@ -198,6 +211,7 @@ const APP_VERSION = "2.8.7";
+     if (typeof window.UMP_PRESERVE_TRACKER_DRAFT === 'function') window.UMP_PRESERVE_TRACKER_DRAFT();
+     state.stats = {}; state.log = []; state.leaderboard = []; state.reports = [];
+     state.announcements = []; state.mentorNotes = []; state.studyNotes = [];
++    state.solvedQuestions = null;
+     state.student = null;
+     currentStudent = null;
+     clearDerivedPrivateUi();
+@@ -265,6 +279,7 @@ const APP_VERSION = "2.8.7";
+     localStorage.removeItem(`ump_cache_${studentId}`);
+     state.stats = {}; state.log = []; state.leaderboard = []; state.reports = [];
+     state.announcements = []; state.mentorNotes = []; state.studyNotes = [];
++    state.solvedQuestions = null;
+     $("#topbar-streak").textContent = "—";
+     const initial = (location.hash || "#dashboard").slice(1);
+     navigate(VIEW_TITLES[initial] ? initial : "dashboard");
+@@ -297,7 +312,7 @@ const APP_VERSION = "2.8.7";
+     if (!active()) return;
+     // === Background non-critical data — also parallel, no artificial delays ===
+     // Use allSettled so one failure doesn't block others
+-    Promise.allSettled([
++    await Promise.allSettled([
+       safeFetch(() => api.getStudyLog(studentId), []).then(v => {
+         if (!active()) return;
+         state.log = v;
+@@ -313,77 +328,45 @@ const APP_VERSION = "2.8.7";
+         state.studyNotes = v;
+         if ((location.hash || "#dashboard").slice(1) === "notes") renderNotes();
+       }),
++      safeFetch(() => api.getSolvedQuestions(studentId), null).then(v => {
++        if (!active()) return;
++        state.solvedQuestions = v;
++        updateHomeSolvedSummary();
++        if ((location.hash || "#dashboard").slice(1) === "solved") renderSolvedQuestions();
++      }),
+       safeFetch(() => api.getMentorFeedback(studentId), []).then(v => {
+         if (!active()) return;
+         if (Array.isArray(v) && v.length > 0) showMentorFeedback(v[0]);
+       })
+-    ]).then(() => {
+-      console.log("✅ Background data loaded (parallel)");
+-    });
++    ]);
++
++    if (!active()) return;
++    console.log("✅ Background data loaded (parallel)");
+ 
+-    // notifications: seed baseline (don't toast for stuff that already existed) + start polling
++    // Seed baseline AFTER all initial data has arrived so existing items never pop up as false-new toasts
+     seedNotifBaseline();
+     checkStreakReminder();
+     initPullToRefresh();
+ 
+-    // --- Robust FCM registration ---
++    // --- Silent FCM token refresh (only if permission was already granted by user) ---
+     (async () => {
+-      if (!window.UMP_PUSH) {
+-        console.warn("[APP] UMP_PUSH not loaded");
+-        return;
+-      }
+-
+-      if (!window.UMP_PUSH.isSupported()) {
+-        console.warn("[APP] Push not supported on this browser/device");
+-        return;
+-      }
+-
++      if (!window.UMP_PUSH || !window.UMP_PUSH.isSupported()) return;
+       const perm = window.UMP_PUSH.getPermissionState();
+-      console.log("[APP] Push permission state:", perm);
+-
+-      if (perm === "denied") {
+-        console.warn("[APP] Push permission previously denied — user needs to enable from browser settings");
+-        if (window.__umpShowPushToast) {
+-          window.__umpShowPushToast(
+-            "🔕 Notifications blocked",
+-            "Enable notifications from browser settings to receive mentor updates."
+-          );
+-        }
+-        return;
+-      }
+-
++      if (perm !== "granted") return;
+       const token = await window.UMP_PUSH.requestAndSaveToken(studentId);
+-      if (token) {
+-        console.log("[APP] Push registered successfully");
+-      } else {
+-        console.warn("[APP] Push registration failed or permission not granted");
+-        if (Notification.permission === "default" && !sessionStorage.getItem("ump_push_prompt_shown")) {
+-          sessionStorage.setItem("ump_push_prompt_shown", "1");
+-          setTimeout(() => {
+-            if (window.__umpShowPushToast) {
+-              window.__umpShowPushToast(
+-                "🔔 Enable notifications",
+-                "Allow notifications to get instant mentor messages and new notes alerts."
+-              );
+-            }
+-          }, 3000);
+-        }
+-      }
+-
++      if (token) console.log("[APP] Push registered silently");
+       setInterval(() => {
+-        window.UMP_PUSH.refreshIfNeeded(studentId);
++        if (window.UMP_PUSH.getPermissionState() === "granted") {
++          window.UMP_PUSH.refreshIfNeeded(studentId);
++        }
+       }, 30 * 60 * 1000);
+     })();
+ 
+     if (!state._notifPollStarted) {
+       state._notifPollStarted = true;
+-      setTimeout(() => {
+-        if (!state.student) return;
+-        checkForNewNotifications();
+-      }, 15000);
+       setInterval(() => {
+         if (!state.student) return;
+-        checkForNewNotifications();
++        checkForNewNotifications(false);
+         checkStreakReminder();
+       }, 90000);
+       setInterval(() => { 
+@@ -502,10 +485,12 @@ const APP_VERSION = "2.8.7";
+       ({
+         dashboard: renderDashboard,
+         tracker: renderTracker,
++        solved: renderSolvedQuestions,
+         focus: renderFocus,
+         tutor: renderTutor,
+         tests: renderTests,
+         mcq: renderMCQ,
++        livequiz: renderLiveQuiz,
+         written: renderWrittenView,
+         revision: renderRevisionView,
+         performance: renderPerformance,
+@@ -613,6 +598,12 @@ const APP_VERSION = "2.8.7";
      $("[data-progressBar]").style.width = pct + "%";
      $("[data-progressPct]").textContent = pct + "% to 1000 hr goal";
  
-+    const dashTrackerBtn = document.getElementById("dashboard-open-tracker-btn");
-+    if (dashTrackerBtn) {
-+      dashTrackerBtn.onclick = openTrackerModal;
++    updateHomeSolvedSummary();
++    const homeSolvedBtn = document.getElementById("home-open-solved-btn");
++    if (homeSolvedBtn) {
++      homeSolvedBtn.addEventListener("click", () => navigate("solved"));
 +    }
 +
      const ctx = document.getElementById("chart-weekly").getContext("2d");
      const labels = lastNDates(7);
      const data = st.last7 || Array(7).fill(0);
-@@ -705,14 +710,24 @@ const APP_VERSION = "2.8.7";
-     $$("[data-k='weekly']").forEach(el => el.textContent = fmt(st.weeklyHours, 1));
+@@ -623,15 +614,15 @@ const APP_VERSION = "2.8.7";
+         datasets: [{
+           label: "Study Hours",
+           data,
+-          borderColor: "#2563EB",
++          borderColor: "#1D4ED8",
+           backgroundColor: (ctx) => {
+             const chart = ctx.chart;
+             const { ctx: c, chartArea } = chart;
+             if (!chartArea) return null;
  
-     const tb = $("#tracker-tbody");
--    tb.innerHTML = state.log.length ? state.log.map((row, idx) => `
-+    tb.innerHTML = state.log.length ? state.log.map((row, idx) => {
-+      const sqEntries = row && row.solvedQuestions && typeof row.solvedQuestions === "object"
-+        ? Object.entries(row.solvedQuestions).filter(([, detail]) => detail && Number(detail.count) >= 0)
-+        : [];
-+      const sqHtml = sqEntries.length
-+        ? `<div class="solved-log-badges">${sqEntries.map(([subj, detail]) =>
-+            `<span class="solved-log-pill">${escapeHtml(subj)}: ${Number(detail.count) || 0} Q${detail.sheetName ? ` · ${escapeHtml(detail.sheetName)}` : ""}</span>`
-+          ).join("")}</div>`
-+        : "";
-+      return `
-       <tr>
-         <td><b>${dayShort(row.date)}</b></td>
--        <td>${escapeHtml(row.topic || "")}</td>
-+        <td>${escapeHtml(row.topic || "")}${sqHtml}</td>
-         <td><b class="mono">${fmt(row.hours, 1)}</b></td>
-         <td>${row.proof && row.proof !== "#" ? `<button type="button" class="btn btn-secondary" data-view-proof="${idx}"><i class="fa-solid fa-arrow-up-right-from-square"></i> View</button>` : "—"}</td>
-         <td><button type="button" class="btn btn-secondary" data-del-log="${idx}" title="Delete this entry" style="padding:4px 10px;font-size:12px;color:#B91C1C">Delete</button></td>
--      </tr>`).join("")
-+      </tr>`;
-+    }).join("")
-       : `<tr><td colspan="5" style="text-align:center;color:var(--muted);padding:30px">No submissions yet — start logging your daily study!</td></tr>`;
+             const gradient = c.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
+-            gradient.addColorStop(0, "rgba(37,99,235,.30)");
+-            gradient.addColorStop(.6, "rgba(139,92,246,.12)");
++            gradient.addColorStop(0, "rgba(29,78,216,.24)");
++            gradient.addColorStop(.6, "rgba(37,99,235,.08)");
+             gradient.addColorStop(1, "rgba(255,255,255,0)");
+             return gradient;
+           },
+@@ -641,7 +632,7 @@ const APP_VERSION = "2.8.7";
+           pointRadius: 5,
+           pointHoverRadius: 8,
+           pointBackgroundColor: "#FFFFFF",
+-          pointBorderColor: "#2563EB",
++          pointBorderColor: "#1D4ED8",
+           pointBorderWidth: 3,
+         }]
+       },
+@@ -776,6 +767,11 @@ const APP_VERSION = "2.8.7";
+       trackerBtn.addEventListener("click", openTrackerModal);
+     }
  
-     $$('[data-view-proof]',tb).forEach(btn=>btn.addEventListener('click',async()=>{
-@@ -2012,8 +2027,94 @@ const APP_VERSION = "2.8.7";
-   const tlReasonGroup = document.getElementById("tl-reason-group");
-   const tlSubjectsGroup = document.getElementById("tl-subjects-group");
-   const tlTargetGroup = document.getElementById("tl-target-group");
-+  const tlSolvedSection = document.getElementById("tl-solved-section");
-+  const tlSolvedRows = document.getElementById("tl-solved-rows");
-+  const CA_SOLVED_SUBJECTS = ["Accounts", "Law", "DT", "GST", "Costing", "Audit", "FM", "SM"];
-+  const solvedDraftState = new Map();
-+
-+  function captureSolvedInputsToMemory() {
-+    if (!tlSolvedRows) return;
-+    tlSolvedRows.querySelectorAll("[data-solved-subject]").forEach((card) => {
-+      const subj = card.getAttribute("data-solved-subject");
-+      const countEl = card.querySelector("[data-solved-count]");
-+      const sheetEl = card.querySelector("[data-solved-sheet]");
-+      const fileEl = card.querySelector("[data-solved-file]");
-+      const prev = solvedDraftState.get(subj) || {};
-+      solvedDraftState.set(subj, {
-+        count: countEl ? countEl.value : "",
-+        sheetName: sheetEl ? sheetEl.value : "",
-+        file: (fileEl && fileEl.files && fileEl.files[0]) || prev.file || null
-+      });
-+    });
-+  }
-+
-+  function syncSolvedQuestionRows() {
-+    if (!tlSolvedSection || !tlSolvedRows) return;
-+    captureSolvedInputsToMemory();
-+    const selectedCa = getCheckboxValues(tlSubjectsGroup).filter((s) => CA_SOLVED_SUBJECTS.includes(s));
-+    if (!selectedCa.length) {
-+      tlSolvedSection.hidden = true;
-+      tlSolvedRows.innerHTML = "";
-+      return;
++    const gotoSolvedBtn = $("#tracker-goto-solved-btn");
++    if (gotoSolvedBtn) {
++      gotoSolvedBtn.addEventListener("click", () => navigate("solved"));
 +    }
-+    tlSolvedSection.hidden = false;
-+    tlSolvedRows.innerHTML = selectedCa.map((subj) => {
-+      const saved = solvedDraftState.get(subj) || { count: "", sheetName: "", file: null };
-+      const groupLabel = ["Accounts", "Law", "DT", "GST"].includes(subj) ? "Group 1" : "Group 2";
-+      const slug = subj.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-+      return `
-+        <div class="solved-subject-card" data-solved-subject="${escapeHtml(subj)}">
-+          <div class="solved-subject-head">
-+            <span>${escapeHtml(subj)}</span>
-+            <span class="solved-subject-tag">${groupLabel}</span>
-+          </div>
-+          <div class="solved-subject-grid">
-+            <input
-+              type="number"
-+              min="0"
-+              max="500"
-+              step="1"
-+              inputmode="numeric"
-+              id="tl-solved-count-${slug}"
-+              data-solved-count="${escapeHtml(subj)}"
-+              class="solved-input"
-+              placeholder="Questions solved *"
-+              value="${escapeHtml(saved.count || "")}"
-+            >
-+            <input
-+              type="text"
-+              maxlength="140"
-+              id="tl-solved-sheet-${slug}"
-+              data-solved-sheet="${escapeHtml(subj)}"
-+              class="solved-input"
-+              placeholder="Sheet / chapter / topic (optional)"
-+              value="${escapeHtml(saved.sheetName || "")}"
-+            >
-+          </div>
-+          <div class="solved-file-row">
-+            <span><i class="fa-solid fa-file-arrow-up"></i> Subject sheet (optional):</span>
-+            <input type="file" data-solved-file="${escapeHtml(subj)}" accept="image/*,.pdf">
-+          </div>
-+        </div>
-+      `;
-+    }).join("");
 +
-+    tlSolvedRows.querySelectorAll("input").forEach((inp) => {
-+      inp.addEventListener("input", () => {
-+        captureSolvedInputsToMemory();
-+        clearModalError(tlError);
-+        clearFieldError();
-+      });
-+      inp.addEventListener("change", () => {
-+        captureSolvedInputsToMemory();
-+        clearModalError(tlError);
-+        clearFieldError();
-+      });
-+    });
-+  }
+     const refreshBtn = $("#refresh-tracker-btn");
+     if (refreshBtn) {
+       refreshBtn.addEventListener("click", async () => {
+@@ -1850,63 +1846,37 @@ const APP_VERSION = "2.8.7";
+     const old = document.getElementById("mentor-feedback-popup");
+     if (old) old.remove();
  
-   [tlPlannedGroup, tlReasonGroup, tlSubjectsGroup, tlTargetGroup].forEach(wireChipGroup);
-+  tlSubjectsGroup.addEventListener("change", syncSolvedQuestionRows);
+-    if (!document.getElementById("mentor-feedback-style")) {
+-      const style = document.createElement("style");
+-      style.id = "mentor-feedback-style";
+-      style.textContent = `
+-        #mentor-feedback-popup .mentor-overlay {
+-          position: fixed; inset: 0; z-index: 99999;
+-          background: rgba(15, 23, 42, 0.55);
+-          display: flex; align-items: center; justify-content: center;
+-          padding: 16px;
+-        }
+-        #mentor-feedback-popup .mentor-popup {
+-          background: #fff; border-radius: 16px; padding: 28px;
+-          max-width: 420px; width: 100%;
+-          box-shadow: 0 20px 60px rgba(0,0,0,0.25);
+-          font-family: 'Plus Jakarta Sans', sans-serif;
+-        }
+-        #mentor-feedback-popup h2 { margin: 0 0 12px; font-size: 20px; }
+-        #mentor-feedback-popup .mentor-meta { color: #64748B; font-size: 13px; margin-bottom: 14px; }
+-        #mentor-feedback-popup .mentor-message {
+-          background: #F8FAFC; border-radius: 10px; padding: 14px;
+-          margin-bottom: 20px; line-height: 1.5; color: #1E293B;
+-        }
+-        #mentor-feedback-popup #mentor-ok-btn {
+-          background: #2563EB; color: #fff; border: none;
+-          padding: 10px 22px; border-radius: 8px; font-weight: 600;
+-          cursor: pointer; width: 100%;
+-        }
+-      `;
+-      document.head.appendChild(style);
+-    }
+-
+     const popup = document.createElement("div");
+     popup.id = "mentor-feedback-popup";
++    popup.className = "mentor-feedback-card";
+     popup.innerHTML = `
+-      <div class="mentor-overlay">
+-        <div class="mentor-popup">
+-          <h2>📩 Message from Mentor</h2>
+-          <div class="mentor-meta">
+-            <b>${escapeHtml(feedback.mentor)}</b><br>
+-            ${escapeHtml(feedback.date)} ${escapeHtml(feedback.time)}
+-          </div>
+-          <div class="mentor-message">${escapeHtml(feedback.message)}</div>
+-          <button id="mentor-ok-btn">Got It</button>
+-        </div>
++      <div class="mentor-fb-head">
++        <div class="mentor-fb-badge"><i class="fa-solid fa-envelope-open-text"></i> Mentor Note</div>
++        <button type="button" class="mentor-fb-close" id="mentor-close-btn" title="Dismiss"><i class="fa-solid fa-xmark"></i></button>
++      </div>
++      <div class="mentor-fb-meta">
++        <b>${escapeHtml(feedback.mentor || "Mentor")}</b>
++        <span>${escapeHtml(feedback.date || "")} ${escapeHtml(feedback.time || "")}</span>
++      </div>
++      <div class="mentor-fb-msg">${escapeHtml(feedback.message)}</div>
++      <div class="mentor-fb-foot">
++        <button type="button" id="mentor-ok-btn" class="btn-primary sm">Mark as Read</button>
+       </div>
+     `;
  
-   // Hours ke quick chips (½h / 1h / 2h ...) — ek tap me value bhar jati hai.
-   if (tlHoursQuick) {
-@@ -2055,8 +2156,12 @@ const APP_VERSION = "2.8.7";
-     if (!(planned === "Yes" || planned === "Maybe")) {
-       resetChipGroup(tlSubjectsGroup);
-       resetChipGroup(tlTargetGroup);
-+      solvedDraftState.clear();
-+      syncSolvedQuestionRows();
-       tlProofFile.value = "";
-       tlTomorrow.value = "";
-+    } else {
-+      syncSolvedQuestionRows();
-     }
-   });
+     document.body.appendChild(popup);
  
-@@ -2085,6 +2190,8 @@ const APP_VERSION = "2.8.7";
-     resetChipGroup(tlReasonGroup);
-     resetChipGroup(tlSubjectsGroup);
-     resetChipGroup(tlTargetGroup);
-+    solvedDraftState.clear();
-+    syncSolvedQuestionRows();
-     tlReasonOther.hidden = true;
-     tlReasonOther.value = "";
-     tlNoSection.hidden = true;
-@@ -2105,8 +2212,16 @@ const APP_VERSION = "2.8.7";
+-    document.getElementById("mentor-ok-btn").addEventListener("click", async () => {
+-      try {
+-        await api.markMentorFeedbackRead(feedback.id);
+-      } catch (err) {
+-        console.error("Failed to mark feedback read:", err);
++    const dismiss = async (markRead) => {
++      popup.style.opacity = "0";
++      popup.style.transform = "translateY(10px)";
++      if (markRead) {
++        try { await api.markMentorFeedbackRead(feedback.id); } catch (err) { console.error("Failed to mark feedback read:", err); }
        }
-       restoredTrackerProof = draft.file;
-       const planned = getRadioValue('tl-planned');
--      tlNoSection.hidden = planned !== 'No'; tlYesSection.hidden = planned !== 'Yes';
-+      tlNoSection.hidden = planned !== 'No'; tlYesSection.hidden = !(planned === 'Yes' || planned === 'Maybe');
-       tlReasonOther.hidden = getRadioValue('tl-reason') !== 'Other';
-+      syncSolvedQuestionRows();
-+      // Re-apply saved solved-question inputs after rendering dynamic rows
-+      const dynamicFields = [...trackerModal.querySelectorAll('#tl-solved-rows input')];
-+      for (const saved of draft.fields) {
-+        const dyn = dynamicFields.find(item => saved.id && item.id === saved.id);
-+        if (dyn) dyn.value = saved.value;
+-      popup.remove();
+-    });
++      setTimeout(() => popup.remove(), 200);
++    };
++
++    document.getElementById("mentor-ok-btn")?.addEventListener("click", () => dismiss(true));
++    document.getElementById("mentor-close-btn")?.addEventListener("click", () => dismiss(false));
+   }
+ 
+   function renderMentorNotes(notes) {
+@@ -2566,27 +2536,90 @@ const APP_VERSION = "2.8.7";
+     } catch (e) { console.warn("Failed to save cleared notifs:", e); }
+   }
+ 
++  function feedItemKey(item) {
++    const raw = item.raw || null;
++    return raw ? (item.type + ':' + (raw.id || raw.weekOf || raw.title || item.sub)) : (item.type + ':' + item.title);
++  }
++
+   function clearAllNotifications() {
+-    // Persist cleared IDs so they don't come back after refresh/relogin
+     state.notifFeed.forEach(item => {
+-      const key = item.raw ? (item.type + ':' + (item.raw.id || item.raw.weekOf || item.title)) : (item.type + ':' + item.title);
++      const key = feedItemKey(item);
+       if (key) state.notifCleared.add(key);
+     });
+     saveClearedNotifs();
+-    // Also clear feed for current session
+     state.notifFeed = [];
+     state.notifUnread = 0;
+     updateNotifBadge();
+     renderNotifPanel();
+-    if (window.__umpShowPushToast) window.__umpShowPushToast("✅ Cleared", "All notifications cleared. They will not return.");
++    showToast("fa-circle-check", "Notifications cleared", "Your notification tray is clean.", { tone: "success", duration: 2400 });
+   }
+ 
+   function seedNotifBaseline() {
+     loadClearedNotifs();
+-    (state.announcements || []).forEach(a => state.notifSeen.announcements.add(annKey(a)));
+-    (state.mentorNotes || []).forEach(n => state.notifSeen.mentorNotes.add(noteMKey(n)));
+-    (state.studyNotes || []).forEach(n => state.notifSeen.notes.add(noteNKey(n)));
+-    (state.reports || []).forEach(r => state.notifSeen.reports.add(repKey(r)));
++    const initialFeed = [];
++    (state.announcements || []).forEach((a, i) => {
++      const k = annKey(a);
++      state.notifSeen.announcements.add(k);
++      const item = {
++        icon: "fa-bullhorn",
++        title: a.title || "Announcement",
++        sub: (a.message || a.body || "").slice(0, 96),
++        desc: a.message || a.body || "",
++        type: "announcement",
++        ts: Date.now() - (i + 1) * 1800000,
++        raw: a,
++        nav: "#dashboard",
++        unread: false,
++      };
++      if (!state.notifCleared.has("announcement:" + k) && !state.notifCleared.has(feedItemKey(item)) && initialFeed.length < 4) {
++        initialFeed.push(item);
 +      }
-+      captureSolvedInputsToMemory();
-     }
-     trackerModal.hidden = false;
-   }
-@@ -2161,9 +2276,8 @@ const APP_VERSION = "2.8.7";
-     });
++    });
++    (state.mentorNotes || []).forEach((n, i) => {
++      const k = noteMKey(n);
++      state.notifSeen.mentorNotes.add(k);
++      const item = {
++        icon: "fa-comment-dots",
++        title: "Mentor Guidance",
++        sub: (n.note || "").slice(0, 96),
++        desc: n.note || "",
++        type: "mentor",
++        ts: Date.now() - (i + 2) * 3600000,
++        raw: n,
++        nav: "#tutor",
++        unread: false,
++      };
++      if (!state.notifCleared.has("mentor:" + k) && !state.notifCleared.has(feedItemKey(item)) && initialFeed.length < 6) {
++        initialFeed.push(item);
++      }
++    });
++    (state.studyNotes || []).forEach((n) => {
++      state.notifSeen.notes.add(noteNKey(n));
++    });
++    (state.reports || []).forEach((r, i) => {
++      const k = repKey(r);
++      state.notifSeen.reports.add(k);
++      if (i === 0) {
++        const item = {
++          icon: "fa-chart-simple",
++          title: `Weekly Report · ${r.weekOf || "Latest"}`,
++          sub: `${r.weeklyHours ?? 0} hrs logged · ${r.level || "Tracked"}`,
++          desc: `Level: ${r.level || "—"}, Hours: ${r.weeklyHours ?? 0}`,
++          type: "report",
++          ts: Date.now() - 7200000,
++          raw: r,
++          nav: "#reports",
++          unread: false,
++        };
++        if (!state.notifCleared.has("report:" + k) && !state.notifCleared.has(feedItemKey(item))) {
++          initialFeed.push(item);
++        }
++      }
++    });
++    state.notifFeed = initialFeed.slice(0, 8);
++    state.notifUnread = 0;
++    updateNotifBadge();
++    renderNotifPanel();
    }
  
--  function readProofFile() {
-+  function readSelectedProofFile(file) {
-     return new Promise((resolve, reject) => {
--      const file = (tlProofFile.files && tlProofFile.files[0]) || restoredTrackerProof;
-       if (!file) return resolve(null);
- 
-       // Pehle compress karo, size check BAAD me — warna 20 MP ka normal phone
-@@ -2193,6 +2307,11 @@ const APP_VERSION = "2.8.7";
-     });
+   function updateNotifBadge() {
+@@ -2605,18 +2638,11 @@ const APP_VERSION = "2.8.7";
    }
  
-+  function readProofFile() {
-+    const file = (tlProofFile.files && tlProofFile.files[0]) || restoredTrackerProof;
-+    return readSelectedProofFile(file);
+   function pushNotif(icon, title, sub, opts = {}) {
+-    // Suppress duplicates: check feed and cleared set
+-    const raw = opts.raw || null;
+-    const dupKey = raw ? (opts.type + ':' + (raw.id || raw.weekOf || raw.title || sub)) : (opts.type + ':' + title);
+-    const isDup = state.notifFeed.some(i => {
+-      const r = i.raw || null;
+-      const k = r ? (i.type + ':' + (r.id || r.weekOf || r.title || i.sub)) : (i.type + ':' + i.title);
+-      return k === dupKey;
+-    }) || (dupKey ? state.notifCleared.has(dupKey) : false);
+-    if (isDup) {
+-      console.log("🔕 Suppressed duplicate notification:", title);
+-      return;
+-    }
++    const candidate = { type: opts.type || "general", raw: opts.raw || null, title: title || "Notification", sub: sub || "" };
++    const dupKey = feedItemKey(candidate);
++    const isDup = state.notifFeed.some(i => feedItemKey(i) === dupKey) || (dupKey ? state.notifCleared.has(dupKey) : false);
++    if (isDup) return false;
++
+     const item = {
+       icon,
+       title: title || "Notification",
+@@ -2625,13 +2651,30 @@ const APP_VERSION = "2.8.7";
+       type: opts.type || "general",
+       ts: Date.now(),
+       raw: opts.raw || null,
+-      nav: opts.nav || null
++      nav: opts.nav || null,
++      unread: true,
+     };
+     state.notifFeed.unshift(item);
+     state.notifFeed = state.notifFeed.slice(0, 30);
+     state.notifUnread++;
+     updateNotifBadge();
+-    showToast(icon, title, sub, opts);
++    if (!opts.silentToast) {
++      showToast(icon, title, sub, opts);
++    }
++    return true;
 +  }
 +
-   // 8 Oct (raat): #tl-error / #fp-error par class "login-error" lagi hai aur
-   // CSS me .login-error{display:none} hai — sirf `hidden=false` karne se text
-   // DIKHTA HI NAHI tha. Student ko lagta tha "submit button kaam nahi kar raha".
-@@ -2269,6 +2388,7 @@ const APP_VERSION = "2.8.7";
-     let targetDone = "";
-     let tomorrowTarget = "";
-     let proofFile = null;
-+    let rawSolvedList = [];
- 
-     if (planned === "No") {
-       const reasonChoice = getRadioValue("tl-reason");
-@@ -2292,13 +2412,55 @@ const APP_VERSION = "2.8.7";
-         highlightFieldError(tlSubjectsGroup);
-         return;
-       }
++  function inferToastTone(icon, title, explicitTone) {
++    if (explicitTone) return explicitTone;
++    const t = String(title || "");
++    if (icon === "fa-circle-check" || /^✅|saved|enabled|cleared|refreshed|submitted/i.test(t)) return "success";
++    if (icon === "fa-circle-exclamation" || /^❌|failed|error|blocked|could not/i.test(t)) return "error";
++    if (icon === "fa-fire" || /streak|due|pending/i.test(t)) return "warning";
++    return "info";
++  }
 +
-+      if (typeof captureSolvedInputsToMemory === "function") captureSolvedInputsToMemory();
-+      const solvedSubjectsCatalog = typeof CA_SOLVED_SUBJECTS !== "undefined"
-+        ? CA_SOLVED_SUBJECTS
-+        : ["Accounts", "Law", "DT", "GST", "Costing", "Audit", "FM", "SM"];
-+      const hasSolvedDom = typeof tlSolvedRows !== "undefined" && Boolean(tlSolvedRows);
-+      const selectedCaSubjects = hasSolvedDom
-+        ? subjectList.filter((s) => solvedSubjectsCatalog.includes(s))
-+        : [];
-+      for (const subj of selectedCaSubjects) {
-+        const saved = (typeof solvedDraftState !== "undefined" && solvedDraftState.get(subj)) || {};
-+        const countEl = tlSolvedRows.querySelector(`[data-solved-count="${subj}"]`);
-+        const countStr = String(
-+          countEl && countEl.value != null ? countEl.value : (saved.count == null ? "" : saved.count)
-+        ).trim();
-+        const sectionEl = typeof tlSolvedSection !== "undefined" ? tlSolvedSection : tlSubjectsGroup;
-+        if (countStr === "" || !/^\d+$/.test(countStr)) {
-+          setModalError(tlError, `Enter how many questions you solved today in ${subj} (enter 0 if theory/reading only).`);
-+          highlightFieldError(countEl || sectionEl);
-+          if (countEl && countEl.focus) countEl.focus();
-+          return;
-+        }
-+        const parsedCount = Number(countStr);
-+        if (!Number.isInteger(parsedCount) || parsedCount < 0 || parsedCount > 500) {
-+          setModalError(tlError, `Questions solved for ${subj} must be between 0 and 500.`);
-+          highlightFieldError(countEl || sectionEl);
-+          if (countEl && countEl.focus) countEl.focus();
-+          return;
-+        }
-+        const sheetEl = tlSolvedRows.querySelector(`[data-solved-sheet="${subj}"]`);
-+        const fileEl = tlSolvedRows.querySelector(`[data-solved-file="${subj}"]`);
-+        rawSolvedList.push({
-+          subject: subj,
-+          count: parsedCount,
-+          sheetName: String((sheetEl && sheetEl.value) || saved.sheetName || "").trim(),
-+          rawFile: (fileEl && fileEl.files && fileEl.files[0]) || saved.file || null
++  function cleanToastTitle(title) {
++    return String(title || "").replace(/^(?:✅|❌|🔔|🔕|📩|🚀)\s*/u, "").trim() || "Update";
+   }
+ 
+   function showToast(icon, title, sub, opts = {}) {
+@@ -2640,45 +2683,77 @@ const APP_VERSION = "2.8.7";
+       stack = document.createElement("div");
+       stack.id = "notif-toast-stack";
+       stack.className = "notif-toast-stack";
++      stack.setAttribute("role", "status");
++      stack.setAttribute("aria-live", "polite");
+       document.body.appendChild(stack);
+     }
++
++    // Keep at most ONE calm, non-intrusive toast visible on screen at any time
++    Array.from(stack.children).forEach((prev) => prev.remove());
++
++    const tone = inferToastTone(icon, title, opts.tone);
++    const resolvedIcon =
++      tone === "success" && icon === "fa-bell" ? "fa-circle-check" :
++      tone === "error" && icon === "fa-bell" ? "fa-circle-exclamation" :
++      (icon || "fa-bell");
++    const cleanTitle = cleanToastTitle(title);
++    const cleanSub = String(sub || "").replace(/\s+/g, " ").trim().slice(0, 92);
++    const duration = Math.max(2200, Math.min(Number(opts.duration) || 3400, 5000));
++
+     const el = document.createElement("div");
+-    el.className = "notif-toast";
+-    const fullDesc = opts.desc && opts.desc !== sub ? `<div class="notif-toast-desc">${escapeHtml(opts.desc.slice(0,180))}</div>` : "";
++    el.className = `notif-toast tone-${tone}`;
++    el.style.setProperty("--toast-ms", `${duration}ms`);
+     el.innerHTML = `
+-      <div class="notif-toast-icon"><i class="fa-solid ${icon}"></i></div>
+-      <div style="flex:1;min-width:0">
+-        <div class="notif-toast-title">${escapeHtml(title)}</div>
+-        <div class="notif-toast-sub">${escapeHtml((sub || "").slice(0,120))}</div>
+-        ${fullDesc}
++      <div class="notif-toast-icon"><i class="fa-solid ${escapeHtml(resolvedIcon)}"></i></div>
++      <div class="notif-toast-body">
++        <div class="notif-toast-title">${escapeHtml(cleanTitle)}</div>
++        ${cleanSub ? `<div class="notif-toast-sub">${escapeHtml(cleanSub)}</div>` : ""}
+       </div>
+-      <button class="notif-toast-close" style="background:none;border:none;color:#94A3B8;cursor:pointer;margin-left:8px"><i class="fa-solid fa-xmark"></i></button>
++      <button type="button" class="notif-toast-close" aria-label="Dismiss notification"><i class="fa-solid fa-xmark"></i></button>
++      <span class="notif-toast-bar"></span>
+     `;
+-    if (opts.nav) {
+-      el.style.cursor = "pointer";
++
++    const dismiss = () => {
++      if (!el.parentNode || el.dataset.closing) return;
++      el.dataset.closing = "1";
++      el.classList.add("is-leaving");
++      setTimeout(() => el.remove(), 200);
++    };
++
++    if (opts.onClick || opts.nav) {
++      el.classList.add("is-clickable");
+       el.addEventListener("click", (e) => {
+-        if (!e.target.closest(".notif-toast-close")) {
++        if (e.target.closest(".notif-toast-close")) return;
++        if (typeof opts.onClick === "function") {
++          opts.onClick();
++        } else if (opts.nav) {
+           if (opts.nav.startsWith("#")) location.hash = opts.nav;
+           else navigate(opts.nav);
+-          el.remove();
+         }
++        dismiss();
+       });
+     }
+-    el.querySelector(".notif-toast-close").addEventListener("click", () => {
+-      el.style.opacity = "0";
+-      setTimeout(() => el.remove(), 300);
++
++    el.querySelector(".notif-toast-close")?.addEventListener("click", (e) => {
++      e.stopPropagation();
++      dismiss();
+     });
++
++    let timer = setTimeout(dismiss, duration);
++    el.addEventListener("mouseenter", () => {
++      clearTimeout(timer);
++      el.classList.add("is-paused");
++    });
++    el.addEventListener("mouseleave", () => {
++      el.classList.remove("is-paused");
++      timer = setTimeout(dismiss, 1600);
++    });
++
+     stack.appendChild(el);
+-    setTimeout(() => {
+-      if (!el.parentNode) return;
+-      el.style.transition = "opacity .3s ease, transform .3s ease";
+-      el.style.opacity = "0";
+-      el.style.transform = "translateX(30px)";
+-      setTimeout(() => el.remove(), 300);
+-    }, 6000);
+   }
+ 
+-  window.__umpShowPushToast = (title, body, nav) => showToast("fa-bell", title, body, { desc: body, nav: nav || null });
++  window.__umpShowPushToast = (title, body, nav) =>
++    showToast("fa-bell", title, body, { nav: nav || null });
+ 
+   async function safeFetch(fn, fallback) {
+     try {
+@@ -2710,19 +2785,18 @@ const APP_VERSION = "2.8.7";
+         safeFetch(() => api.getWeeklyReports(state.student.studentId), state.reports)
+       ]);
+       if (!active()) return 0;
+-      let newCount = 0;
++      const queuedNew = [];
+       (announcements || []).forEach(a => {
+         const k = annKey(a);
+         const clearedKey = 'announcement:' + k;
+-        if (state.notifCleared.has(clearedKey)) return; // Suppress cleared notifications
++        if (state.notifCleared.has(clearedKey)) return;
+         if (!state.notifSeen.announcements.has(k)) {
+           state.notifSeen.announcements.add(k);
+-          newCount++;
+-          pushNotif("fa-bullhorn", a.title || "New announcement", (a.message||"").slice(0,100) || a.title || "", {
+-            desc: a.message || a.body || "",
+-            type: "announcement",
+-            raw: a,
+-            nav: "#dashboard"
++          queuedNew.push({
++            icon: "fa-bullhorn",
++            title: a.title || "New announcement",
++            sub: (a.message || a.body || "").slice(0, 96) || a.title || "",
++            opts: { desc: a.message || a.body || "", type: "announcement", raw: a, nav: "#dashboard", silentToast: true }
+           });
+         }
+       });
+@@ -2732,12 +2806,11 @@ const APP_VERSION = "2.8.7";
+         if (state.notifCleared.has(clearedKey)) return;
+         if (!state.notifSeen.mentorNotes.has(k)) {
+           state.notifSeen.mentorNotes.add(k);
+-          newCount++;
+-          pushNotif("fa-comment-dots", "New mentor note", (n.note || "").slice(0, 100), {
+-            desc: n.note || "",
+-            type: "mentor",
+-            raw: n,
+-            nav: "#dashboard"
++          queuedNew.push({
++            icon: "fa-comment-dots",
++            title: "New mentor note",
++            sub: (n.note || "").slice(0, 96),
++            opts: { desc: n.note || "", type: "mentor", raw: n, nav: "#tutor", silentToast: true }
+           });
+         }
+       });
+@@ -2747,12 +2820,11 @@ const APP_VERSION = "2.8.7";
+         if (state.notifCleared.has(clearedKey)) return;
+         if (!state.notifSeen.notes.has(k)) {
+           state.notifSeen.notes.add(k);
+-          newCount++;
+-          pushNotif("fa-file-pdf", "New study material", n.title || "", {
+-            desc: `${n.subject || ""} ${n.category || ""} - ${n.title || ""} ${n.description || ""}`.trim(),
+-            type: "notes",
+-            raw: n,
+-            nav: "#notes"
++          queuedNew.push({
++            icon: "fa-file-pdf",
++            title: "New study material",
++            sub: n.title || "",
++            opts: { desc: `${n.subject || ""} ${n.category || ""} - ${n.title || ""}`.trim(), type: "notes", raw: n, nav: "#notes", silentToast: true }
+           });
+         }
+       });
+@@ -2762,15 +2834,37 @@ const APP_VERSION = "2.8.7";
+         if (state.notifCleared.has(clearedKey)) return;
+         if (!state.notifSeen.reports.has(k)) {
+           state.notifSeen.reports.add(k);
+-          newCount++;
+-          pushNotif("fa-envelope-open-text", "Weekly report ready", r.weekOf || "", {
+-            desc: `Level: ${r.level || ""}, Hours: ${r.weeklyHours || ""}, Rank: ${r.rank || ""}`,
+-            type: "report",
+-            raw: r,
+-            nav: "#reports"
++          queuedNew.push({
++            icon: "fa-chart-simple",
++            title: "Weekly report ready",
++            sub: r.weekOf || "",
++            opts: { desc: `Level: ${r.level || ""}, Hours: ${r.weeklyHours || ""}`, type: "report", raw: r, nav: "#reports", silentToast: true }
+           });
+         }
+       });
++
++      let newCount = 0;
++      queuedNew.forEach((entry) => {
++        if (pushNotif(entry.icon, entry.title, entry.sub, entry.opts)) newCount++;
++      });
++
++      // Show at most ONE calm toast even if multiple items arrived together
++      if (newCount === 1) {
++        const first = queuedNew[0];
++        showToast(first.icon, first.title, first.sub, { nav: first.opts.nav });
++      } else if (newCount > 1) {
++        showToast("fa-bell", `${newCount} new updates`, "Tap to open your notification tray.", {
++          onClick: () => {
++            if (notifPanel) {
++              notifPanel.hidden = false;
++              renderNotifPanel();
++              state.notifUnread = 0;
++              updateNotifBadge();
++            }
++          }
 +        });
 +      }
 +
-       if (!targetDone) {
-         setModalError(tlError, "Please select whether you completed today's target.");
-         highlightFieldError(tlTargetGroup);
-         return;
-       }
--      if (!tlProofFile.files.length) {
--        setModalError(tlError, "Please attach today's study proof.");
-+      const hasRestoredProof = typeof restoredTrackerProof !== "undefined" && Boolean(restoredTrackerProof);
-+      const hasMainProof = Boolean((tlProofFile.files && tlProofFile.files.length) || hasRestoredProof);
-+      const hasAnySubjectSheet = rawSolvedList.some((item) => Boolean(item.rawFile));
-+      if (!hasMainProof && !hasAnySubjectSheet) {
-+        setModalError(tlError, "Please attach today's solved sheet / study proof (photo or PDF).");
-         highlightFieldError(tlProofFile);
-         return;
-       }
-@@ -2320,8 +2482,21 @@ const APP_VERSION = "2.8.7";
+       state.announcements = announcements;
+       state.mentorNotes = mentorNotes;
+       state.studyNotes = studyNotes;
+@@ -2826,41 +2920,90 @@ const APP_VERSION = "2.8.7";
+     if (localStorage.getItem(storageKey)) return;
+     if (isToday(state.stats.lastSubmission)) return;
+     localStorage.setItem(storageKey, "1");
++    // Place quietly in the Notification Bell without throwing an intrusive popup over the screen
+     pushNotif(
+       "fa-fire",
+-      "Your streak may break tonight",
+-      "You have not logged study hours today. Open Daily Study Tracker and add today's entry.",
+-      { desc: "Maintain your daily streak by logging study hours before midnight.", type: "streak", nav: "#tracker" }
++      "Log today's study hours",
++      "Keep your daily streak going before midnight.",
++      { desc: "Open Daily Study Tracker to log today's progress.", type: "streak", nav: "#tracker", silentToast: true }
+     );
+   }
  
-     try {
-       proofFile = planned === "No" ? null : await readProofFile();
-+      const solvedQuestions = [];
-+      for (const item of rawSolvedList) {
-+        const sheetFile = item.rawFile && typeof readSelectedProofFile === "function"
-+          ? await readSelectedProofFile(item.rawFile)
-+          : null;
-+        const entryItem = {
-+          subject: item.subject,
-+          count: item.count
-+        };
-+        if (item.sheetName) entryItem.sheetName = item.sheetName;
-+        if (sheetFile) entryItem.sheetFile = sheetFile;
-+        solvedQuestions.push(entryItem);
-+      }
- 
--      const result = await api.addStudyLog(studentId, {
-+      const payloadToSave = {
-         date,
-         hours,
-         studiedAsPlanned: planned,
-@@ -2331,7 +2506,12 @@ const APP_VERSION = "2.8.7";
-         tomorrowTarget,
-         mentorSupport,
-         proofFile
--      });
+   function renderNotifPanel() {
+     if (!notifPanelList) return;
+-    // Filter out cleared notifications (persistent across relogin/refresh)
+-    const visibleFeed = state.notifFeed.filter(item => {
+-      const raw = item.raw || null;
+-      const key = raw ? (item.type + ':' + (raw.id || raw.weekOf || raw.title || item.sub)) : (item.type + ':' + item.title);
+-      return !state.notifCleared.has(key);
+-    });
+-    if (!visibleFeed.length) {
+-      notifPanelList.innerHTML = `<div class="notif-empty">No notifications yet.<br><small style="color:#94A3B8">Pull down to refresh ↕️</small></div>`;
+-      return;
+-    }
+-    notifPanelList.innerHTML = visibleFeed.map((n, idx) => `
+-      <div class="notif-item ${n.type ? 'notif-type-'+n.type : ''}" data-idx="${idx}" data-nav="${n.nav || ''}" style="cursor:${n.nav ? 'pointer' : 'default'}">
+-        <div class="notif-item-icon"><i class="fa-solid ${n.icon}"></i></div>
+-        <div style="flex:1;min-width:0">
+-          <div class="notif-item-title" style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+-            <span style="flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(n.title)}</span>
+-            <span style="font-size:10px;color:#94A3B8;white-space:nowrap">${timeAgo(n.ts)}</span>
++    const visibleFeed = state.notifFeed.filter(item => !state.notifCleared.has(feedItemKey(item)));
++
++    const canOfferPush =
++      window.UMP_PUSH &&
++      typeof window.UMP_PUSH.isSupported === "function" &&
++      window.UMP_PUSH.isSupported() &&
++      window.UMP_PUSH.getPermissionState() === "default";
++
++    const pushOptInHtml = canOfferPush
++      ? `
++        <div class="notif-push-optin" id="notif-push-optin">
++          <div class="notif-push-optin-copy">
++            <i class="fa-regular fa-bell"></i>
++            <span>Get instant mentor alerts</span>
+           </div>
+-          <div class="notif-item-sub" style="margin-top:2px">${escapeHtml(n.sub || "")}</div>
+-          ${n.desc && n.desc !== n.sub ? `<div class="notif-item-desc" style="margin-top:6px;font-size:12px;color:#475569;line-height:1.4;background:#F8FAFC;padding:6px 8px;border-radius:6px;white-space:normal;word-break:break-word">${escapeHtml(n.desc.slice(0,200))}${n.desc.length>200?'...':''}</div>` : ""}
+-          ${n.type ? `<span style="display:inline-block;margin-top:6px;font-size:10px;padding:2px 6px;border-radius:10px;background:#EEF2FF;color:#4F46E5;text-transform:uppercase">${escapeHtml(n.type)}</span>` : ""}
++          <button type="button" class="notif-push-optin-btn" id="notif-push-enable-btn">Enable</button>
+         </div>
+-      </div>
+-    `).join("");
+-    notifPanelList.querySelectorAll("[data-nav]").forEach(el => {
++      `
++      : "";
++
++    if (!visibleFeed.length) {
++      notifPanelList.innerHTML = `
++        ${pushOptInHtml}
++        <div class="notif-empty">
++          <div class="notif-empty-icon"><i class="fa-regular fa-bell-slash"></i></div>
++          <div class="notif-empty-title">You're all caught up</div>
++          <div class="notif-empty-sub">Mentor updates, chapters and weekly reports appear here.</div>
++        </div>
++      `;
++    } else {
++      const typeLabels = {
++        announcement: "Announcement",
++        mentor: "Mentor",
++        notes: "Notes",
++        report: "Report",
++        streak: "Reminder",
++        general: "Update"
 +      };
-+      if (solvedQuestions.length) {
-+        payloadToSave.solvedQuestions = solvedQuestions;
++      notifPanelList.innerHTML =
++        pushOptInHtml +
++        visibleFeed.map((n, idx) => `
++          <div class="notif-item ${n.unread ? "is-unread" : ""}" data-idx="${idx}" data-nav="${escapeHtml(n.nav || "")}">
++            <div class="notif-item-icon type-${escapeHtml(n.type || "general")}">
++              <i class="fa-solid ${escapeHtml(n.icon || "fa-bell")}"></i>
++            </div>
++            <div class="notif-item-content">
++              <div class="notif-item-top">
++                <span class="notif-item-title">${escapeHtml(n.title)}</span>
++                <span class="notif-item-time">${timeAgo(n.ts)}</span>
++              </div>
++              ${n.sub ? `<div class="notif-item-sub">${escapeHtml(n.sub)}</div>` : ""}
++              <span class="notif-item-tag">${escapeHtml(typeLabels[n.type] || n.type || "Update")}</span>
++            </div>
++          </div>
++        `).join("");
++    }
++
++    document.getElementById("notif-push-enable-btn")?.addEventListener("click", async (e) => {
++      e.stopPropagation();
++      const btn = e.currentTarget;
++      btn.disabled = true;
++      btn.textContent = "Enabling…";
++      const sid = state.student?.studentId;
++      const t = sid && window.UMP_PUSH ? await window.UMP_PUSH.requestAndSaveToken(sid, { force: true }) : null;
++      renderNotifPanel();
++      if (t) {
++        showToast("fa-circle-check", "Alerts enabled", "You'll receive mentor updates right away.", { tone: "success" });
++      } else {
++        showToast("fa-circle-exclamation", "Permission not granted", "Enable notifications in browser site settings if needed.", { tone: "error" });
++      }
++    });
++
++    notifPanelList.querySelectorAll(".notif-item[data-nav]").forEach(el => {
+       el.addEventListener("click", () => {
+         const nav = el.getAttribute("data-nav");
+         if (nav) {
+@@ -2879,6 +3022,7 @@ const APP_VERSION = "2.8.7";
+       notifPanel.hidden = !willOpen;
+       if (willOpen) {
+         renderNotifPanel();
++        state.notifFeed.forEach(item => { item.unread = false; });
+         state.notifUnread = 0;
+         updateNotifBadge();
+       }
+@@ -2888,11 +3032,15 @@ const APP_VERSION = "2.8.7";
+     });
+     const panelHead = document.querySelector(".notif-panel-head");
+     if (panelHead && !document.getElementById("notif-refresh-btn")) {
++      panelHead.innerHTML = `<span class="notif-panel-title">Notifications</span><div class="notif-panel-actions"></div>`;
++      const actionsWrap = panelHead.querySelector(".notif-panel-actions");
++
+       const refreshBtn = document.createElement("button");
++      refreshBtn.type = "button";
+       refreshBtn.id = "notif-refresh-btn";
++      refreshBtn.className = "notif-head-btn";
+       refreshBtn.innerHTML = '<i class="fa-solid fa-rotate"></i>';
+-      refreshBtn.title = "Refresh notifications";
+-      refreshBtn.style.cssText = "background:none;border:none;cursor:pointer;color:#64748B;padding:4px 8px;border-radius:6px;margin-left:auto";
++      refreshBtn.title = "Check for updates";
+       refreshBtn.addEventListener("click", async (e) => {
+         e.stopPropagation();
+         refreshBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i>';
+@@ -2902,24 +3050,19 @@ const APP_VERSION = "2.8.7";
+         refreshBtn.innerHTML = '<i class="fa-solid fa-rotate"></i>';
+         refreshBtn.disabled = false;
+       });
+-      panelHead.style.display = "flex";
+-      panelHead.style.alignItems = "center";
+-      panelHead.style.justifyContent = "space-between";
+-      panelHead.appendChild(refreshBtn);
++      actionsWrap.appendChild(refreshBtn);
+ 
+-      // ✅ Persistent Clear All notifications button
+       const clearBtn = document.createElement("button");
++      clearBtn.type = "button";
+       clearBtn.id = "notif-clear-all-btn";
+-      clearBtn.innerHTML = '<i class="fa-solid fa-trash-can"></i> Clear All';
+-      clearBtn.title = "Clear all notifications permanently";
+-      clearBtn.style.cssText = "background:none;border:none;cursor:pointer;color:#EF4444;padding:4px 10px;border-radius:6px;font-size:11px;font-weight:700;margin-left:8px;";
++      clearBtn.className = "notif-head-clear";
++      clearBtn.textContent = "Clear";
++      clearBtn.title = "Clear all notifications";
+       clearBtn.addEventListener("click", (e) => {
+         e.stopPropagation();
+-        if (confirm("Clear all notifications? They will not return after refresh or relogin.")) {
+-          clearAllNotifications();
+-        }
++        clearAllNotifications();
+       });
+-      panelHead.appendChild(clearBtn);
++      actionsWrap.appendChild(clearBtn);
+     }
+   }
+ 
+@@ -2931,41 +3074,30 @@ const APP_VERSION = "2.8.7";
+     const indicator = document.createElement("div");
+     indicator.id = "pull-refresh-indicator";
+     indicator.style.cssText = `
+-      position: fixed; top: 0; left: 0; right: 0; height: 60px;
++      position: fixed; top: 0; left: 0; right: 0; height: 56px;
+       display: flex; align-items: center; justify-content: center;
+-      background: linear-gradient(180deg, rgba(255,255,255,0.95) 0%, rgba(248,250,252,0.9) 100%);
+-      backdrop-filter: blur(8px);
++      background: #FFFFFF;
+       border-bottom: 1px solid #E2E8F0;
+       transform: translateY(-100%);
+       transition: transform 0.25s cubic-bezier(0.4, 0, 0.2, 1);
+       z-index: 9999;
+       font-family: 'Plus Jakarta Sans', sans-serif;
+-      font-size: 14px; color: #475569; gap: 10px;
++      font-size: 13.5px; font-weight: 600; color: #334155; gap: 10px;
+     `;
+     indicator.innerHTML = `
+-      <span id="pull-refresh-icon" style="width:28px;height:28px;display:flex;align-items:center;justify-content:center;border-radius:50%;background:#EEF2FF;color:#4F46E5;transition:transform 0.2s"><i class="fa-solid fa-arrow-down"></i></span>
++      <span id="pull-refresh-icon" style="width:28px;height:28px;display:flex;align-items:center;justify-content:center;border-radius:50%;background:#EFF6FF;color:#1D4ED8;transition:transform 0.2s"><i class="fa-solid fa-arrow-down"></i></span>
+       <span id="pull-refresh-text">Pull to refresh</span>
+     `;
+     document.body.appendChild(indicator);
+-    const style = document.createElement("style");
+-    style.id = "pull-refresh-style";
+-    style.textContent = `
+-      @keyframes pullSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+-      .pull-refreshing #pull-refresh-icon { animation: pullSpin 0.8s linear infinite; background:#2563EB !important; color:#fff !important; }
+-      .notif-item:hover { background:#F8FAFC; }
+-      .notif-item { padding:12px; border-bottom:1px solid #F1F5F9; display:flex; gap:10px; transition:background 0.15s; }
+-      .notif-item:last-child { border-bottom:none; }
+-      .notif-item-icon { width:36px; height:36px; border-radius:10px; background:#EEF2FF; color:#4F46E5; display:flex; align-items:center; justify-content:center; flex-shrink:0; }
+-      .notif-panel { max-height: 70vh; overflow-y:auto; }
+-      .notif-panel-head { padding:12px 16px; font-weight:700; border-bottom:1px solid #F1F5F9; position:sticky; top:0; background:#fff; z-index:1; }
+-      .notif-toast { display:flex; gap:12px; padding:14px 16px; background:#fff; border-radius:12px; box-shadow:0 10px 30px rgba(0,0,0,0.12); border:1px solid #E2E8F0; min-width:300px; max-width:380px; margin-bottom:10px; }
+-      .notif-toast-stack { position:fixed; top:20px; right:20px; z-index:100002; display:flex; flex-direction:column; gap:8px; }
+-      .notif-toast-icon { width:40px;height:40px;border-radius:10px;background:#EEF2FF;color:#4F46E5;display:flex;align-items:center;justify-content:center;flex-shrink:0; }
+-      .notif-toast-title { font-weight:700; font-size:14px; color:#0F172A; }
+-      .notif-toast-sub { font-size:13px; color:#475569; margin-top:2px; }
+-      .notif-toast-desc { font-size:12px; color:#64748B; margin-top:6px; background:#F8FAFC; padding:6px 8px; border-radius:6px; }
+-    `;
+-    document.head.appendChild(style);
++    if (!document.getElementById("pull-refresh-style")) {
++      const style = document.createElement("style");
++      style.id = "pull-refresh-style";
++      style.textContent = `
++        @keyframes pullSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
++        .pull-refreshing #pull-refresh-icon { animation: pullSpin 0.8s linear infinite; background:#1D4ED8 !important; color:#fff !important; }
++      `;
++      document.head.appendChild(style);
++    }
+   }
+ 
+   async function refreshCurrentView() {
+@@ -3182,4 +3314,382 @@ const APP_VERSION = "2.8.7";
+     });
+   });
+ 
++  // ============ LIVE QUIZ (COMING SOON) ============
++  function renderLiveQuiz() {
++    if (LIVE_QUIZ_ENABLED && window.UMP_LIVE_QUIZ && typeof window.UMP_LIVE_QUIZ.mount === "function") {
++      window.UMP_LIVE_QUIZ.mount(document.getElementById("view-container"));
++    }
++  }
++
++  // ============ MENTOR-CHAPTER SOLVED QUESTIONS ============
++  const SOLVED_SUBJECTS = ["Accounts", "Law", "DT", "GST", "Costing", "Audit", "FM", "SM"];
++
++  function updateHomeSolvedSummary() {
++    const el = document.getElementById("home-solved-summary");
++    if (!el) return;
++    const sq = state.solvedQuestions;
++    if (!sq) return;
++    const assigned = Array.isArray(sq.assignedChapters) ? sq.assignedChapters : [];
++    const pending = assigned.filter((c) => !c.submitted).length;
++    const done = assigned.filter((c) => c.submitted).length;
++    if (assigned.length > 0) {
++      el.textContent = `${pending} Pending · ${done} Completed Mentor Chapters · ${sq.totalQuestions || 0} Total Questions Solved`;
++    } else if ((sq.totalQuestions || 0) > 0) {
++      el.textContent = `${sq.totalQuestions} Questions Solved across ${sq.daysSubmitted || 0} days (separate from Daily Study Tracker).`;
++    }
++  }
++
++  function readSolvedProofFile(file) {
++    return new Promise((resolve, reject) => {
++      if (!file) return resolve(null);
++      compressProofImage(file).then((compressed) => {
++        if (compressed) {
++          const base = String(file.name || "sheet").replace(/\.[^.]+$/, "");
++          return resolve({ fileName: base + ".jpg", mimeType: "image/jpeg", base64: compressed });
++        }
++        if (file.size > 15 * 1024 * 1024) {
++          return reject(new Error("File is too large — attach a PDF or photo under 15 MB."));
++        }
++        const reader = new FileReader();
++        reader.onload = () => {
++          const res = String(reader.result || "");
++          resolve({
++            fileName: file.name || "sheet.pdf",
++            mimeType: file.type || "application/pdf",
++            base64: res.includes(",") ? res.split(",")[1] : res,
++          });
++        };
++        reader.onerror = () => reject(new Error("Could not read proof file."));
++        reader.readAsDataURL(file);
++      });
++    });
++  }
++
++  function openSolvedChapterModal(preselectedChapterId = "", preselectedSubject = "") {
++    const modal = document.getElementById("solved-chapter-modal");
++    if (!modal || !state.student) return;
++    const sq = state.solvedQuestions || {};
++    const assigned = Array.isArray(sq.assignedChapters) ? sq.assignedChapters : [];
++
++    const chapterSel = document.getElementById("sq-input-chapter");
++    const subjWrap = document.getElementById("sq-manual-subject-wrap");
++    const nameWrap = document.getElementById("sq-manual-name-wrap");
++    const subjSel = document.getElementById("sq-input-subject");
++    const nameInput = document.getElementById("sq-input-sheet-name");
++    const countInput = document.getElementById("sq-input-count");
++    const dateInput = document.getElementById("sq-input-date");
++    const proofInput = document.getElementById("sq-input-proof-file");
++    const proofExisting = document.getElementById("sq-proof-existing");
++    const notesInput = document.getElementById("sq-input-notes");
++    const errBox = document.getElementById("sq-modal-error");
++
++    if (errBox) { errBox.style.display = "none"; errBox.textContent = ""; }
++    if (proofInput) proofInput.value = "";
++    const todayIso = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
++    if (dateInput) {
++      dateInput.max = todayIso;
++      dateInput.value = todayIso;
++    }
++
++    const opts = [];
++    assigned.forEach((ch) => {
++      const tag = ch.submitted ? `✓ Done (${ch.questionsSolved} Qs)` : "Pending";
++      opts.push(
++        `<option value="${escapeHtml(ch.chapterId)}">${escapeHtml(ch.subject)} — ${escapeHtml(ch.chapterName)} [${tag}]</option>`
++      );
++    });
++    opts.push(`<option value="__custom__">+ Other / Self-Practice Sheet</option>`);
++    chapterSel.innerHTML = opts.join("");
++
++    if (preselectedChapterId && assigned.some((c) => c.chapterId === preselectedChapterId)) {
++      chapterSel.value = preselectedChapterId;
++    } else if (assigned.length > 0) {
++      const firstPending = assigned.find((c) => !c.submitted && (!preselectedSubject || c.subject === preselectedSubject));
++      chapterSel.value = firstPending ? firstPending.chapterId : assigned[0].chapterId;
++    } else {
++      chapterSel.value = "__custom__";
++    }
++
++    const syncChapterFields = () => {
++      const cid = chapterSel.value;
++      const chosen = assigned.find((c) => c.chapterId === cid);
++      if (chosen) {
++        subjWrap.style.display = "none";
++        nameWrap.style.display = "none";
++        subjSel.value = chosen.subject;
++        nameInput.value = chosen.chapterName;
++        countInput.value = chosen.questionsSolved > 0 ? chosen.questionsSolved : (chosen.targetQuestions > 0 ? chosen.targetQuestions : "");
++        notesInput.value = chosen.notes || "";
++        proofExisting.textContent = chosen.proofUrl ? "Existing practice sheet attached (upload new file to replace)." : "";
++      } else {
++        subjWrap.style.display = "";
++        nameWrap.style.display = "";
++        if (preselectedSubject && SOLVED_SUBJECTS.includes(preselectedSubject)) {
++          subjSel.value = preselectedSubject;
++        }
++        nameInput.value = "";
++        countInput.value = "";
++        notesInput.value = "";
++        proofExisting.textContent = "";
++      }
++    };
++
++    chapterSel.onchange = syncChapterFields;
++    syncChapterFields();
++    modal.hidden = false;
++  }
++
++  function closeSolvedChapterModal() {
++    const modal = document.getElementById("solved-chapter-modal");
++    if (modal) modal.hidden = true;
++  }
++
++  document.getElementById("sq-modal-close")?.addEventListener("click", closeSolvedChapterModal);
++  document.getElementById("sq-modal-cancel")?.addEventListener("click", closeSolvedChapterModal);
++  document.getElementById("sq-modal-submit")?.addEventListener("click", async () => {
++    if (!state.student) return;
++    const submitBtn = document.getElementById("sq-modal-submit");
++    const errBox = document.getElementById("sq-modal-error");
++    const chapterVal = document.getElementById("sq-input-chapter")?.value || "__custom__";
++    const subjVal = document.getElementById("sq-input-subject")?.value || "DT";
++    const sheetVal = (document.getElementById("sq-input-sheet-name")?.value || "").trim();
++    const countVal = parseInt(document.getElementById("sq-input-count")?.value || "0", 10);
++    const dateVal = document.getElementById("sq-input-date")?.value || "";
++    const notesVal = (document.getElementById("sq-input-notes")?.value || "").trim();
++    const proofFile = document.getElementById("sq-input-proof-file")?.files?.[0] || null;
++
++    if (!countVal || countVal < 1 || countVal > 500) {
++      errBox.textContent = "Enter how many questions you solved (1 to 500).";
++      errBox.style.display = "block";
++      return;
++    }
++
++    submitBtn.disabled = true;
++    const origHtml = submitBtn.innerHTML;
++    submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Submitting...';
++    errBox.style.display = "none";
++
++    try {
++      let proofUrl = "";
++      if (proofFile) {
++        const encoded = await readSolvedProofFile(proofFile);
++        if (encoded) {
++          const up = await api.uploadProof(
++            state.student.studentId,
++            state.student.studentName,
++            dateVal,
++            encoded
++          );
++          if (up && up.fileUrl) proofUrl = up.fileUrl;
++        }
 +      }
 +
-+      const result = await api.addStudyLog(studentId, payloadToSave);
- 
-       if (!result || result.success !== true) {
-         setModalError(tlError, (result && result.message) || "Server didn't save the entry — please try again.");
-@@ -2415,7 +2595,10 @@ const APP_VERSION = "2.8.7";
-     btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> <span>Sending OTP...</span>`;
- 
-     try {
--      await api.forgotPassword(studentId, email);
-+      const fpResult = await api.forgotPassword(studentId, email);
-+      if (fpResult && fpResult.success === false) {
-+        throw new Error(fpResult.message || "Unable to send OTP.");
++      const payload = {
++        date: dateVal,
++        count: countVal,
++        notes: notesVal,
++      };
++      if (chapterVal && chapterVal !== "__custom__") {
++        payload.chapterId = chapterVal;
++      } else {
++        payload.subject = subjVal;
++        payload.sheetName = sheetVal || `${subjVal} Practice Sheet`;
 +      }
- 
-       forgotModal.hidden = true;
-       otpModal.hidden = false;
++      if (proofUrl) payload.proofUrl = proofUrl;
++
++      const res = await api.addSolvedQuestions(state.student.studentId, payload);
++      if (!res || res.success === false) {
++        throw new Error((res && res.message) || "Submission failed.");
++      }
++      state.solvedQuestions = res.summary || (await api.getSolvedQuestions(state.student.studentId));
++      updateHomeSolvedSummary();
++      closeSolvedChapterModal();
++      showToast("fa-circle-check", "Chapter submitted", `${countVal} solved questions recorded.`, { tone: "success" });
++      if ((location.hash || "#dashboard").slice(1) === "solved") {
++        renderSolvedQuestions();
++      }
++    } catch (err) {
++      errBox.textContent = err.message || "Could not submit solved questions.";
++      errBox.style.display = "block";
++    } finally {
++      submitBtn.disabled = false;
++      submitBtn.innerHTML = origHtml;
++    }
++  });
++
++  async function renderSolvedQuestions() {
++    if (!state.student) return;
++    const fence = privateFence();
++    if (!state.solvedQuestions) {
++      state.solvedQuestions = await safeFetch(() => api.getSolvedQuestions(state.student.studentId), {
++        entries: [],
++        assignedChapters: [],
++        totalQuestions: 0,
++        totalSheets: 0,
++      });
++      if (!fence()) return;
++    }
++    const sq = state.solvedQuestions || {};
++    const assigned = Array.isArray(sq.assignedChapters) ? sq.assignedChapters : [];
++    const entries = Array.isArray(sq.entries) ? sq.entries : [];
++
++    const completedCount = assigned.filter((c) => c.submitted).length;
++    const pendingCount = assigned.filter((c) => !c.submitted).length;
++    const elDone = document.getElementById("sq-kpi-completed");
++    const elPend = document.getElementById("sq-kpi-pending");
++    const elTotQ = document.getElementById("sq-kpi-total-q");
++    const elSheets = document.getElementById("sq-kpi-sheets");
++    if (elDone) elDone.textContent = completedCount;
++    if (elPend) elPend.textContent = pendingCount;
++    if (elTotQ) elTotQ.textContent = sq.totalQuestions ?? 0;
++    if (elSheets) elSheets.textContent = sq.totalSheets ?? 0;
++    updateHomeSolvedSummary();
++
++    const subjBar = document.getElementById("sq-subj-bar");
++    if (subjBar) {
++      const filters = ["All", ...SOLVED_SUBJECTS];
++      subjBar.innerHTML = filters
++        .map(
++          (s) =>
++            `<button type="button" class="sq-subj-btn ${state.solvedSubjectFilter === s ? "active" : ""}" data-sq-subj="${s}">${s === "All" ? "All Subjects" : s}</button>`
++        )
++        .join("");
++      $$("[data-sq-subj]", subjBar).forEach((btn) => {
++        btn.addEventListener("click", () => {
++          state.solvedSubjectFilter = btn.dataset.sqSubj;
++          renderSolvedQuestions();
++        });
++      });
++    }
++
++    const chapGrid = document.getElementById("sq-chapters-container");
++    if (chapGrid) {
++      const visibleChapters =
++        state.solvedSubjectFilter === "All"
++          ? assigned
++          : assigned.filter((c) => c.subject === state.solvedSubjectFilter);
++
++      if (!visibleChapters.length) {
++        chapGrid.innerHTML = `<div class="muted" style="grid-column:1/-1; padding:18px; border:1px dashed #CBD5E1; border-radius:12px;">No mentor chapters assigned${state.solvedSubjectFilter !== "All" ? ` for ${escapeHtml(state.solvedSubjectFilter)}` : ""} yet. You can still log practice questions using <b>Submit Solved Questions</b> above.</div>`;
++      } else {
++        chapGrid.innerHTML = visibleChapters
++          .map((ch) => {
++            const metaParts = [];
++            if (ch.targetQuestions > 0) metaParts.push(`Target: ${ch.targetQuestions} Qs`);
++            if (ch.dueDate) metaParts.push(`Due: ${dayShort(ch.dueDate)}`);
++            if (ch.submitted && ch.submittedDate) metaParts.push(`Submitted: ${dayShort(ch.submittedDate)}`);
++            return `
++              <div class="sq-chapter-card ${ch.submitted ? "is-done" : "is-pending"}" data-testid="student-chapter-${escapeHtml(ch.chapterId)}">
++                <div>
++                  <div class="sq-chapter-top">
++                    <span class="sq-subj-tag">${escapeHtml(ch.subject)}</span>
++                    <span class="sq-status-pill ${ch.submitted ? "done" : "pending"}">
++                      ${ch.submitted ? `<i class="fa-solid fa-circle-check"></i> Submitted · ${ch.questionsSolved} Qs` : `<i class="fa-regular fa-clock"></i> Pending`}
++                    </span>
++                  </div>
++                  <div class="sq-chapter-name">${escapeHtml(ch.chapterName)}</div>
++                  <div class="sq-chapter-meta">${escapeHtml(metaParts.join(" · ") || "Assigned by Mentor")}</div>
++                </div>
++                <div class="sq-chapter-actions">
++                  ${
++                    ch.proofUrl
++                      ? `<a href="${escapeHtml(ch.proofUrl)}" target="_blank" rel="noopener noreferrer" class="btn-secondary sm" style="padding:6px 10px; font-size:12px;"><i class="fa-solid fa-file-lines"></i> Sheet</a>`
++                      : `<span></span>`
++                  }
++                  <button type="button" class="${ch.submitted ? "btn-secondary" : "btn-primary"} sm" data-sq-submit-cid="${escapeHtml(ch.chapterId)}" style="padding:7px 14px; font-size:12.5px;">
++                    <i class="fa-solid ${ch.submitted ? "fa-pen" : "fa-paper-plane"}"></i>
++                    ${ch.submitted ? "Update" : "Submit Chapter"}
++                  </button>
++                </div>
++              </div>
++            `;
++          })
++          .join("");
++
++        $$("[data-sq-submit-cid]", chapGrid).forEach((btn) => {
++          btn.addEventListener("click", () => {
++            openSolvedChapterModal(btn.dataset.sqSubmitCid, "");
++          });
++        });
++      }
++    }
++
++    document.getElementById("sq-open-modal-btn")?.addEventListener("click", () => {
++      openSolvedChapterModal(
++        "",
++        state.solvedSubjectFilter !== "All" ? state.solvedSubjectFilter : ""
++      );
++    });
++
++    document.getElementById("sq-refresh-btn")?.addEventListener("click", async () => {
++      const btn = document.getElementById("sq-refresh-btn");
++      if (btn) btn.disabled = true;
++      try {
++        state.solvedQuestions = await api.getSolvedQuestions(state.student.studentId);
++        renderSolvedQuestions();
++      } finally {
++        if (btn) btn.disabled = false;
++      }
++    });
++
++    const histBody = document.getElementById("sq-history-tbody");
++    if (histBody) {
++      const flatRows = [];
++      entries.forEach((dayEntry) => {
++        (dayEntry.items || []).forEach((it) => {
++          flatRows.push({
++            date: dayEntry.date,
++            subject: it.subject,
++            chapterId: it.chapterId || "",
++            sheetName: it.sheetName || `${it.subject} Practice`,
++            count: it.count || 0,
++            proofUrl: it.proofUrl || "",
++          });
++        });
++      });
++
++      histBody.innerHTML = flatRows.length
++        ? flatRows
++            .map(
++              (r, idx) => `
++            <tr>
++              <td><b>${dayShort(r.date)}</b></td>
++              <td><span class="sq-subj-tag">${escapeHtml(r.subject)}</span></td>
++              <td>${escapeHtml(r.sheetName)}</td>
++              <td><b class="mono">${r.count} Qs</b></td>
++              <td>${
++                r.proofUrl
++                  ? `<a href="${escapeHtml(r.proofUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="padding:4px 10px;font-size:12px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> View</a>`
++                  : "—"
++              }</td>
++              <td><button type="button" class="btn btn-secondary" data-sq-del="${idx}" style="padding:4px 10px;font-size:12px;color:#B91C1C;">Delete</button></td>
++            </tr>`
++            )
++            .join("")
++        : `<tr><td colspan="6" class="muted" style="text-align:center; padding:18px;">No solved question submissions yet. Pick a chapter above to submit!</td></tr>`;
++
++      $$("[data-sq-del]", histBody).forEach((btn) => {
++        btn.addEventListener("click", async () => {
++          const r = flatRows[Number(btn.dataset.sqDel)];
++          if (!r) return;
++          if (!confirm(`Delete ${r.subject} — ${r.sheetName} (${r.count} Qs)?`)) return;
++          btn.disabled = true;
++          try {
++            const res = await api.deleteSolvedQuestions(state.student.studentId, {
++              date: r.date,
++              subject: r.subject,
++              chapterId: r.chapterId || undefined,
++            });
++            state.solvedQuestions = (res && res.summary) || (await api.getSolvedQuestions(state.student.studentId));
++            renderSolvedQuestions();
++          } catch (err) {
++            alert(err.message || "Delete failed.");
++          } finally {
++            btn.disabled = false;
++          }
++        });
++      });
++    }
++  }
++
+ })();
+diff --git a/assets/ca-inter-study-handbook.pdf b/assets/ca-inter-study-handbook.pdf
+new file mode 100644
+index 0000000..6e968c2
+--- /dev/null
++++ b/assets/ca-inter-study-handbook.pdf
+@@ -0,0 +1,120 @@
++%PDF-1.4
++1 0 obj
++<< /Type /Catalog /Pages 2 0 R >>
++endobj
++2 0 obj
++<< /Type /Pages /Kids [5 0 R 7 0 R 9 0 R 11 0 R] /Count 4 >>
++endobj
++3 0 obj
++<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
++endobj
++4 0 obj
++<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
++endobj
++5 0 obj
++<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 810] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 6 0 R >>
++endobj
++6 0 obj
++<< /Length 1533 >>
++stream
++0.96 0.97 0.99 rg 36 724 540 54 re f
++0.145 0.388 0.922 rg 36 724 6 54 re f
++0.886 0.910 0.941 RG 1 w 36 450 540 264 re S
++BT /F2 18 Tf 0.059 0.090 0.165 rg 52 760 Td (UMP - Ujjwal Pathak Mentorship | Study. Practice. Excel.) Tj ET
++BT /F2 12 Tf 0.145 0.388 0.922 rg 52 736 Td (CA Intermediate Revision Capsule - Page 1 of 4) Tj ET
++BT /F2 14 Tf 0.059 0.090 0.165 rg 52 700 Td (Paper 1: Advanced Accounting - Chapter 5: Financial Statement Adjustments) Tj ET
++BT /F2 12 Tf 0.059 0.090 0.165 rg 52 668 Td (1. Prior Period & Closing Stock Valuation \(AS 2\):) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 648 Td (   - Inventories must be valued at lower of Cost and Net Realisable Value \(NRV\).) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 630 Td (   - Normal loss is absorbed by good units; abnormal loss is charged to P&L.) Tj ET
++BT /F2 12 Tf 0.059 0.090 0.165 rg 52 598 Td (2. Provision for Taxation & Deferred Tax \(AS 22\):) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 578 Td (   - Timing differences reverse in subsequent periods -> recognise DTA / DTL.) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 560 Td (   - Permanent differences never reverse -> exclude from deferred tax computation.) Tj ET
++BT /F2 12 Tf 0.059 0.090 0.165 rg 52 528 Td (3. Exam Presentation Checklist:) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 508 Td (   - Always show Schedule III Balance Sheet & Statement of Profit and Loss notes.) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 490 Td (   - Cross-reference every adjustment working note \(WN 1, WN 2, WN 3\).) Tj ET
++endstream
++endobj
++7 0 obj
++<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 810] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 8 0 R >>
++endobj
++8 0 obj
++<< /Length 1339 >>
++stream
++0.96 0.97 0.99 rg 36 724 540 54 re f
++0.145 0.388 0.922 rg 36 724 6 54 re f
++0.886 0.910 0.941 RG 1 w 36 450 540 264 re S
++BT /F2 18 Tf 0.059 0.090 0.165 rg 52 760 Td (UMP - Ujjwal Pathak Mentorship | Study. Practice. Excel.) Tj ET
++BT /F2 12 Tf 0.145 0.388 0.922 rg 52 736 Td (CA Intermediate Revision Capsule - Page 2 of 4) Tj ET
++BT /F2 14 Tf 0.059 0.090 0.165 rg 52 700 Td (Paper 3A: Direct Tax \(DT\) - Chapter 4: Computation of Total Income & PGBP) Tj ET
++BT /F2 12 Tf 0.059 0.090 0.165 rg 52 668 Td (1. Section 43B - Deductions Allowed Only on Actual Payment:) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 648 Td (   - Statutory dues, bonus, bank interest allowed if paid on or before Sec 139\(1\) due date.) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 630 Td (   - MSME \(Micro & Small Enterprises\) u/s 43B\(h\): strict 15 / 45 day payment rule.) Tj ET
++BT /F2 12 Tf 0.059 0.090 0.165 rg 52 598 Td (2. Section 40\(a\)\(ia\) - TDS Default on Resident Payments:) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 578 Td (   - 30% of expenditure disallowed if TDS not deducted or not deposited before due date.) Tj ET
++BT /F2 12 Tf 0.059 0.090 0.165 rg 52 546 Td (3. Default Regime u/s 115BAC vs Optional Old Regime:) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 526 Td (   - Compare slab tax + Rebate u/s 87A \(up to Rs. 7,00,000 under 115BAC\).) Tj ET
++endstream
++endobj
++9 0 obj
++<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 810] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 10 0 R >>
++endobj
++10 0 obj
++<< /Length 1476 >>
++stream
++0.96 0.97 0.99 rg 36 724 540 54 re f
++0.145 0.388 0.922 rg 36 724 6 54 re f
++0.886 0.910 0.941 RG 1 w 36 450 540 264 re S
++BT /F2 18 Tf 0.059 0.090 0.165 rg 52 760 Td (UMP - Ujjwal Pathak Mentorship | Study. Practice. Excel.) Tj ET
++BT /F2 12 Tf 0.145 0.388 0.922 rg 52 736 Td (CA Intermediate Revision Capsule - Page 3 of 4) Tj ET
++BT /F2 14 Tf 0.059 0.090 0.165 rg 52 700 Td (Paper 3B: Goods & Services Tax \(GST\) - Chapter 6: Input Tax Credit \(ITC\)) Tj ET
++BT /F2 12 Tf 0.059 0.090 0.165 rg 52 668 Td (1. Four Core Conditions u/s 16\(2\) for Claiming ITC:) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 648 Td (   - Possession of tax invoice / debit note + reflection in GSTR-2B.) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 630 Td (   - Actual receipt of goods/services \(including Bill-to-Ship-to deemed receipt\).) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 612 Td (   - Supplier has paid tax to Government & recipient has filed GSTR-3B return.) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 594 Td (   - 180-day payment rule for value + tax from date of issue of invoice.) Tj ET
++BT /F2 12 Tf 0.059 0.090 0.165 rg 52 562 Td (2. Blocked Credits u/s 17\(5\) High-Frequency Exam Traps:) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 542 Td (   - Motor vehicles \(seating <= 13 incl. driver\) unless used for specified taxable supplies.) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 524 Td (   - Goods lost, stolen, destroyed, written off or disposed of by way of gift/free samples.) Tj ET
++endstream
++endobj
++11 0 obj
++<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 810] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 12 0 R >>
++endobj
++12 0 obj
++<< /Length 1329 >>
++stream
++0.96 0.97 0.99 rg 36 724 540 54 re f
++0.145 0.388 0.922 rg 36 724 6 54 re f
++0.886 0.910 0.941 RG 1 w 36 450 540 264 re S
++BT /F2 18 Tf 0.059 0.090 0.165 rg 52 760 Td (UMP - Ujjwal Pathak Mentorship | Study. Practice. Excel.) Tj ET
++BT /F2 12 Tf 0.145 0.388 0.922 rg 52 736 Td (CA Intermediate Revision Capsule - Page 4 of 4) Tj ET
++BT /F2 14 Tf 0.059 0.090 0.165 rg 52 700 Td (Paper 2: Corporate & Other Laws + Paper 5: Auditing & Ethics) Tj ET
++BT /F2 12 Tf 0.059 0.090 0.165 rg 52 668 Td (1. Prospectus & Allotment of Securities \(Companies Act, 2013\):) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 648 Td (   - Minimum subscription \(90%\) must be received within 30 days of issue of prospectus.) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 630 Td (   - Return of allotment in Form PAS-3 within 30 days of allotment.) Tj ET
++BT /F2 12 Tf 0.059 0.090 0.165 rg 52 598 Td (2. SA 500 - Audit Evidence & Assertions:) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 578 Td (   - Sufficiency \(quantity\) & Appropriateness \(relevance + reliability\) of evidence.) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 560 Td (   - External confirmation \(SA 505\) provides higher reliability than internal records.) Tj ET
++BT /F1 11 Tf 0.059 0.090 0.165 rg 52 515 Td (Use the UMP Reader toolbar above to Zoom, switch Portrait/Landscape, or Highlight!) Tj ET
++endstream
++endobj
++xref
++0 13
++0000000000 65535 f 
++0000000009 00000 n 
++0000000058 00000 n 
++0000000134 00000 n 
++0000000204 00000 n 
++0000000279 00000 n 
++0000000415 00000 n 
++0000002000 00000 n 
++0000002136 00000 n 
++0000003527 00000 n 
++0000003664 00000 n 
++0000005193 00000 n 
++0000005331 00000 n 
++trailer
++<< /Size 13 /Root 1 0 R >>
++startxref
++6713
++%%EOF
 diff --git a/index.html b/index.html
-index 19fd1b7..a71bf5d 100644
+index 19fd1b7..dc2ba3b 100644
 --- a/index.html
 +++ b/index.html
-@@ -385,6 +385,9 @@
+@@ -21,9 +21,10 @@
+ <link rel="icon" type="image/png" href="/icon/icon-192.png">
  
+ <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+-<meta name="theme-color" content="#2563EB">
++<meta name="theme-color" content="#1D4ED8">
  
-         <div class="hero-badge" data-caLevel></div>
-+        <button type="button" class="btn-primary sm" id="dashboard-open-tracker-btn" style="margin-top:8px;">
-+          <i class="fa-solid fa-list-check"></i> Submit Daily Solved Qs &amp; Sheet
+-<link rel="stylesheet" href="style.css">
++<link rel="stylesheet" href="style.css?v=2.9.0">
++<link rel="stylesheet" href="midnight.css?v=2.9.0">
+ 
+ <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+ </head>
+@@ -201,6 +202,11 @@
+                 <span>Daily Study Tracker</span>
+             </a>
+ 
++            <a href="#solved" class="nav-item" data-view="solved" data-testid="nav-solved">
++                <i class="fa-solid fa-clipboard-check"></i>
++                <span>Solved Questions</span>
++            </a>
++
+             <a href="#focus" class="nav-item" data-view="focus" data-testid="nav-focus">
+                 <i class="fa-solid fa-stopwatch"></i>
+                 <span>Focus Room</span>
+@@ -221,6 +227,12 @@
+                 <span>Daily &amp; Practice MCQ</span>
+             </a>
+ 
++            <a href="#livequiz" class="nav-item" data-view="livequiz" data-soon="1" data-testid="nav-livequiz">
++                <i class="fa-solid fa-bolt"></i>
++                <span>Live Quiz</span>
++                <span class="nav-soon">SOON</span>
++            </a>
++
+             <a href="#written" class="nav-item" data-view="written" data-testid="nav-written">
+                 <i class="fa-solid fa-pen-to-square"></i>
+                 <span>Written</span>
+@@ -426,6 +438,27 @@
+       </div>
+     </section>
+ 
++    <div class="lqsoon-banner" data-testid="home-livequiz-banner">
++      <div class="lqsoon-icon"><i class="fa-regular fa-clock"></i></div>
++      <h2>Daily Live Quiz</h2>
++      <span class="lqsoon-tag">COMING SOON</span>
++    </div>
++
++    <section class="sq-home-strip" data-testid="home-solved-strip">
++      <div class="sq-home-left">
++        <div class="sq-home-icon"><i class="fa-solid fa-clipboard-check"></i></div>
++        <div>
++          <div class="sq-home-title">Chapter Solved Questions</div>
++          <div class="sq-home-sub" id="home-solved-summary">Select chapters created by your mentor and submit solved questions (separate from Daily Study Tracker).</div>
++        </div>
++      </div>
++      <div class="sq-home-actions">
++        <button type="button" class="btn-primary sm" id="home-open-solved-btn" data-testid="home-submit-chapter-btn">
++          <i class="fa-solid fa-paper-plane"></i> Submit Chapter Questions
 +        </button>
++      </div>
++    </section>
++
  
-     </div>
- 
-@@ -500,7 +503,7 @@
+     <section class="two-col">
+       <div class="card">
+@@ -495,10 +528,13 @@
+     <div class="card">
+       <div class="card-head">
+         <h3>Daily Study Tracker</h3>
+-        <div style="display:flex; gap:8px;">
++        <div style="display:flex; gap:8px; flex-wrap:wrap;">
+           <button type="button" class="btn-icon" id="refresh-tracker-btn" data-testid="refresh-tracker-btn" title="Refresh">
    <i class="fa-solid fa-rotate"></i>
  </button>
++          <button type="button" class="btn-secondary sm" id="tracker-goto-solved-btn" data-testid="tracker-goto-solved-btn">
++            <i class="fa-solid fa-clipboard-check"></i> Chapter Solved Qs
++          </button>
            <button type="button" class="btn-primary sm" id="open-tracker-form" data-testid="open-tracker-form-btn">
--            <i class="fa-solid fa-plus"></i> Log study hours
-+            <i class="fa-solid fa-plus"></i> Log study &amp; solved Qs
+             <i class="fa-solid fa-plus"></i> Log study hours
            </button>
-         </div>
-       </div>
-@@ -1030,7 +1033,8 @@
-                 <div class="choice-group" id="tl-subjects-group" data-name="subjects">
-                     <label class="choice-chip"><input type="checkbox" value="Accounts"><span class="chip-icon"><i class="fa-solid fa-calculator"></i></span><span>Accounts</span></label>
-                     <label class="choice-chip"><input type="checkbox" value="Law"><span class="chip-icon"><i class="fa-solid fa-scale-balanced"></i></span><span>Law</span></label>
--                    <label class="choice-chip"><input type="checkbox" value="Taxation"><span class="chip-icon"><i class="fa-solid fa-file-invoice-dollar"></i></span><span>Taxation</span></label>
-+                    <label class="choice-chip"><input type="checkbox" value="DT"><span class="chip-icon"><i class="fa-solid fa-file-invoice-dollar"></i></span><span>DT</span></label>
-+                    <label class="choice-chip"><input type="checkbox" value="GST"><span class="chip-icon"><i class="fa-solid fa-receipt"></i></span><span>GST</span></label>
-                     <label class="choice-chip"><input type="checkbox" value="Costing"><span class="chip-icon"><i class="fa-solid fa-coins"></i></span><span>Costing</span></label>
-                     <label class="choice-chip"><input type="checkbox" value="Audit"><span class="chip-icon"><i class="fa-solid fa-magnifying-glass-chart"></i></span><span>Audit</span></label>
-                     <label class="choice-chip"><input type="checkbox" value="FM"><span class="chip-icon"><i class="fa-solid fa-chart-line"></i></span><span>FM</span></label>
-@@ -1041,6 +1045,12 @@
-                 </div>
-             </div>
+@@ -777,6 +813,164 @@
  
-+            <div class="field" id="tl-solved-section" hidden>
-+                <span class="field-label">Subject-Wise Solved Questions &amp; Sheet *</span>
-+                <small class="muted" style="display:block;margin-bottom:8px;">Enter how many questions you solved today in each selected subject (enter 0 if theory/reading only). Optional: enter sheet/topic name or attach a separate subject sheet.</small>
-+                <div id="tl-solved-rows" class="solved-rows"></div>
-+            </div>
+ <div id="reminders-root"></div>
+ </template>
 +
-             <div class="field">
-                 <span class="field-label">Did you complete today's target? *</span>
-                 <div class="choice-group segmented" id="tl-target-group" data-name="targetDone">
-@@ -1051,12 +1061,12 @@
-             </div>
++<template id="tpl-solved">
++  <div class="view" data-testid="view-solved">
++    <div class="sq-kpis">
++      <div class="sq-kpi-card is-green">
++        <span>Chapters Completed</span>
++        <strong id="sq-kpi-completed">0</strong>
++      </div>
++      <div class="sq-kpi-card is-amber">
++        <span>Pending Chapters</span>
++        <strong id="sq-kpi-pending">0</strong>
++      </div>
++      <div class="sq-kpi-card">
++        <span>Total Questions Solved</span>
++        <strong id="sq-kpi-total-q">0</strong>
++      </div>
++      <div class="sq-kpi-card">
++        <span>Practice Sheets Uploaded</span>
++        <strong id="sq-kpi-sheets">0</strong>
++      </div>
++    </div>
++
++    <div class="card" style="margin-bottom:18px;">
++      <div class="card-head" style="flex-wrap:wrap; gap:10px;">
++        <div>
++          <h3>Mentor-Assigned Chapters · Submit Solved Questions</h3>
++          <p class="muted" style="margin-top:4px;">Pick any chapter created by your mentor (DT &amp; GST tracked separately) and submit your solved question count &amp; practice sheet.</p>
++        </div>
++        <div style="display:flex; gap:8px; flex-wrap:wrap;">
++          <button type="button" class="btn-icon" id="sq-refresh-btn" title="Refresh Chapters">
++            <i class="fa-solid fa-rotate"></i>
++          </button>
++          <button type="button" class="btn-primary sm" id="sq-open-modal-btn" data-testid="sq-open-modal-btn">
++            <i class="fa-solid fa-plus"></i> Submit Solved Questions
++          </button>
++        </div>
++      </div>
++
++      <div class="sq-subj-bar" id="sq-subj-bar"></div>
++
++      <div id="sq-chapters-container" class="sq-chapter-grid"></div>
++    </div>
++
++    <div class="card">
++      <div class="card-head">
++        <h3>Recent Solved Question Submissions</h3>
++        <span class="muted">Strictly separate from Daily Study Tracker hours</span>
++      </div>
++      <div class="table-wrap">
++        <table class="data-table" data-testid="solved-history-table">
++          <thead>
++            <tr>
++              <th>Date</th>
++              <th>Subject</th>
++              <th>Chapter / Sheet</th>
++              <th>Questions</th>
++              <th>Proof Sheet</th>
++              <th></th>
++            </tr>
++          </thead>
++          <tbody id="sq-history-tbody"></tbody>
++        </table>
++      </div>
++    </div>
++  </div>
++</template>
++
++<template id="tpl-livequiz">
++  <div class="view lqsoon-wrap" data-testid="view-livequiz">
++    <div class="lqsoon-banner" data-testid="livequiz-soon-banner">
++      <div class="lqsoon-icon"><i class="fa-regular fa-clock"></i></div>
++      <h2>Daily Live Quiz</h2>
++      <span class="lqsoon-tag" data-testid="livequiz-status">COMING SOON</span>
++    </div>
++  </div>
++</template>
++
++<!-- ================= Solved Questions Submission Modal ================= -->
++<div id="solved-chapter-modal" class="modal-overlay" hidden>
++  <div class="modal-card" style="max-width:520px; width:92vw; max-height:88vh; overflow-y:auto; text-align:left;">
++    <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:14px;">
++      <h2 id="sq-modal-title" style="margin:0; font-size:20px;">Submit Chapter Questions</h2>
++      <button type="button" class="btn-icon" id="sq-modal-close" aria-label="Close">
++        <i class="fa-solid fa-xmark"></i>
++      </button>
++    </div>
++    <p class="muted" id="sq-modal-subtitle" style="margin-bottom:16px;">
++      Select a mentor-assigned chapter or subject and record your solved questions.
++    </p>
++
++    <div class="field">
++      <span class="field-label">Mentor Chapter Assignment</span>
++      <select id="sq-input-chapter" data-testid="sq-input-chapter" style="width:100%; height:44px; border-radius:12px; padding:0 12px;"></select>
++    </div>
++
++    <div class="field" id="sq-manual-subject-wrap">
++      <span class="field-label">Subject (DT &amp; GST Separate)</span>
++      <select id="sq-input-subject" data-testid="sq-input-subject" style="width:100%; height:44px; border-radius:12px; padding:0 12px;">
++        <option value="Accounts">Accounts</option>
++        <option value="Law">Law</option>
++        <option value="DT">DT (Direct Tax)</option>
++        <option value="GST">GST (Indirect Tax)</option>
++        <option value="Costing">Costing</option>
++        <option value="Audit">Audit</option>
++        <option value="FM">FM</option>
++        <option value="SM">SM</option>
++      </select>
++    </div>
++
++    <div class="field" id="sq-manual-name-wrap">
++      <span class="field-label">Chapter / Practice Sheet Name</span>
++      <div class="field-control">
++        <i class="fa-solid fa-book-bookmark"></i>
++        <input type="text" id="sq-input-sheet-name" placeholder="e.g. Ch 4 — Income under Head PGBP" maxlength="160">
++      </div>
++    </div>
++
++    <div style="display:grid; grid-template-columns:1fr 1fr; gap:12px;">
++      <div class="field">
++        <span class="field-label">Questions Solved</span>
++        <div class="field-control">
++          <i class="fa-solid fa-hashtag"></i>
++          <input type="number" id="sq-input-count" data-testid="sq-input-count" min="1" max="500" placeholder="25">
++        </div>
++      </div>
++      <div class="field">
++        <span class="field-label">Submission Date</span>
++        <div class="field-control">
++          <i class="fa-regular fa-calendar"></i>
++          <input type="date" id="sq-input-date">
++        </div>
++      </div>
++    </div>
++
++    <div class="field">
++      <span class="field-label">Practice Sheet Proof (PDF / Image — Optional)</span>
++      <input type="file" id="sq-input-proof-file" accept="image/*,application/pdf" style="width:100%; padding:8px;">
++      <div id="sq-proof-existing" class="muted" style="font-size:12px; margin-top:4px;"></div>
++    </div>
++
++    <div class="field">
++      <span class="field-label">Remarks / Doubt Note (Optional)</span>
++      <div class="field-control">
++        <i class="fa-regular fa-comment-dots"></i>
++        <input type="text" id="sq-input-notes" placeholder="e.g. Completed ICAI SM + RTP questions" maxlength="240">
++      </div>
++    </div>
++
++    <div id="sq-modal-error" class="login-error" style="display:none; margin-top:10px; padding:10px 12px; border-radius:10px; font-size:13px;"></div>
++
++    <div style="display:flex; justify-content:flex-end; gap:10px; margin-top:18px;">
++      <button type="button" class="btn-secondary" id="sq-modal-cancel">Cancel</button>
++      <button type="button" class="btn-primary" id="sq-modal-submit" data-testid="sq-modal-submit">
++        <i class="fa-solid fa-paper-plane"></i> Submit Questions
++      </button>
++    </div>
++  </div>
++</div>
+ <!-- ================= Forgot Password Modal ================= -->
  
-             <div class="field">
--                <span class="field-label">Upload today's study proof *</span>
-+                <span class="field-label">Upload today's solved sheet / study proof *</span>
-                 <div class="field-control">
-                     <i class="fa-solid fa-paperclip"></i>
-                     <input type="file" id="tl-proof-file" accept="image/*,.pdf" autocomplete="off">
-                 </div>
--                <small class="muted" style="display:block;margin-top:4px;">Photo or PDF, max 3 MB (1 file).</small>
-+                <small class="muted" style="display:block;margin-top:4px;">Photo or PDF (combined solved sheet or study proof, max 10 MB).</small>
-             </div>
+ <div id="forgot-modal" class="modal-overlay" hidden>
+@@ -951,11 +1145,14 @@
  
-             <div class="field">
+ </div>
+     <div id="update-banner" hidden>
+-    <span>🚀 New version available</span>
+-    <button id="update-btn">
+-        Update Now
+-    </button>
+-</div>
++      <div class="update-banner-icon"><i class="fa-solid fa-arrows-rotate"></i></div>
++      <div class="update-banner-copy">
++        <b>Update ready</b>
++        <span>Refresh for the latest dashboard</span>
++      </div>
++      <button type="button" id="update-btn">Refresh</button>
++      <button type="button" id="update-dismiss-btn" aria-label="Dismiss update notice"><i class="fa-solid fa-xmark"></i></button>
++    </div>
+   
+ <!-- ================= Log Study Hours Modal ================= -->
+ 
+@@ -1109,10 +1306,10 @@
+ <!-- =================== SCRIPTS =================== -->
+ <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+ <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js"></script>
+-<script src="api.js"></script>
+-<script src="firebase-init.js"></script>
+-<script src="learning-data.js"></script>
+-<script src="mentor-host.js"></script>
++<script src="api.js?v=2.9.0"></script>
++<script src="firebase-init.js?v=2.9.0"></script>
++<script src="learning-data.js?v=2.9.0"></script>
++<script src="mentor-host.js?v=2.9.0"></script>
+ <script>
+   // Provider origins are not exposed to browsers. This guard uses only the
+   // same-origin Cloudflare gateway if the resolver failed to load.
+@@ -1120,80 +1317,72 @@
+     window.MENTOR_API_URL = "/api/mentor";
+   }
+ </script>
+-<script src="live-bank-loader.js"></script>
+-<script src="mcq-cloud-sync.js"></script>
+-<script src="mcq-progress-share.js"></script>
+-<script src="practice-client.js"></script>
+-<script src="receipt-audio-vault.js"></script>
+-  <script src="receipt-voice.js"></script>
+-<script src="learning-tools.js"></script>
+-<script src="web-tests.js"></script>
+-<script src="app-extras.js"></script>
+-    <script src="smart-targets-web.js"></script>
+-    <script src="app.js"></script>
++<script src="live-bank-loader.js?v=2.9.0"></script>
++<script src="mcq-cloud-sync.js?v=2.9.0"></script>
++<script src="mcq-progress-share.js?v=2.9.0"></script>
++<script src="practice-client.js?v=2.9.0"></script>
++<script src="receipt-audio-vault.js?v=2.9.0"></script>
++  <script src="receipt-voice.js?v=2.9.0"></script>
++<script src="learning-tools.js?v=2.9.0"></script>
++<script src="web-tests.js?v=2.9.0"></script>
++<script src="app-extras.js?v=2.9.0"></script>
++    <script src="smart-targets-web.js?v=2.9.0"></script>
++    <script src="app.js?v=2.9.0"></script>
+ <script>
+ 
+ if ("serviceWorker" in navigator) {
+ 
+     let newWorker = null;
++    const showUpdateBanner = () => {
++        if (sessionStorage.getItem("ump_sw_banner_dismissed") === "1") return;
++        const banner = document.getElementById("update-banner");
++        if (banner) banner.hidden = false;
++    };
+ 
+     window.addEventListener("load", async () => {
+ 
+         const reg = await navigator.serviceWorker.register("/service-worker.js");
+         if (reg.waiting) {
+-
+-    newWorker = reg.waiting;
+-
+-    document.getElementById("update-banner").hidden = false;
+-
+-}
++            newWorker = reg.waiting;
++            showUpdateBanner();
++        }
+         console.log("Service Worker Registered");
+ 
+-        // Check immediately
+-      await reg.update();
++        await reg.update();
+ 
+-        // Check every minute
++        // Check periodically (every 5 minutes instead of every 60s)
+         setInterval(() => {
+             reg.update();
+-        }, 60000);
++        }, 300000);
+ 
+         reg.addEventListener("updatefound", () => {
+-
+             newWorker = reg.installing;
+-
+             newWorker.addEventListener("statechange", () => {
+-
+                 if (
+                     newWorker.state === "installed" &&
+                     navigator.serviceWorker.controller
+                 ) {
+-
+-                    document.getElementById("update-banner").hidden = false;
+-
++                    showUpdateBanner();
+                 }
+-
+             });
+-
+         });
+-document
+-    .getElementById("update-btn")
+-    .addEventListener("click", () => {
+-
+-        const btn = document.getElementById("update-btn");
+-
+-        btn.disabled = true;
+-
+-        btn.textContent = "Updating...";
+-
+-        if (newWorker) {
+ 
+-            newWorker.postMessage({
+-                type: "SKIP_WAITING"
+-            });
+-
+-        }
++        document.getElementById("update-btn")?.addEventListener("click", () => {
++            const btn = document.getElementById("update-btn");
++            btn.disabled = true;
++            btn.textContent = "Refreshing…";
++            if (newWorker) {
++                newWorker.postMessage({ type: "SKIP_WAITING" });
++            } else {
++                window.location.reload();
++            }
++        });
+ 
+-    });
++        document.getElementById("update-dismiss-btn")?.addEventListener("click", () => {
++            sessionStorage.setItem("ump_sw_banner_dismissed", "1");
++            const banner = document.getElementById("update-banner");
++            if (banner) banner.hidden = true;
++        });
+ 
+     });
+ 
+diff --git a/midnight.css b/midnight.css
+new file mode 100644
+index 0000000..dbdcf0c
+--- /dev/null
++++ b/midnight.css
+@@ -0,0 +1,291 @@
++/* ==========================================================
++   UMP Royal Blue Component Layer + Live Quiz Coming Soon
++   Solid crisp surfaces · Zero glassmorphism
++========================================================== */
++:root {
++  --amber-line: #F3DFAE;
++  --amber-soft: #FFFBEB;
++  --amber-accent: #D97706;
++  --amber-ink: #92400E;
++  --surface: #FFFFFF;
++  --ink: #0F172A;
++  --border: #E2E8F0;
++}
++
++/* Sidebar SOON pill */
++.nav-item {
++  position: relative;
++}
++.nav-soon {
++  margin-left: auto;
++  padding: 2px 7px;
++  border-radius: 999px;
++  background: var(--amber-soft);
++  border: 1px solid var(--amber-line);
++  color: var(--amber-ink);
++  font-size: 9.5px;
++  font-weight: 800;
++  letter-spacing: 0.08em;
++  line-height: 1.4;
++}
++
++/* Dashboard Home — Solved Questions Quick Action Bar */
++.sq-home-strip {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 16px;
++  flex-wrap: wrap;
++  padding: 16px 20px;
++  margin-bottom: 18px;
++  border-radius: 16px;
++  background: #FFFFFF;
++  border: 1px solid #BFDBFE;
++  border-left: 5px solid #1D4ED8;
++  box-shadow: 0 2px 8px rgba(15, 37, 87, 0.05);
++}
++.sq-home-left {
++  display: flex;
++  align-items: center;
++  gap: 14px;
++  min-width: 0;
++}
++.sq-home-icon {
++  width: 44px;
++  height: 44px;
++  border-radius: 12px;
++  background: #EFF6FF;
++  border: 1px solid #DBEAFE;
++  color: #1D4ED8;
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  font-size: 18px;
++  flex-shrink: 0;
++}
++.sq-home-title {
++  font-size: 15px;
++  font-weight: 800;
++  color: #0F172A;
++}
++.sq-home-sub {
++  font-size: 12.5px;
++  color: #475569;
++  margin-top: 2px;
++}
++.sq-home-actions {
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  flex-wrap: wrap;
++}
++
++/* Solved Questions Dedicated View (#solved) */
++.sq-kpis {
++  display: grid;
++  grid-template-columns: repeat(4, minmax(0, 1fr));
++  gap: 14px;
++  margin-bottom: 18px;
++}
++@media (max-width: 820px) {
++  .sq-kpis {
++    grid-template-columns: repeat(2, minmax(0, 1fr));
++  }
++}
++.sq-kpi-card {
++  background: #FFFFFF;
++  border: 1px solid #E2E8F0;
++  border-top: 3px solid #1D4ED8;
++  border-radius: 14px;
++  padding: 16px;
++}
++.sq-kpi-card span {
++  display: block;
++  font-size: 11px;
++  font-weight: 700;
++  text-transform: uppercase;
++  letter-spacing: 0.06em;
++  color: #64748B;
++}
++.sq-kpi-card strong {
++  display: block;
++  font-size: 26px;
++  font-weight: 800;
++  color: #0F172A;
++  margin-top: 4px;
++}
++.sq-kpi-card.is-green { border-top-color: #059669; }
++.sq-kpi-card.is-green strong { color: #059669; }
++.sq-kpi-card.is-amber { border-top-color: #D97706; }
++.sq-kpi-card.is-amber strong { color: #D97706; }
++
++.sq-subj-bar {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++  margin: 12px 0 16px;
++}
++.sq-subj-btn {
++  padding: 7px 14px;
++  border-radius: 999px;
++  border: 1px solid #CBD5E1;
++  background: #FFFFFF;
++  color: #334155;
++  font-size: 12.5px;
++  font-weight: 700;
++  cursor: pointer;
++}
++.sq-subj-btn:hover {
++  border-color: #2563EB;
++  color: #1D4ED8;
++  background: #EFF6FF;
++}
++.sq-subj-btn.active {
++  background: #1D4ED8;
++  border-color: #1D4ED8;
++  color: #FFFFFF;
++}
++
++.sq-chapter-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
++  gap: 14px;
++}
++.sq-chapter-card {
++  background: #FFFFFF;
++  border: 1px solid #E2E8F0;
++  border-radius: 14px;
++  padding: 16px;
++  display: flex;
++  flex-direction: column;
++  justify-content: space-between;
++  gap: 12px;
++}
++.sq-chapter-card.is-done {
++  border-color: #A7F3D0;
++  background: #F8FFFC;
++}
++.sq-chapter-card.is-pending {
++  border-color: #DBEAFE;
++}
++.sq-chapter-top {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++}
++.sq-subj-tag {
++  display: inline-flex;
++  align-items: center;
++  padding: 3px 10px;
++  border-radius: 999px;
++  background: #EFF6FF;
++  border: 1px solid #BFDBFE;
++  color: #1D4ED8;
++  font-size: 11px;
++  font-weight: 800;
++}
++.sq-status-pill {
++  display: inline-flex;
++  align-items: center;
++  gap: 5px;
++  padding: 3px 10px;
++  border-radius: 999px;
++  font-size: 11px;
++  font-weight: 800;
++}
++.sq-status-pill.done {
++  background: #ECFDF5;
++  border: 1px solid #A7F3D0;
++  color: #047857;
++}
++.sq-status-pill.pending {
++  background: #FFFBEB;
++  border: 1px solid #FDE68A;
++  color: #B45309;
++}
++.sq-chapter-name {
++  font-size: 15px;
++  font-weight: 800;
++  color: #0F172A;
++  line-height: 1.35;
++  margin-top: 6px;
++}
++.sq-chapter-meta {
++  font-size: 12px;
++  color: #64748B;
++  margin-top: 4px;
++}
++.sq-chapter-actions {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++  padding-top: 10px;
++  border-top: 1px solid #F1F5F9;
++}
++
++/* ==========================================================
++   21 · LIVE QUIZ — COMING SOON
++========================================================== */
++.lqsoon-wrap {
++  padding: 4px 0;
++}
++.lqsoon-banner {
++  position: relative;
++  display: flex;
++  align-items: center;
++  gap: 14px;
++  min-height: 74px;
++  padding: 16px 20px 16px 24px;
++  margin-bottom: 18px;
++  border-radius: 16px;
++  background: var(--amber-soft);
++  border: 1px solid var(--amber-line);
++  overflow: hidden;
++}
++.lqsoon-banner::before {
++  content: "";
++  position: absolute;
++  left: 0;
++  top: 0;
++  bottom: 0;
++  width: 5px;
++  background: var(--amber-accent);
++}
++.lqsoon-icon {
++  width: 44px;
++  height: 44px;
++  border-radius: 14px;
++  background: var(--surface);
++  border: 1px solid var(--border);
++  color: var(--amber-accent);
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  font-size: 18px;
++  flex-shrink: 0;
++}
++.lqsoon-banner h2,
++.lqsoon-banner .lqsoon-title {
++  flex: 1;
++  min-width: 0;
++  margin: 0;
++  font-size: 15px;
++  line-height: 1.3;
++  font-weight: 800;
++  color: var(--ink);
++}
++.lqsoon-tag {
++  display: inline-flex;
++  align-items: center;
++  padding: 5px 11px;
++  border-radius: 999px;
++  background: var(--surface);
++  border: 1px solid var(--amber-line);
++  color: var(--amber-ink);
++  font-size: 10.5px;
++  font-weight: 800;
++  letter-spacing: 0.08em;
++  flex-shrink: 0;
++}
 diff --git a/mobile/src/screens/AddStudyLogScreen.tsx b/mobile/src/screens/AddStudyLogScreen.tsx
 index c9f9c3b..aacdfc5 100644
 --- a/mobile/src/screens/AddStudyLogScreen.tsx
@@ -556,408 +2362,1571 @@ index c9f9c3b..aacdfc5 100644
  const reasons = ['Health Issue', 'Family Function', 'Office / Job', 'College', 'Travelling', 'Power / Internet Issue', 'Personal Work', 'Low Motivation', 'Other'];
  const supportOptions = ['No', 'Subject Doubt', 'Time Management', 'Motivation', 'Study Planning', 'Personal Discussion'];
  // Cloud Run accepts the original binary and enforces the same limit/type list.
-diff --git a/scripts/auto-deploy-student-web.sh b/scripts/auto-deploy-student-web.sh
-index 28535ba..da5302b 100644
---- a/scripts/auto-deploy-student-web.sh
-+++ b/scripts/auto-deploy-student-web.sh
-@@ -43,6 +43,9 @@ smoke() {
-   local served_js
-   served_js=$(curl --fail --silent --show-error --max-time 60 "$base/app.js" | sha256sum | cut -d' ' -f1)
-   [[ "$served_js" == "$expected_js" ]] || { echo 'Served app.js is not the tested source.' >&2; return 1; }
-+  curl --fail --silent --show-error --max-time 60 -H 'Content-Type: application/json' \
-+    -d '{"action":"forgotPassword","payload":{}}' "$base/api/proxy" \
-+    | jq -e '.result.success == false and (.error == null)' >/dev/null
- }
- smoke "$candidate_url"
- # Check freshness again after the potentially long Cloud Build.
+diff --git a/server.js b/server.js
+index a20b68d..dc4f6e9 100644
+--- a/server.js
++++ b/server.js
+@@ -38,6 +38,7 @@ const PUBLIC_DIR = path.resolve(process.env.PUBLIC_DIR || __dirname);
+ const MENTOR_API_URL = String(process.env.MENTOR_API_URL || "").replace(/\/+$/, "");
+ const JSON_BODY_LIMIT = 4 * 1024 * 1024; // matches the old Vercel bodyParser limit
+ const MENTOR_TIMEOUT_MS = Number(process.env.MENTOR_TIMEOUT_MS || 60000);
++const PREVIEW_FILES = new Map();
+ 
+ if (!MENTOR_API_URL) {
+   console.warn("[boot] MENTOR_API_URL is not set — /api/mentor and the Mongo routes will fail.");
+@@ -558,12 +559,51 @@ const server = http.createServer(async (req, res) => {
+       return;
+     }
+ 
++    if (pathname === "/api/preview-config") {
++      const enabled = process.env.UMP_PREVIEW_DEMO === "1";
++      sendJson(res, 200, enabled
++        ? { previewDemo: true, studentId: "UMP0101", studentPass: "Demo@2026" }
++        : { previewDemo: false });
++      return;
++    }
++
++    if (pathname.startsWith("/api/preview-file/") && process.env.UMP_PREVIEW_DEMO === "1") {
++      const fid = pathname.slice("/api/preview-file/".length);
++      const stored = PREVIEW_FILES.get(fid);
++      if (!stored) {
++        sendJson(res, 404, { error: "Preview file not found." });
++        return;
++      }
++      res.writeHead(200, {
++        "Content-Type": stored.contentType || "application/pdf",
++        "Content-Length": stored.bytes.length,
++        "Cache-Control": "no-store",
++      });
++      res.end(stored.bytes);
++      return;
++    }
++
+     if(pathname === '/api/proof-capabilities') {
++      if (process.env.UMP_PREVIEW_DEMO === "1" && !process.env.DRIVE_PROOF_FOLDER_ID) {
++        sendJson(res, 200, { ok: true, protocol: "ump-private-proof-v2", maxBytes: 10 * 1024 * 1024 });
++        return;
++      }
+       try { const result=await handlePrivateProofCapabilities({method:req.method,headers:req.headers,mentorApiUrl:MENTOR_API_URL,env:process.env});sendJson(res,result.status,result.body); }
+       catch {sendJson(res,503,{error:'Verified private proof storage is unavailable.'});}
+       return;
+     }
+     if (pathname === "/api/proof-file") {
++      const fid = url.searchParams.get("fileId") || "";
++      if (process.env.UMP_PREVIEW_DEMO === "1" && PREVIEW_FILES.has(fid)) {
++        const stored = PREVIEW_FILES.get(fid);
++        res.writeHead(200, {
++          "Content-Type": stored.contentType || "application/pdf",
++          "Content-Length": stored.bytes.length,
++          "Cache-Control": "no-store",
++        });
++        res.end(stored.bytes);
++        return;
++      }
+       try {
+         const result = await handlePrivateProofRead({method:req.method,headers:req.headers,fileId:url.searchParams.getAll('fileId').length===1?url.searchParams.get('fileId'):'',mentorApiUrl:MENTOR_API_URL,env:process.env});
+         if (result.bytes) { res.writeHead(result.status,{...result.headers,"Access-Control-Allow-Origin":"*"}); res.end(Buffer.from(result.bytes)); }
+@@ -572,6 +612,17 @@ const server = http.createServer(async (req, res) => {
+       return;
+     }
+     if (pathname === "/api/proof-upload") {
++      if (process.env.UMP_PREVIEW_DEMO === "1" && !process.env.DRIVE_PROOF_FOLDER_ID) {
++        const rawBytes = await readBody(req, 10 * 1024 * 1024);
++        const fid = `preview_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
++        PREVIEW_FILES.set(fid, {
++          bytes: rawBytes,
++          contentType: String(req.headers["content-type"] || "application/pdf"),
++        });
++        const fileUrl = `/api/preview-file/${fid}`;
++        sendJson(res, 200, { ok: true, fileId: fid, url: fileUrl, proofUrl: fileUrl, result: { success: true, proofUrl: fileUrl, url: fileUrl, fileId: fid } });
++        return;
++      }
+       await handleProofUploadRoute(req, res);
+       return;
+     }
 diff --git a/service-worker.js b/service-worker.js
-index 0738a9a..313e573 100644
+index 0738a9a..f9d06b0 100644
 --- a/service-worker.js
 +++ b/service-worker.js
-@@ -43,7 +43,7 @@ if (messaging) {
+@@ -43,9 +43,9 @@ if (messaging) {
  }
  
  // ---------- PWA cache ----------
 -const CACHE_VERSION = "2.8.7"; // Smart Targets day strip restored (smart-targets-web.js)
-+const CACHE_VERSION = "2.8.8"; // Subject-wise solved questions (DT & GST separate) + practice sheet tracker
++const CACHE_VERSION = "2.9.0"; // Calm non-intrusive notifications + Soft Royal Blue sidebar + Mentor Chapter Solved Questions
  const CACHE_NAME = `upm-static-${CACHE_VERSION}`;
- const STATIC_FILES = ["/", "/style.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
+-const STATIC_FILES = ["/", "/style.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
++const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
  
+ self.addEventListener("install", (event) => {
+   console.log("[SW] install", CACHE_VERSION);
 diff --git a/style.css b/style.css
-index 3f0030e..8965852 100644
+index 3f0030e..515677d 100644
 --- a/style.css
 +++ b/style.css
-@@ -5256,3 +5256,76 @@ input:focus, textarea:focus, select:focus {
+@@ -363,11 +363,9 @@ font-size:15px;
+ 
+     border-radius:999px;
+ 
+-    background:rgba(255,255,255,.08);
+-
+-    border:1px solid rgba(255,255,255,.12);
++    background:#1E3A8A;
+ 
+-    backdrop-filter:blur(18px);
++    border:1px solid #3B82F6;
+ 
+     color:#fff;
+ 
+@@ -524,12 +522,9 @@ font-size:15px;
+ 
+     border-radius:30px;
+ 
+-    background:rgba(255,255,255,.94);
+-
+-    border:1px solid rgba(255,255,255,.22);
++    background:#FFFFFF;
+ 
+-    backdrop-filter:blur(24px);
+-    -webkit-backdrop-filter:blur(24px);
++    border:1px solid #DBEAFE;
+ 
+     overflow:hidden;
+ 
+@@ -2042,18 +2037,16 @@ box-shadow:0 8px 18px rgba(15,23,42,.06);
+ 
+ .hero-badge{
+ 
+-    background:rgba(255,255,255,.18);
++    background:#1E40AF;
+ 
+     color:#fff;
+ 
+-    border:1px solid rgba(255,255,255,.25);
++    border:1px solid #60A5FA;
+ 
+     padding:10px 20px;
+ 
+     border-radius:999px;
+ 
+-    backdrop-filter:blur(16px);
+-
+     font-weight:600;
+ }
+ /* ==========================================
+@@ -2240,59 +2233,14 @@ filter:drop-shadow(0 6px 16px rgba(0,0,0,.08));
+ 
+ }
+ /* ==========================
+-   TIME THEMES
++   TIME THEMES (ROYAL BLUE)
+ ========================== */
+ 
+-.hero-morning{
+-
+-    background:
+-    linear-gradient(
+-        135deg,
+-        #FFB86B 0%,
+-        #FFD27D 35%,
+-        #FFE8B3 70%,
+-        #CFEFFF 100%
+-    );
+-
+-}
+-
+-.hero-afternoon{
+-
+-    background:
+-    linear-gradient(
+-        135deg,
+-        #4F8DFF 0%,
+-        #6CB8FF 40%,
+-        #87CEFA 70%,
+-        #BFE8FF 100%
+-    );
+-
+-}
+-
+-.hero-evening{
+-
+-    background:
+-    linear-gradient(
+-        135deg,
+-        #4B3F72 0%,
+-        #8E5DA2 35%,
+-        #FF8A5C 75%,
+-        #FFD56B 100%
+-    );
+-
+-}
+-
++.hero-morning,
++.hero-afternoon,
++.hero-evening,
+ .hero-night{
+-
+-    background:
+-    linear-gradient(
+-        135deg,
+-        #071330 0%,
+-        #0B1F4A 35%,
+-        #153D78 70%,
+-        #285CA8 100%
+-    );
+-
++    background: linear-gradient(135deg, #0F2557 0%, #1E3A8A 48%, #1D4ED8 100%);
+ }
+ .wave-hand{
+     display:inline-block;
+@@ -3426,9 +3374,7 @@ opacity:1;
+     position:fixed;
+     inset:0;
+ 
+-    background:rgba(15,23,42,.55);
+-
+-    backdrop-filter:blur(8px);
++    background:rgba(15,23,42,.68);
+ 
+     display:flex;
+     justify-content:center;
+@@ -3669,14 +3615,14 @@ opacity:1;
+ 
+     cursor:pointer;
+ 
+-    background:rgba(255,255,255,.12);
++    background:#1E3A8A;
+ 
+-    backdrop-filter:blur(18px);
++    border:1px solid #3B82F6;
+ 
+-    border:1px solid rgba(255,255,255,.18);
++    color:#FFFFFF;
+ 
+     box-shadow:
+-        0 12px 35px rgba(0,0,0,.25);
++        0 8px 20px rgba(15,23,42,.22);
+ 
+     z-index:9999;
+ 
+@@ -3702,14 +3648,12 @@ opacity:1;
+ 
+     border-radius:18px;
+ 
+-    background:rgba(20,24,35,.82);
+-
+-    backdrop-filter:blur(20px);
++    background:#0F2557;
+ 
+-    border:1px solid rgba(255,255,255,.12);
++    border:1px solid #2563EB;
+ 
+     box-shadow:
+-        0 20px 45px rgba(0,0,0,.35);
++        0 16px 36px rgba(15,23,42,.35);
+ 
+     display:none;
+ 
+@@ -4310,10 +4254,9 @@ opacity:1;
+   gap: 10px;
+   padding: 9px;
+   margin-top: 18px;
+-  border: 1px solid rgba(255,255,255,.16);
++  border: 1px solid #2563EB;
+   border-radius: 20px;
+-  background: rgba(8,18,44,.22);
+-  backdrop-filter: blur(12px);
++  background: #0F2557;
+ }
+ .lt-action {
+   flex: 1;
+@@ -4757,310 +4700,433 @@ button.lt-chip:hover:not(:disabled) { border-color: var(--lt-primary); color: va
+ .target-done.is-done .target-tick{background:#34D399;border-color:#34D399;color:#fff}
+ 
+ /* ==========================================================
+-   NEUMORPHISM (soft UI) THEME — Super 75 Student Dashboard
++   ROYAL BLUE SOLID UI THEME — Super 75 Student Dashboard
+    ----------------------------------------------------------
+-   Ye block style.css ke end me append hota hai, isliye ye har
+-   pehle wale rule ko override karta hai. Sirf rang + shadow +
+-   border badle jaate hain — layout/padding/width nahi, taaki
+-   mobile media queries waise hi kaam karein jaise ab kar rahi hain.
+-   Base:  --bg #E9EDF5 · raised #E9EDF5 · inset (pressed) states
++   Preserves original layout, spacing & responsive breakpoints
++   while replacing neumorphism & glassmorphism with crisp,
++   solid Royal Blue surfaces (#0F2557 · #1E3A8A · #1D4ED8 · #FFFFFF).
+ ========================================================== */
+ :root {
+-  /* surfaces */
+-  --neu-bg: #E9EDF5;
+-  --neu-surface: #E9EDF5;
+-  --neu-surface-2: #EDF1F8;
+-  /* shadows */
+-  --neu-raised: 11px 11px 26px rgba(163,177,198,.52), -11px -11px 26px rgba(255,255,255,.95);
+-  --neu-raised-sm: 6px 6px 15px rgba(163,177,198,.55), -6px -6px 15px rgba(255,255,255,.95);
+-  --neu-inset: inset 6px 6px 13px rgba(163,177,198,.5), inset -6px -6px 13px rgba(255,255,255,.95);
+-  --neu-inset-sm: inset 4px 4px 9px rgba(163,177,198,.45), inset -4px -4px 9px rgba(255,255,255,.95);
+-  /* text */
+-  --neu-ink: #3C4761;
+-  --neu-ink-2: #55617D;
+-  --neu-muted: #6E7C9A;
+-  /* accents (soft, matte) */
+-  --neu-accent: #5B6EE1;
+-  --neu-accent-2: #6C7CF0;
+-  --neu-mint: #2AA47A;
+-  --neu-peach: #D98343;
+-  --neu-lilac: #7C6BD8;
+-  --neu-coral: #D96A85;
+-  --neu-gold: #C79331;
+-  --neu-hair: rgba(255,255,255,.72);
++  --royal-950: #0A1938;
++  --royal-900: #0F2557;
++  --royal-800: #1E3A8A;
++  --royal-700: #1D4ED8;
++  --royal-600: #2563EB;
++  --royal-500: #3B82F6;
++  --royal-100: #DBEAFE;
++  --royal-50: #EFF6FF;
++  --canvas-bg: #F4F7FE;
++  --surface-solid: #FFFFFF;
++  --surface-subtle: #F8FAFC;
++  --ink-strong: #0F172A;
++  --ink-body: #1E293B;
++  --ink-muted: #64748B;
++  --border-crisp: #E2E8F0;
++  --border-royal: #DBEAFE;
++  --shadow-card: 0 2px 8px rgba(15, 23, 42, 0.05);
++  --shadow-elevated: 0 10px 24px rgba(15, 37, 87, 0.10);
++}
++
++/* Enforce zero glassmorphism across all surfaces */
++*, *::before, *::after {
++  backdrop-filter: none !important;
++  -webkit-backdrop-filter: none !important;
+ }
+ 
+ /* ---------- page canvas ---------- */
+-html, body { background: var(--neu-bg) !important; }
+-body { color: var(--neu-ink);
+-  background-image: none !important; }
+-.app-shell { background: var(--neu-bg) !important; }
++html, body { background: var(--canvas-bg) !important; }
++body {
++  color: var(--ink-strong);
++  background-image: none !important;
++}
++.app-shell { background: var(--canvas-bg) !important; }
+ .main { background: transparent !important; }
+ .view, .view-container { background: transparent !important; }
+ 
+-/* ---------- sidebar ---------- */
++/* ---------- Clean, Eye-Friendly Light Royal Blue Sidebar ---------- */
+ .sidebar {
+-  background: var(--neu-bg) !important;
+-  border-right: 1px solid var(--neu-hair) !important;
+-  box-shadow: 12px 0 30px rgba(163,177,198,.35) !important;
++  background: #FFFFFF !important;
++  border-right: 1px solid #E2E8F0 !important;
++  box-shadow: 2px 0 12px rgba(15, 23, 42, 0.03) !important;
+ }
+ .sidebar-top { background: transparent !important; }
+-.sidebar-divider { background: rgba(163,177,198,.28) !important; height: 1px !important; }
++.sidebar .brand-info h3 { color: #0F172A !important; }
++.sidebar .brand-info span { color: #64748B !important; }
++.sidebar .app-version, .sidebar .version-title, .sidebar #app-version { color: #94A3B8 !important; }
++.sidebar-divider { background: #E2E8F0 !important; height: 1px !important; }
+ .nav-item {
+-  background: var(--neu-bg);
+-  color: var(--neu-ink-2) !important;
++  background: transparent !important;
++  color: #475569 !important;
+   border: 1px solid transparent !important;
+-  box-shadow: var(--neu-raised-sm);
+-  border-radius: 16px !important;
+-  transition: .18s ease;
++  box-shadow: none !important;
++  border-radius: 12px !important;
++  transition: background-color .16s ease, color .16s ease, border-color .16s ease;
++}
++.nav-item i { color: #64748B !important; }
++.nav-item:hover {
++  background: #F4F7FE !important;
++  color: #1D4ED8 !important;
++  box-shadow: none !important;
+ }
+-.nav-item:hover { color: var(--neu-accent) !important; box-shadow: var(--neu-raised); }
++.nav-item:hover i { color: #2563EB !important; }
+ .nav-item.active,
+ .nav-item[aria-current="page"] {
+-  background: var(--neu-bg) !important;
+-  color: var(--neu-accent) !important;
+-  border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-inset) !important;
+-}
+-.nav-item.active span, .nav-item.active i { color: var(--neu-accent) !important; }
+-.logout { color: var(--neu-coral) !important; }
++  background: #EFF6FF !important;
++  color: #1D4ED8 !important;
++  border: 1px solid #BFDBFE !important;
++  font-weight: 700 !important;
++  box-shadow: none !important;
++}
++.nav-item.active span, .nav-item.active i { color: #1D4ED8 !important; }
++.logout {
++  background: #FFF5F5 !important;
++  border: 1px solid #FEE2E2 !important;
++  color: #DC2626 !important;
++}
++.logout i { color: #DC2626 !important; }
++.logout:hover {
++  background: #FEE2E2 !important;
++  border-color: #FECACA !important;
++  color: #B91C1C !important;
++}
++.logout:hover i { color: #B91C1C !important; }
+ 
+ /* ---------- topbar ---------- */
+ .topbar {
+-  background: var(--neu-bg) !important;
+-  border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-raised) !important;
++  background: var(--surface-solid) !important;
++  border: 1px solid var(--border-royal) !important;
++  box-shadow: var(--shadow-card) !important;
+ }
+-.topbar-title, .topbar-center h2 { color: var(--neu-ink) !important; }
+-.topbar-subtitle { color: var(--neu-muted) !important; }
++.topbar-title, .topbar-center h2 { color: var(--ink-strong) !important; }
++.topbar-subtitle { color: var(--ink-muted) !important; }
+ .topbar-card, .streak-card {
+-  background: var(--neu-bg) !important;
+-  border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-raised-sm) !important;
++  background: var(--royal-50) !important;
++  border: 1px solid var(--royal-100) !important;
++  box-shadow: none !important;
++}
++.topbar-card i, .notif-bell i { color: var(--royal-700) !important; }
++.notif-bell {
++  background: var(--royal-50) !important;
++  border: 1px solid var(--royal-100) !important;
++  box-shadow: none !important;
+ }
+-.topbar-card i { color: var(--neu-accent) !important; }
+ 
+-/* ---------- cards ---------- */
+-.card, .login-card, .profile-card, .password-card, .announcement-card,
++/* ---------- solid crisp cards ---------- */
++.card, .profile-card, .password-card, .announcement-card,
+ .mentor-notes-container, .notes-list, .notif-panel, .modal-card, .modal,
+ .data-table-holder, .table-wrap, .chart-holder, .two-col > .card {
+-  background: var(--neu-bg) !important;
+-  border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-raised) !important;
++  background: var(--surface-solid) !important;
++  border: 1px solid var(--border-crisp) !important;
++  box-shadow: var(--shadow-card) !important;
+ }
+-.card-head h3, .card-head h2, .card h3, .card h2 { color: var(--neu-ink) !important; }
++.card-head h3, .card-head h2, .card h3, .card h2 { color: var(--ink-strong) !important; }
+ .card-icon {
+-  background: var(--neu-bg) !important;
+-  box-shadow: var(--neu-raised-sm) !important;
+-  border-radius: 16px !important;
+-  color: var(--neu-accent) !important;
++  background: var(--royal-50) !important;
++  border: 1px solid var(--royal-100) !important;
++  box-shadow: none !important;
++  border-radius: 14px !important;
++  color: var(--royal-700) !important;
++}
++
++/* ---------- Soothing Royal Blue welcome strip ---------- */
++.welcome-strip {
++  background: linear-gradient(135deg, #1E40AF 0%, #2563EB 56%, #3B82F6 100%) !important;
++  border: 1px solid #2563EB !important;
++  box-shadow: 0 8px 22px rgba(37, 99, 235, 0.14) !important;
++}
++.welcome-strip .hero-cloud,
++.welcome-strip .hero-sun,
++.welcome-strip .hero-overlay {
++  display: none !important;
++}
++.welcome-strip .eyebrow { color: #DBEAFE !important; }
++.welcome-strip .hello,
++.welcome-strip .hello span { color: #FFFFFF !important; }
++.welcome-strip .sub { color: #EFF6FF !important; }
++.welcome-strip .hero-badge {
++  background: #1D4ED8 !important;
++  border: 1px solid #93C5FD !important;
++  color: #FFFFFF !important;
++  box-shadow: none !important;
+ }
+-/* hero strip: decorative colours rakhe hain, sirf soft frame diya */
+-.welcome-strip { box-shadow: var(--neu-raised) !important; border: 1px solid var(--neu-hair) !important; }
+ 
+ /* ---------- KPI ---------- */
+ .kpi {
+-  background: var(--neu-bg) !important;
+-  border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-raised) !important;
+-}
+-.kpi:hover { box-shadow: var(--neu-raised), 0 0 0 1px rgba(255,255,255,.5) inset; }
+-.kpi-kabel, .kpi-label { color: var(--neu-muted) !important; letter-spacing: .06em; }
+-.kpi-value { color: var(--neu-ink) !important; }
+-.kpi-icon { background: var(--neu-bg) !important; box-shadow: var(--neu-inset-sm) !important; border-radius: 14px !important; }
+-.kpi-blue .kpi-icon { color: var(--neu-accent) !important; }
+-.kpi-mint .kpi-icon { color: var(--neu-mint) !important; }
+-.kpi-lilac .kpi-icon { color: var(--neu-lilac) !important; }
+-.kpi-peach .kpi-icon { color: var(--neu-peach) !important; }
+-.kpi-foot { color: var(--neu-muted) !important; }
+-
+-/* rank widgets */
+-.rank-card, .rank-display, .rank-tile, .rank-badge {
+-  background: var(--neu-bg) !important;
+-  border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-raised) !important;
+-}
+-.rank-num, .rt-value { color: var(--neu-ink) !important; }
+-.rt-label, .rank-label { color: var(--neu-muted) !important; }
+-.rank-progress, .rank-progress-bar { background: var(--neu-bg) !important; box-shadow: var(--neu-inset-sm) !important; }
+-.rank-progress-fill { background: linear-gradient(135deg, #7C8CF8, #5566D8) !important; }
+-
+-/* ---------- forms (pressed / inset) ---------- */
++  background: var(--surface-solid) !important;
++  border: 1px solid var(--border-crisp) !important;
++  border-top: 3px solid var(--royal-700) !important;
++  box-shadow: var(--shadow-card) !important;
++}
++.kpi:hover {
++  border-color: var(--royal-500) !important;
++  box-shadow: var(--shadow-elevated) !important;
++}
++.kpi-kabel, .kpi-label { color: var(--ink-muted) !important; letter-spacing: .06em; }
++.kpi-value { color: var(--ink-strong) !important; }
++.kpi-icon {
++  background: var(--royal-50) !important;
++  border: 1px solid var(--royal-100) !important;
++  box-shadow: none !important;
++  border-radius: 12px !important;
++  color: var(--royal-700) !important;
++}
++.kpi-blue .kpi-icon { color: var(--royal-700) !important; }
++.kpi-mint .kpi-icon { color: #059669 !important; background: #ECFDF5 !important; border-color: #A7F3D0 !important; }
++.kpi-lilac .kpi-icon { color: var(--royal-600) !important; }
++.kpi-peach .kpi-icon { color: #D97706 !important; background: #FFFBEB !important; border-color: #FDE68A !important; }
++.kpi-foot { color: var(--ink-muted) !important; }
++
++/* ---------- rank & progress widgets ---------- */
++.rank-card, .rank-display, .rank-tile {
++  background: var(--surface-solid) !important;
++  border: 1px solid var(--border-crisp) !important;
++  box-shadow: var(--shadow-card) !important;
++}
++.rank-badge {
++  background: var(--royal-50) !important;
++  border: 1px solid var(--royal-100) !important;
++  color: var(--royal-700) !important;
++  box-shadow: none !important;
++}
++.rank-num, .rt-value { color: var(--royal-700) !important; }
++.rt-label, .rank-label { color: var(--ink-muted) !important; }
++.progress-bar, .rank-progress, .rank-progress-bar {
++  background: #E2E8F0 !important;
++  box-shadow: none !important;
++}
++.progress-fill, .rank-progress-fill {
++  background: linear-gradient(90deg, #1E3A8A, #2563EB) !important;
++}
++
++/* ---------- forms ---------- */
+ .field-control, .select-control, .choice-other-input,
+ input[type="text"], input[type="password"], input[type="number"],
+ input[type="email"], input[type="date"], input[type="search"], textarea, select {
+-  background: var(--neu-bg) !important;
+-  border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-inset) !important;
+-  color: var(--neu-ink) !important;
+-}
+-.field-control input, .field-control select, .field-control textarea { box-shadow: none !important; background: transparent !important; }
+-.field-label { color: var(--neu-muted) !important; }
+-.field-control::placeholder, input::placeholder, textarea::placeholder { color: #97A3BC !important; }
++  background: var(--surface-solid) !important;
++  border: 1px solid #CBD5E1 !important;
++  box-shadow: none !important;
++  color: var(--ink-strong) !important;
++}
++.field-control input, .field-control select, .field-control textarea {
++  box-shadow: none !important;
++  background: transparent !important;
++  border: 0 !important;
++}
++.field-label { color: var(--ink-body) !important; font-weight: 600; }
++.field-control::placeholder, input::placeholder, textarea::placeholder { color: #94A3B8 !important; }
+ .field-control:focus-within, .select-control:focus-within,
+ input:focus, textarea:focus, select:focus {
+-  box-shadow: var(--neu-inset), 0 0 0 3px rgba(91,110,225,.18) !important;
+-  border-color: rgba(91,110,225,.45) !important;
++  box-shadow: 0 0 0 3px rgba(29, 78, 216, 0.16) !important;
++  border-color: var(--royal-700) !important;
++}
++.otp-input {
++  background: var(--surface-solid) !important;
++  box-shadow: none !important;
++  border: 1px solid #CBD5E1 !important;
+ }
+-.otp-input { background: var(--neu-bg) !important; box-shadow: var(--neu-inset-sm) !important; border: 1px solid var(--neu-hair) !important; }
+ 
+ /* ---------- buttons ---------- */
+ .btn, .btn-secondary, .btn-icon, .note-viewer-btn, .btn-ghost {
+-  background: var(--neu-bg) !important;
+-  color: var(--neu-ink) !important;
+-  border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-raised-sm) !important;
+-  border-radius: 14px !important;
+-}
+-.btn:hover, .btn-secondary:hover, .btn-icon:hover { box-shadow: var(--neu-raised) !important; transform: none; }
+-.btn:active, .btn-secondary:active, .btn-icon:active,
+-.btn-primary:active, .note-viewer-btn:active {
+-  box-shadow: var(--neu-inset) !important; transform: none;
++  background: var(--surface-solid) !important;
++  color: var(--ink-body) !important;
++  border: 1px solid #CBD5E1 !important;
++  box-shadow: none !important;
++  border-radius: 12px !important;
++}
++.btn:hover, .btn-secondary:hover, .btn-icon:hover {
++  background: var(--royal-50) !important;
++  border-color: var(--royal-500) !important;
++  color: var(--royal-700) !important;
++  box-shadow: none !important;
++  transform: none;
+ }
+ .btn-primary, .btn-login {
+-  background: linear-gradient(135deg, #7C8CF8, #5566D8) !important;
+-  color: #fff !important;
+-  border: 1px solid rgba(255,255,255,.45) !important;
+-  box-shadow: var(--neu-raised-sm) !important;
+-  border-radius: 14px !important;
++  background: var(--royal-700) !important;
++  color: #FFFFFF !important;
++  border: 1px solid var(--royal-800) !important;
++  box-shadow: 0 4px 12px rgba(29, 78, 216, 0.24) !important;
++  border-radius: 12px !important;
++}
++.btn-primary:hover, .btn-login:hover {
++  background: var(--royal-800) !important;
++  box-shadow: 0 6px 16px rgba(30, 58, 138, 0.30) !important;
+ }
+-.btn-primary:hover, .btn-login:hover { box-shadow: var(--neu-raised), 0 8px 18px rgba(91,110,225,.28) !important; }
+-.btn-primary i, .btn-login i { color: #fff !important; }
++.btn-primary i, .btn-login i { color: #FFFFFF !important; }
+ 
+ /* segmented control */
+-.segmented { background: var(--neu-bg) !important; box-shadow: var(--neu-inset-sm) !important; border: 1px solid var(--neu-hair) !important; border-radius: 14px !important; }
+-.segmented button, .segmented .seg-item { color: var(--neu-muted) !important; box-shadow: none !important; background: transparent !important; border-radius: 12px !important; }
++.segmented {
++  background: #F1F5F9 !important;
++  box-shadow: none !important;
++  border: 1px solid var(--border-crisp) !important;
++  border-radius: 12px !important;
++}
++.segmented button, .segmented .seg-item {
++  color: var(--ink-muted) !important;
++  box-shadow: none !important;
++  background: transparent !important;
++  border-radius: 10px !important;
++}
+ .segmented button.active, .segmented .seg-item.active, .segmented button[aria-selected="true"] {
+-  background: var(--neu-bg) !important; color: var(--neu-accent) !important;
+-  box-shadow: var(--neu-raised-sm) !important;
++  background: var(--royal-700) !important;
++  color: #FFFFFF !important;
++  box-shadow: none !important;
+ }
+ 
+-/* ---------- chips / tags / badges (soft tinted) ---------- */
+-.chip, .tag, .hero-tag, .chip-list .chip, .user-chip {
+-  background: var(--neu-bg) !important;
+-  border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-raised-sm) !important;
+-  color: var(--neu-ink-2) !important;
++/* ---------- chips / tags / badges ---------- */
++.chip, .tag, .chip-list .chip, .user-chip {
++  background: var(--royal-50) !important;
++  border: 1px solid var(--royal-100) !important;
++  box-shadow: none !important;
++  color: var(--royal-800) !important;
++}
++.user-chip {
++  background: var(--surface-solid) !important;
++  border: 1px solid var(--border-crisp) !important;
++  color: var(--ink-strong) !important;
++}
++.avatar {
++  background: var(--royal-700) !important;
++  color: #FFFFFF !important;
+ }
+ .choice-chip {
+-  background: var(--neu-bg) !important;
+-  border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-raised-sm) !important;
+-  color: var(--neu-ink) !important;
++  background: var(--surface-solid) !important;
++  border: 1px solid #CBD5E1 !important;
++  box-shadow: none !important;
++  color: var(--ink-body) !important;
+ }
+ .choice-chip.active, .choice-chip.selected, .choice-chip[aria-pressed="true"] {
+-  color: var(--neu-accent) !important;
+-  box-shadow: var(--neu-inset) !important;
++  background: var(--royal-50) !important;
++  border-color: var(--royal-700) !important;
++  color: var(--royal-700) !important;
++  box-shadow: none !important;
+ }
+-.difficulty-easy { background: rgba(42,164,122,.14) !important; color: #1F7A5A !important; box-shadow: none !important; }
+-.difficulty-medium { background: rgba(199,147,49,.16) !important; color: #8A6516 !important; box-shadow: none !important; }
+-.difficulty-hard { background: rgba(217,106,133,.16) !important; color: #A63D5C !important; box-shadow: none !important; }
+-.notif-badge { background: var(--neu-coral) !important; color: #fff !important; }
++.difficulty-easy { background: #ECFDF5 !important; color: #047857 !important; box-shadow: none !important; }
++.difficulty-medium { background: #FFFBEB !important; color: #B45309 !important; box-shadow: none !important; }
++.difficulty-hard { background: #FEF2F2 !important; color: #B91C1C !important; box-shadow: none !important; }
++.notif-badge { background: #DC2626 !important; color: #FFFFFF !important; }
+ 
+ /* ---------- tables ---------- */
+-.table-wrap, .data-table-holder { padding: 6px; border-radius: 18px; }
++.table-wrap, .data-table-holder { padding: 6px; border-radius: 14px; }
+ .data-table, .lb-table { background: transparent !important; }
+ .data-table thead th, .lb-table thead th {
+-  background: var(--neu-bg) !important; color: var(--neu-muted) !important;
+-  box-shadow: var(--neu-inset-sm) !important; border: none !important;
++  background: var(--royal-50) !important;
++  color: var(--royal-800) !important;
++  box-shadow: none !important;
++  border-bottom: 1px solid var(--royal-100) !important;
+ }
+ .data-table tbody tr, .lb-table tbody tr { background: transparent !important; box-shadow: none !important; }
+-.data-table tbody tr + tr td, .lb-table tbody tr + tr td { border-top: 1px solid rgba(163,177,198,.28) !important; }
+-.data-table tbody tr:hover, .lb-table tbody tr:hover { background: rgba(255,255,255,.55) !important; }
+-.data-table td, .lb-table td { color: var(--neu-ink-2) !important; border-color: rgba(163,177,198,.28) !important; }
+-.data-table .you, .lb-table .you, .data-table tr.highlight { background: rgba(124,140,248,.14) !important; }
++.data-table tbody tr + tr td, .lb-table tbody tr + tr td { border-top: 1px solid var(--border-crisp) !important; }
++.data-table tbody tr:hover, .lb-table tbody tr:hover { background: #F8FAFC !important; }
++.data-table td, .lb-table td { color: var(--ink-body) !important; border-color: var(--border-crisp) !important; }
++.data-table .you, .lb-table .you, .data-table tr.highlight { background: var(--royal-50) !important; }
+ 
+-/* ---------- announcements / notes / messages ---------- */
++/* ---------- announcements / notes / modals ---------- */
+ .announcement-item, .announcement-content, .announcement-top {
+-  background: var(--neu-bg) !important; border: 1px solid var(--neu-hair) !important;
++  background: var(--surface-subtle) !important;
++  border: 1px solid var(--border-crisp) !important;
+ }
+-.announcement-dot { background: var(--neu-accent) !important; }
++.announcement-dot { background: var(--royal-700) !important; }
+ .notes-list .note-item, .note-card, .mentor-note {
+-  background: var(--neu-bg) !important; border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-raised-sm) !important;
++  background: var(--surface-solid) !important;
++  border: 1px solid var(--border-crisp) !important;
++  box-shadow: var(--shadow-card) !important;
+ }
+ .modal-overlay, .note-viewer-overlay {
+-  background: rgba(206,214,228,.62) !important;
+-  backdrop-filter: blur(6px);
+-  -webkit-backdrop-filter: blur(6px);
++  background: rgba(10, 25, 56, 0.72) !important;
++}
++.note-viewer-frame {
++  background: var(--surface-solid) !important;
++  box-shadow: none !important;
++  border: 1px solid var(--border-crisp) !important;
++  border-radius: 14px !important;
+ }
+-.note-viewer-frame { background: var(--neu-bg) !important; box-shadow: var(--neu-inset) !important; border-radius: 14px !important; }
+ 
+-/* ---------- today's target tick (v2.6.3) ---------- */
++/* ---------- today's target tick ---------- */
+ .target-done {
+-  background: var(--neu-bg) !important;
+-  color: var(--neu-ink) !important;
+-  border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-raised-sm) !important;
+-  border-radius: 14px !important;
++  background: var(--surface-solid) !important;
++  color: var(--ink-body) !important;
++  border: 1px solid #CBD5E1 !important;
++  box-shadow: none !important;
++  border-radius: 12px !important;
+ }
+-.target-done:hover { box-shadow: var(--neu-raised) !important; }
++.target-done:hover { border-color: var(--royal-600) !important; }
+ .target-done .target-tick {
+-  background: var(--neu-bg) !important;
+-  box-shadow: var(--neu-inset-sm) !important;
+-  color: var(--neu-muted) !important;
+-  border-radius: 10px !important;
++  background: var(--surface-subtle) !important;
++  box-shadow: none !important;
++  color: var(--ink-muted) !important;
++  border-radius: 8px !important;
+ }
+ .target-done.is-done, .target-done[aria-pressed="true"], .target-done.done {
+-  background: linear-gradient(135deg, #45BE93, #2AA47A) !important;
+-  color: #fff !important;
+-  border-color: rgba(255,255,255,.5) !important;
+-  box-shadow: var(--neu-raised-sm) !important;
++  background: #059669 !important;
++  color: #FFFFFF !important;
++  border-color: #047857 !important;
++  box-shadow: none !important;
+ }
+ .target-done.is-done .target-tick, .target-done[aria-pressed="true"] .target-tick, .target-done.done .target-tick {
+-  background: rgba(255,255,255,.28) !important; color: #fff !important; box-shadow: none !important;
++  background: rgba(255, 255, 255, 0.22) !important;
++  color: #FFFFFF !important;
++  box-shadow: none !important;
+ }
+-.target-done.is-done .target-done-label, .target-done[aria-pressed="true"] .target-done-label { color: #fff !important; }
++.target-done.is-done .target-done-label, .target-done[aria-pressed="true"] .target-done-label { color: #FFFFFF !important; }
+ 
+-/* ---------- login screen ---------- */
+-/* dark gradient hero -> soft neutral canvas; text soft-ink me, accent lilac */
++/* ---------- login screen (Calm Light Royal Blue Split) ---------- */
+ .login-wrap {
+-  background: var(--neu-bg) !important;
+-  background-image:
+-    radial-gradient(circle at 12% 12%, rgba(124,140,248,.18), transparent 34%),
+-    radial-gradient(circle at 88% 82%, rgba(42,164,122,.14), transparent 36%) !important;
+-}
+-.login-bg-orbs { opacity: .35 !important; }
+-.login-bg-orbs span { filter: blur(6px) saturate(.8); }
+-.login-hero .hero-network { opacity: .5 !important; }
+-.login-hero .hero-network line { stroke: rgba(120,134,170,.42) !important; }
+-.login-hero .hero-network circle { fill: #fff !important; stroke: rgba(120,134,170,.5) !important; }
+-.login-hero .hero-content h1 { color: var(--neu-ink) !important; }
++  background: #EFF6FF !important;
++}
++.login-bg-orbs { display: none !important; }
++.login-hero .hero-network { opacity: .45 !important; }
++.login-hero .hero-network line { stroke: #93C5FD !important; }
++.login-hero .hero-network circle { fill: #2563EB !important; stroke: #FFFFFF !important; }
++.login-hero .hero-content h1 { color: #0F172A !important; }
+ .login-hero .hero-content h1 span {
+   background: none !important;
+-  -webkit-text-fill-color: var(--neu-accent) !important;
+-  color: var(--neu-accent) !important;
++  -webkit-text-fill-color: #1D4ED8 !important;
++  color: #1D4ED8 !important;
+ }
+-.login-hero .hero-content p { color: var(--neu-muted) !important; }
++.login-hero .hero-content p { color: #475569 !important; }
+ .login-hero .hero-tag {
+-  background: var(--neu-bg) !important;
+-  border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-raised-sm) !important;
+-  color: var(--neu-ink-2) !important;
++  background: #FFFFFF !important;
++  border: 1px solid #BFDBFE !important;
++  box-shadow: none !important;
++  color: #1D4ED8 !important;
+ }
+ .login-card {
+-  background: var(--neu-bg) !important;
+-  border: 1px solid var(--neu-hair) !important;
+-  box-shadow: var(--neu-raised) !important;
+-  border-radius: 26px !important;
+-}
+-.login-title, .login-sub, .brand-name, .brand-sub { color: var(--neu-ink) !important; }
+-.login-sub, .brand-sub { color: var(--neu-muted) !important; }
+-.login-error { background: rgba(217,106,133,.14) !important; color: #A63D5C !important; box-shadow: none !important; border: 1px solid rgba(217,106,133,.28) !important; }
++  background: #FFFFFF !important;
++  border: 1px solid #DBEAFE !important;
++  box-shadow: 0 12px 32px rgba(29, 78, 216, 0.08) !important;
++  border-radius: 22px !important;
++}
++.login-title, .brand-name { color: var(--ink-strong) !important; }
++.login-sub, .brand-sub { color: var(--ink-muted) !important; }
++.login-error {
++  background: #FEF2F2 !important;
++  color: #B91C1C !important;
++  box-shadow: none !important;
++  border: 1px solid #FECACA !important;
++}
+ .brand-badge, .logo-mark {
+-  background: linear-gradient(140deg, #7C8CF8, #5566D8) !important;
+-  box-shadow: var(--neu-raised-sm) !important; color: #fff !important;
++  background: var(--royal-700) !important;
++  box-shadow: none !important;
++  color: #FFFFFF !important;
+ }
+ 
+ /* ---------- misc surfaces ---------- */
+-.app-version, .version-title { color: var(--neu-muted) !important; }
+-.boot-loader { background: var(--neu-bg) !important; }
+-.boot-spinner { color: var(--neu-accent) !important; border-color: rgba(91,110,225,.25) !important; border-top-color: var(--neu-accent) !important; }
+-.toast, .flash { background: var(--neu-bg) !important; box-shadow: var(--neu-raised) !important; color: var(--neu-ink) !important; border: 1px solid var(--neu-hair) !important; }
++.boot-loader { background: var(--canvas-bg) !important; }
++.boot-spinner {
++  color: var(--royal-700) !important;
++  border-color: var(--royal-100) !important;
++  border-top-color: var(--royal-700) !important;
++}
++.toast, .flash {
++  background: var(--royal-900) !important;
++  box-shadow: var(--shadow-elevated) !important;
++  color: #FFFFFF !important;
++  border: 1px solid var(--royal-700) !important;
++}
+ ::-webkit-scrollbar { width: 10px; height: 10px; }
+-::-webkit-scrollbar-track { background: var(--neu-bg); }
+-::-webkit-scrollbar-thumb { background: #C9D2E2; border-radius: 8px; border: 2px solid var(--neu-bg); }
+-::-webkit-scrollbar-thumb:hover { background: #B4BFD4; }
++::-webkit-scrollbar-track { background: var(--canvas-bg); }
++::-webkit-scrollbar-thumb { background: #CBD5E1; border-radius: 8px; border: 2px solid var(--canvas-bg); }
++::-webkit-scrollbar-thumb:hover { background: #94A3B8; }
+ 
+ /* ---- Smart Targets checklist (webapp) ---- */
+ .st-days{display:flex;gap:8px;overflow-x:auto;padding:6px 2px 10px}
+@@ -5256,3 +5322,509 @@ input:focus, textarea:focus, select:focus {
  .ex-wa-row .ex-input { flex: 1; min-width: 140px; }
  .ex-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
  @media (max-width: 640px) { .ex-grid2 { grid-template-columns: 1fr; } }
 +
-+/* Subject-wise solved questions & sheet rows inside Daily Study Log */
-+.solved-rows { display: flex; flex-direction: column; gap: 10px; }
-+.solved-subject-card {
-+  border: 1px solid #E2E8F0;
-+  border-radius: 12px;
-+  padding: 10px 12px;
-+  background: #F8FAFC;
++/* ================================================================
++   CALM, NON-INTRUSIVE NOTIFICATION SYSTEM (v2.9.0)
++   - Bottom-right single compact toast (never covers topbar/bell)
++   - Clean Royal Blue Bell tray with opt-in & zero confirm popups
++   - Dismissible SW update notice & non-blocking Mentor note card
++================================================================ */
++.notif-toast-stack {
++  position: fixed !important;
++  top: auto !important;
++  bottom: 22px !important;
++  right: 22px !important;
++  left: auto !important;
++  z-index: 100000 !important;
++  display: flex !important;
++  flex-direction: column !important;
++  gap: 8px !important;
++  width: auto !important;
++  max-width: min(352px, calc(100vw - 28px)) !important;
++  pointer-events: none;
 +}
-+.solved-subject-head {
++
++.notif-toast {
++  pointer-events: auto;
++  position: relative;
++  overflow: hidden;
++  display: flex !important;
++  align-items: center !important;
++  gap: 11px !important;
++  min-width: 268px;
++  max-width: 352px;
++  margin: 0 !important;
++  padding: 11px 13px 13px 13px !important;
++  background: #FFFFFF !important;
++  border: 1px solid #DBEAFE !important;
++  border-left: 3.5px solid #2563EB !important;
++  border-radius: 13px !important;
++  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.09), 0 2px 6px rgba(15, 23, 42, 0.04) !important;
++  animation: calmToastIn 0.22s cubic-bezier(0.2, 0.8, 0.2, 1) forwards !important;
++  transition: opacity 0.18s ease, transform 0.18s ease;
++}
++
++.notif-toast.is-clickable { cursor: pointer; }
++.notif-toast.is-clickable:hover { border-color: #93C5FD !important; }
++.notif-toast.is-leaving {
++  opacity: 0 !important;
++  transform: translateY(10px) scale(0.98) !important;
++}
++
++.notif-toast.tone-success {
++  border-color: #D1FAE5 !important;
++  border-left-color: #10B981 !important;
++}
++.notif-toast.tone-error {
++  border-color: #FEE2E2 !important;
++  border-left-color: #EF4444 !important;
++}
++.notif-toast.tone-warning {
++  border-color: #FEF3C7 !important;
++  border-left-color: #F59E0B !important;
++}
++
++.notif-toast-icon {
++  width: 32px !important;
++  height: 32px !important;
++  border-radius: 9px !important;
++  flex-shrink: 0;
++  display: flex !important;
++  align-items: center !important;
++  justify-content: center !important;
++  background: #EFF6FF !important;
++  color: #1D4ED8 !important;
++  font-size: 14px !important;
++}
++.notif-toast.tone-success .notif-toast-icon {
++  background: #ECFDF5 !important;
++  color: #059669 !important;
++}
++.notif-toast.tone-error .notif-toast-icon {
++  background: #FEF2F2 !important;
++  color: #DC2626 !important;
++}
++.notif-toast.tone-warning .notif-toast-icon {
++  background: #FFFBEB !important;
++  color: #D97706 !important;
++}
++
++.notif-toast-body {
++  flex: 1;
++  min-width: 0;
++}
++.notif-toast-title {
++  font-weight: 700 !important;
++  font-size: 13px !important;
++  line-height: 1.3 !important;
++  color: #0F172A !important;
++  white-space: nowrap;
++  overflow: hidden;
++  text-overflow: ellipsis;
++}
++.notif-toast-sub {
++  font-size: 12px !important;
++  line-height: 1.35 !important;
++  color: #64748B !important;
++  margin-top: 2px !important;
++  display: -webkit-box;
++  -webkit-line-clamp: 2;
++  -webkit-box-orient: vertical;
++  overflow: hidden;
++}
++
++.notif-toast-close {
++  width: 24px;
++  height: 24px;
++  border-radius: 7px;
++  border: none;
++  background: transparent;
++  color: #94A3B8;
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  cursor: pointer;
++  flex-shrink: 0;
++  font-size: 12px;
++  transition: background 0.15s ease, color 0.15s ease;
++}
++.notif-toast-close:hover {
++  background: #F1F5F9;
++  color: #334155;
++}
++
++.notif-toast-bar {
++  position: absolute;
++  left: 0;
++  bottom: 0;
++  height: 2px;
++  width: 100%;
++  background: #93C5FD;
++  transform-origin: left center;
++  animation: calmToastBar var(--toast-ms, 3400ms) linear forwards;
++}
++.notif-toast.tone-success .notif-toast-bar { background: #6EE7B7; }
++.notif-toast.tone-error .notif-toast-bar { background: #FCA5A5; }
++.notif-toast.tone-warning .notif-toast-bar { background: #FCD34D; }
++.notif-toast.is-paused .notif-toast-bar { animation-play-state: paused; }
++
++@keyframes calmToastIn {
++  from { opacity: 0; transform: translateY(12px) scale(0.98); }
++  to { opacity: 1; transform: translateY(0) scale(1); }
++}
++@keyframes calmToastBar {
++  from { transform: scaleX(1); }
++  to { transform: scaleX(0); }
++}
++
++/* ---------- Notification Bell & Tray ---------- */
++.notif-panel {
++  width: 360px !important;
++  max-height: 440px !important;
++  border-radius: 16px !important;
++  border: 1px solid #E2E8F0 !important;
++  box-shadow: 0 16px 40px rgba(15, 23, 42, 0.11) !important;
++  overflow-y: auto;
++}
++.notif-panel-head {
++  position: sticky;
++  top: 0;
++  z-index: 2;
 +  display: flex;
 +  align-items: center;
 +  justify-content: space-between;
-+  font-weight: 700;
-+  font-size: 13.5px;
-+  color: #0F172A;
-+  margin-bottom: 8px;
++  padding: 13px 16px !important;
++  background: #FFFFFF !important;
++  border-bottom: 1px solid #F1F5F9 !important;
 +}
-+.solved-subject-tag {
-+  font-size: 11px;
-+  font-weight: 700;
-+  color: #2563EB;
++.notif-panel-title {
++  font-size: 14px;
++  font-weight: 800;
++  color: #0F172A;
++}
++.notif-panel-actions {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++}
++.notif-head-btn {
++  width: 28px;
++  height: 28px;
++  border-radius: 8px;
++  border: 1px solid #E2E8F0;
++  background: #F8FAFC;
++  color: #475569;
++  cursor: pointer;
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  font-size: 12px;
++  transition: all 0.15s ease;
++}
++.notif-head-btn:hover {
 +  background: #EFF6FF;
-+  border-radius: 999px;
-+  padding: 2px 8px;
++  border-color: #BFDBFE;
++  color: #1D4ED8;
 +}
-+.solved-subject-grid {
-+  display: grid;
-+  grid-template-columns: 135px 1fr;
-+  gap: 8px;
++.notif-head-clear {
++  border: 1px solid transparent;
++  background: transparent;
++  color: #64748B;
++  font-size: 12px;
++  font-weight: 600;
++  padding: 4px 8px;
++  border-radius: 7px;
++  cursor: pointer;
++  transition: all 0.15s ease;
 +}
-+@media (max-width: 520px) {
-+  .solved-subject-grid { grid-template-columns: 1fr; }
++.notif-head-clear:hover {
++  background: #FEF2F2;
++  color: #DC2626;
 +}
-+.solved-input {
-+  width: 100%;
-+  border: 1px solid #CBD5E1;
-+  border-radius: 9px;
-+  padding: 8px 10px;
-+  font-size: 13.5px;
-+  background: #FFFFFF;
-+  color: #0F172A;
++
++.notif-push-optin {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 10px;
++  padding: 10px 14px;
++  margin: 10px 12px 4px;
++  background: #EFF6FF;
++  border: 1px solid #DBEAFE;
++  border-radius: 11px;
 +}
-+.solved-input:focus {
-+  outline: none;
-+  border-color: #2563EB;
-+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
-+}
-+.solved-file-row {
-+  margin-top: 7px;
++.notif-push-optin-copy {
 +  display: flex;
 +  align-items: center;
 +  gap: 8px;
-+  font-size: 12px;
-+  color: #475569;
++  font-size: 12.5px;
++  font-weight: 600;
++  color: #1E3A8A;
 +}
-+.solved-file-row input[type="file"] { font-size: 12px; max-width: 100%; }
-+.solved-log-badges {
-+  display: flex;
-+  flex-wrap: wrap;
-+  gap: 4px;
-+  margin-top: 4px;
-+}
-+.solved-log-pill {
-+  display: inline-block;
-+  font-size: 11px;
++.notif-push-optin-btn {
++  border: none;
++  background: #1D4ED8;
++  color: #FFFFFF;
++  font-size: 11.5px;
 +  font-weight: 700;
++  padding: 5px 11px;
++  border-radius: 8px;
++  cursor: pointer;
++}
++.notif-push-optin-btn:hover { background: #1E40AF; }
++
++.notif-item {
++  display: flex;
++  align-items: flex-start;
++  gap: 11px;
++  padding: 12px 15px !important;
++  border-bottom: 1px solid #F1F5F9 !important;
++  transition: background 0.14s ease;
++}
++.notif-item[data-nav]:not([data-nav=""]) { cursor: pointer; }
++.notif-item:hover { background: #F8FAFC !important; }
++.notif-item.is-unread { background: #F8FAFF; }
++.notif-item-icon {
++  width: 34px !important;
++  height: 34px !important;
++  border-radius: 10px !important;
++  background: #EFF6FF !important;
++  color: #1D4ED8 !important;
++  font-size: 13px !important;
++}
++.notif-item-icon.type-streak { background: #FFFBEB !important; color: #D97706 !important; }
++.notif-item-icon.type-report { background: #ECFDF5 !important; color: #059669 !important; }
++.notif-item-content { flex: 1; min-width: 0; }
++.notif-item-top {
++  display: flex;
++  align-items: baseline;
++  justify-content: space-between;
++  gap: 8px;
++}
++.notif-item-title {
++  font-size: 13px !important;
++  font-weight: 700 !important;
++  color: #0F172A !important;
++  white-space: nowrap;
++  overflow: hidden;
++  text-overflow: ellipsis;
++}
++.notif-item-time {
++  font-size: 11px;
++  color: #94A3B8;
++  flex-shrink: 0;
++}
++.notif-item-sub {
++  font-size: 12px !important;
++  color: #475569 !important;
++  line-height: 1.4;
++  margin-top: 2px !important;
++  display: -webkit-box;
++  -webkit-line-clamp: 2;
++  -webkit-box-orient: vertical;
++  overflow: hidden;
++}
++.notif-item-tag {
++  display: inline-block;
++  margin-top: 6px;
++  font-size: 10px;
++  font-weight: 700;
++  letter-spacing: 0.03em;
++  text-transform: uppercase;
 +  padding: 2px 7px;
 +  border-radius: 6px;
-+  background: #ECFDF5;
-+  color: #047857;
-+  border: 1px solid #A7F3D0;
++  background: #F1F5F9;
++  color: #475569;
 +}
-diff --git a/test/proxy-password-recovery.test.mjs b/test/proxy-password-recovery.test.mjs
++
++.notif-empty {
++  padding: 32px 20px !important;
++  text-align: center;
++}
++.notif-empty-icon {
++  width: 42px;
++  height: 42px;
++  margin: 0 auto 10px;
++  border-radius: 12px;
++  background: #F8FAFC;
++  border: 1px solid #E2E8F0;
++  color: #94A3B8;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  font-size: 17px;
++}
++.notif-empty-title {
++  font-size: 13.5px;
++  font-weight: 700;
++  color: #334155;
++}
++.notif-empty-sub {
++  font-size: 12px;
++  color: #94A3B8;
++  margin-top: 4px;
++}
++
++/* ---------- Calm Non-Blocking Mentor Direct Note Card ---------- */
++.mentor-feedback-card {
++  position: fixed;
++  bottom: 22px;
++  right: 22px;
++  z-index: 99998;
++  width: min(350px, calc(100vw - 28px));
++  background: #FFFFFF;
++  border: 1px solid #BFDBFE;
++  border-left: 4px solid #1D4ED8;
++  border-radius: 14px;
++  padding: 14px 16px;
++  box-shadow: 0 12px 30px rgba(15, 23, 42, 0.11);
++  transition: opacity 0.2s ease, transform 0.2s ease;
++  animation: calmToastIn 0.22s ease;
++}
++.mentor-fb-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  margin-bottom: 6px;
++}
++.mentor-fb-badge {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  font-size: 11.5px;
++  font-weight: 800;
++  color: #1D4ED8;
++  background: #EFF6FF;
++  padding: 3px 9px;
++  border-radius: 999px;
++}
++.mentor-fb-close {
++  border: none;
++  background: transparent;
++  color: #94A3B8;
++  cursor: pointer;
++  padding: 4px;
++  border-radius: 6px;
++}
++.mentor-fb-close:hover { background: #F1F5F9; color: #334155; }
++.mentor-fb-meta {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  font-size: 12px;
++  color: #64748B;
++  margin-bottom: 8px;
++}
++.mentor-fb-meta b { color: #0F172A; }
++.mentor-fb-msg {
++  font-size: 13px;
++  line-height: 1.5;
++  color: #1E293B;
++  background: #F8FAFC;
++  border: 1px solid #F1F5F9;
++  border-radius: 10px;
++  padding: 10px 12px;
++  max-height: 140px;
++  overflow-y: auto;
++}
++.mentor-fb-foot {
++  margin-top: 10px;
++  display: flex;
++  justify-content: flex-end;
++}
++
++/* ---------- Compact Dismissible Update Banner ---------- */
++#update-banner:not([hidden]) {
++  position: fixed;
++  bottom: 22px;
++  right: 22px;
++  left: auto;
++  transform: none;
++  background: #FFFFFF;
++  color: #0F172A;
++  border: 1px solid #BFDBFE;
++  border-radius: 13px;
++  padding: 10px 12px;
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.09);
++  z-index: 99997;
++  max-width: min(350px, calc(100vw - 28px));
++  animation: calmToastIn 0.22s ease;
++}
++.update-banner-icon {
++  width: 30px;
++  height: 30px;
++  border-radius: 8px;
++  background: #EFF6FF;
++  color: #1D4ED8;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  font-size: 13px;
++  flex-shrink: 0;
++}
++.update-banner-copy {
++  display: flex;
++  flex-direction: column;
++  min-width: 0;
++  flex: 1;
++}
++.update-banner-copy b {
++  font-size: 12.5px;
++  font-weight: 700;
++  color: #0F172A;
++}
++.update-banner-copy span {
++  font-size: 11.5px;
++  color: #64748B;
++}
++#update-banner #update-btn {
++  background: #1D4ED8;
++  color: #FFFFFF;
++  border: none;
++  padding: 6px 12px;
++  border-radius: 8px;
++  font-size: 12px;
++  font-weight: 700;
++  cursor: pointer;
++  flex-shrink: 0;
++}
++#update-banner #update-btn:hover { background: #1E40AF; }
++#update-banner #update-dismiss-btn {
++  background: transparent;
++  color: #94A3B8;
++  border: none;
++  padding: 4px 6px;
++  border-radius: 6px;
++  cursor: pointer;
++  font-size: 12px;
++  flex-shrink: 0;
++}
++#update-banner #update-dismiss-btn:hover {
++  background: #F1F5F9;
++  color: #334155;
++}
++
++@media (max-width: 560px) {
++  .notif-toast-stack {
++    right: 14px !important;
++    left: 14px !important;
++    bottom: 16px !important;
++    max-width: none !important;
++  }
++  .notif-toast {
++    width: 100%;
++    max-width: none;
++  }
++  #update-banner:not([hidden]),
++  .mentor-feedback-card {
++    right: 14px;
++    left: 14px;
++    bottom: 16px;
++    width: auto;
++    max-width: none;
++  }
++}
++
+diff --git a/test/solved-sheets-separate.test.mjs b/test/solved-sheets-separate.test.mjs
 new file mode 100644
-index 0000000..c1d6b37
+index 0000000..c6c2cb0
 --- /dev/null
-+++ b/test/proxy-password-recovery.test.mjs
-@@ -0,0 +1,158 @@
-+import assert from "node:assert/strict";
++++ b/test/solved-sheets-separate.test.mjs
+@@ -0,0 +1,112 @@
 +import test from "node:test";
++import assert from "node:assert/strict";
 +
 +process.env.MENTOR_API_URL = "https://mentor.example.test";
-+process.env.APPS_SCRIPT_URL = "https://proof-only-script.must-not-run.invalid/exec";
 +const { default: handler } = await import("../api/proxy.js");
 +
-+const makeReq = (action, payload) => ({
-+  method: "POST",
-+  headers: {},
-+  body: { action, payload },
-+  query: {},
-+});
++const actor = {
++  "x-student-id": "UMP0101",
++  "x-session-password": "Demo@2026",
++};
 +
 +const makeRes = () => ({
 +  statusCode: 200,
-+  body: undefined,
 +  headers: {},
-+  status(code) {
-+    this.statusCode = code;
-+    return this;
-+  },
-+  setHeader(name, value) {
-+    this.headers[name.toLowerCase()] = value;
-+    return this;
-+  },
-+  json(body) {
-+    this.body = body;
-+    return this;
-+  },
++  body: null,
++  status(n) { this.statusCode = n; return this; },
++  setHeader(k, v) { this.headers[k.toLowerCase()] = v; },
++  json(b) { this.body = b; return this; },
 +});
 +
-+const withFetch = async (implementation, fn) => {
-+  const original = globalThis.fetch;
-+  globalThis.fetch = implementation;
-+  try {
-+    await fn();
-+  } finally {
-+    globalThis.fetch = original;
-+  }
-+};
-+
-+test("forgotPassword, verifyOTP and resetPassword route to MENTOR_API_URL and never call APPS_SCRIPT_URL", async () => {
-+  const calls = [];
-+  await withFetch(async (url, init) => {
-+    assert.ok(
-+      !String(url).includes("proof-only-script"),
-+      `Recovery must never hit APPS_SCRIPT_URL, got ${url}`
-+    );
-+    calls.push({ url, method: init.method, body: JSON.parse(init.body) });
-+    if (url.endsWith("/api/student-auth/forgot-password")) {
-+      return Response.json({
-+        result: {
-+          success: true,
-+          message: "A verification code has been sent to iq***5@gmail.com.",
-+        },
-+      });
-+    }
-+    if (url.endsWith("/api/student-auth/verify-otp")) {
-+      return Response.json({
-+        result: {
-+          success: true,
-+          message: "Code verified. You can now set a new password.",
-+        },
-+      });
-+    }
-+    if (url.endsWith("/api/student-auth/reset-password")) {
-+      return Response.json({
-+        result: {
-+          success: true,
-+          message: "Password reset successful. Sign in with your new password.",
-+        },
-+      });
-+    }
-+    throw new Error(`Unexpected URL: ${url}`);
-+  }, async () => {
-+    const fpRes = makeRes();
-+    await handler(
-+      makeReq("forgotPassword", { studentId: "UMP10000", email: "iqrasayyed135@gmail.com" }),
-+      fpRes
-+    );
-+    assert.equal(fpRes.statusCode, 200);
-+    assert.deepEqual(fpRes.body, {
-+      result: {
-+        success: true,
-+        message: "A verification code has been sent to iq***5@gmail.com.",
-+      },
-+    });
-+
-+    const otpRes = makeRes();
-+    await handler(
-+      makeReq("verifyOTP", { studentId: "UMP10000", otp: "482910" }),
-+      otpRes
-+    );
-+    assert.equal(otpRes.statusCode, 200);
-+    assert.equal(otpRes.body.result.success, true);
-+
-+    const rpRes = makeRes();
-+    await handler(
-+      makeReq("resetPassword", { studentId: "UMP10000", password: "NewStrongPass#2027" }),
-+      rpRes
-+    );
-+    assert.equal(rpRes.statusCode, 200);
-+    assert.equal(rpRes.body.result.success, true);
-+  });
-+
-+  assert.deepEqual(calls, [
-+    {
-+      url: "https://mentor.example.test/api/student-auth/forgot-password",
-+      method: "POST",
-+      body: { studentId: "UMP10000", email: "iqrasayyed135@gmail.com" },
-+    },
-+    {
-+      url: "https://mentor.example.test/api/student-auth/verify-otp",
-+      method: "POST",
-+      body: { studentId: "UMP10000", otp: "482910" },
-+    },
-+    {
-+      url: "https://mentor.example.test/api/student-auth/reset-password",
-+      method: "POST",
-+      body: { studentId: "UMP10000", password: "NewStrongPass#2027" },
-+    },
-+  ]);
-+});
-+
-+test("recovery preserves backend success:false rejections without falling back to APPS_SCRIPT_URL", async () => {
-+  await withFetch(async (url) => {
-+    assert.equal(url, "https://mentor.example.test/api/student-auth/verify-otp");
++test("getSolvedQuestions routes to /api/student-dashboard/get independently of getStudyLog", async () => {
++  const prevFetch = global.fetch;
++  let capturedUrl = "";
++  let capturedBody = null;
++  global.fetch = async (url, init) => {
++    capturedUrl = String(url);
++    capturedBody = JSON.parse(init.body);
 +    return Response.json({
-+      result: { success: false, message: "Incorrect verification code. 4 attempts left." },
++      found: true,
++      result: {
++        entries: [{ date: "2026-11-28", subjects: [{ subject: "DT", count: 14 }, { subject: "GST", count: 8 }] }],
++        totalQuestions: 22,
++        totalSheets: 2,
++        todaySubmitted: true,
++      },
 +    });
-+  }, async () => {
-+    const res = makeRes();
-+    await handler(makeReq("verifyOTP", { studentId: "UMP10000", otp: "000000" }), res);
-+    assert.equal(res.statusCode, 200);
-+    assert.deepEqual(res.body, {
-+      result: { success: false, message: "Incorrect verification code. 4 attempts left." },
-+    });
-+  });
-+});
-+
-+test("recovery upstream outage returns 502 and never falls back to APPS_SCRIPT_URL", async () => {
-+  let calls = 0;
-+  await withFetch(async (url) => {
-+    calls += 1;
-+    assert.equal(url, "https://mentor.example.test/api/student-auth/forgot-password");
-+    return Response.json({ detail: "Account recovery is temporarily unavailable." }, { status: 502 });
-+  }, async () => {
-+    const res = makeRes();
-+    await handler(
-+      makeReq("forgotPassword", { studentId: "UMP10000", email: "iqrasayyed135@gmail.com" }),
-+      res
-+    );
-+    assert.equal(res.statusCode, 502);
-+    assert.equal(res.body.error, "Account recovery is temporarily unavailable.");
-+    assert.equal(calls, 1);
-+  });
-+});
-diff --git a/test/solved-questions-study-log.test.mjs b/test/solved-questions-study-log.test.mjs
-new file mode 100644
-index 0000000..5eb8c48
---- /dev/null
-+++ b/test/solved-questions-study-log.test.mjs
-@@ -0,0 +1,127 @@
-+import test from "node:test";
-+import assert from "node:assert/strict";
-+import fs from "node:fs";
-+import path from "node:path";
-+import vm from "node:vm";
-+import { fileURLToPath } from "node:url";
-+
-+const __dirname = path.dirname(fileURLToPath(import.meta.url));
-+const root = path.resolve(__dirname, "..");
-+
-+test("index.html separates DT and GST in Daily Study Log and includes solved-questions section", () => {
-+  const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
-+  const subjectBlock = html.match(/id="tl-subjects-group"[\s\S]*?<\/div>/)?.[0] || "";
-+  assert.ok(subjectBlock.includes('value="DT"'), "Expected DT checkbox in #tl-subjects-group");
-+  assert.ok(subjectBlock.includes('value="GST"'), "Expected GST checkbox in #tl-subjects-group");
-+  assert.ok(!subjectBlock.includes('value="Taxation"'), "Taxation must be split into DT and GST");
-+  assert.ok(html.includes('id="tl-solved-section"'), "Expected #tl-solved-section in modal");
-+  assert.ok(html.includes('id="tl-solved-rows"'), "Expected #tl-solved-rows in modal");
-+});
-+
-+test("api.addStudyLog forwards structured solvedQuestions and uploads per-subject sheetFile", async () => {
-+  const apiSource = fs.readFileSync(path.join(root, "api.js"), "utf8");
-+  const calls = [];
-+  const storage = new Map([
-+    ["ump_student", JSON.stringify({ studentId: "UMP1001", password: "Pass@1001" })],
-+  ]);
-+  const sandbox = {
-+    window: { location: { origin: "https://student.example.test" }, addEventListener() {} },
-+    Date,
-+    AbortSignal,
-+    Response,
-+    localStorage: {
-+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
-+      setItem: (k, v) => storage.set(k, String(v)),
-+      removeItem: (k) => storage.delete(k),
-+    },
-+    sessionStorage: {
-+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
-+      setItem: (k, v) => storage.set(k, String(v)),
-+      removeItem: (k) => storage.delete(k),
-+    },
-+    atob: (b64) => Buffer.from(b64, "base64").toString("binary"),
-+    Uint8Array,
-+    Blob,
-+    URL,
-+    Error,
-+    Object,
-+    Array,
-+    String,
-+    Number,
-+    Boolean,
-+    JSON,
-+    Promise,
-+    setTimeout,
-+    clearTimeout,
-+    AbortController,
-+    fetch: async (url, init = {}) => {
-+      calls.push({ url, init });
-+      if (url === "/api/proof-capabilities") {
-+        return {
-+          ok: true,
-+          status: 200,
-+          json: async () => ({ protocol: "private-v1", private: true, maxBytes: 10485760 }),
-+        };
-+      }
-+      if (url === "/api/proof-upload") {
-+        const idx = calls.filter((c) => c.url === "/api/proof-upload").length;
-+        return {
-+          ok: true,
-+          status: 200,
-+          json: async () => ({
-+            success: true,
-+            fileId: `file_${idx}`,
-+            proofUrl: `/api/proof-file?fileId=file_${idx}`,
-+          }),
-+        };
-+      }
-+      if (url === "/api/proxy") {
-+        return {
-+          ok: true,
-+          status: 200,
-+          text: async () => JSON.stringify({ result: { success: true, totalSolved: 22 } }),
-+          json: async () => ({ result: { success: true, totalSolved: 22 } }),
-+        };
-+      }
-+      throw new Error(`Unexpected fetch URL: ${url}`);
-+    },
 +  };
-+  sandbox.window.UMP_API = null;
-+  vm.createContext(sandbox);
-+  vm.runInContext(apiSource, sandbox);
-+
-+  const samplePdfBase64 = Buffer.from("%PDF-1.4 test sheet").toString("base64");
-+  const res = await sandbox.window.UMP_API.addStudyLog("UMP1001", {
-+    date: "2026-11-28",
-+    hours: 5,
-+    studiedAsPlanned: "Yes",
-+    subjects: "DT, GST",
-+    targetCompleted: "Yes",
-+    solvedQuestions: [
-+      {
-+        subject: "DT",
-+        count: 14,
-+        sheetName: "PGBP Sheet 2",
-+        sheetFile: { fileName: "dt.pdf", mimeType: "application/pdf", base64: samplePdfBase64 },
-+      },
-+      {
-+        subject: "GST",
-+        count: 8,
-+        sheetName: "ITC Sheet 1",
-+      },
-+    ],
-+  });
-+
-+  assert.equal(res.success, true);
-+  const proxyCall = calls.find((c) => c.url === "/api/proxy");
-+  assert.ok(proxyCall, "Expected /api/proxy call");
-+  const sent = JSON.parse(proxyCall.init.body);
-+  assert.equal(sent.action, "addStudyLog");
-+  assert.equal(sent.payload.solvedQuestions.length, 2);
-+  assert.equal(sent.payload.solvedQuestions[0].subject, "DT");
-+  assert.equal(sent.payload.solvedQuestions[0].count, 14);
-+  assert.equal(sent.payload.solvedQuestions[0].proofUrl, "/api/proof-file?fileId=file_1");
-+  assert.equal(sent.payload.solvedQuestions[0].sheetFile, undefined);
-+  assert.equal(sent.payload.solvedQuestions[1].subject, "GST");
-+  assert.equal(sent.payload.solvedQuestions[1].count, 8);
++  try {
++    const res = makeRes();
++    await handler({ headers: actor, query: {}, body: { action: "getSolvedQuestions", payload: { studentId: "UMP0101" } } }, res);
++    assert.equal(res.statusCode, 200);
++    assert.ok(capturedUrl.endsWith("/api/student-dashboard/get"));
++    assert.equal(capturedBody.action, "getSolvedQuestions");
++    assert.equal(res.body.result.totalQuestions, 22);
++    assert.equal(res.body.result.totalSheets, 2);
++  } finally {
++    global.fetch = prevFetch;
++  }
 +});
++
++test("addSolvedQuestions and deleteSolvedQuestions route to /api/student-dashboard/write", async () => {
++  const prevFetch = global.fetch;
++  const actionsSeen = [];
++  global.fetch = async (url, init) => {
++    assert.ok(String(url).endsWith("/api/student-dashboard/write"));
++    const body = JSON.parse(init.body);
++    actionsSeen.push(body.action);
++    return Response.json({ ok: true, result: { success: true } });
++  };
++  try {
++    const resAdd = makeRes();
++    await handler({
++      headers: actor,
++      query: {},
++      body: {
++        action: "addSolvedQuestions",
++        payload: {
++          studentId: "UMP0101",
++          date: "2026-11-28",
++          solvedQuestions: [{ subject: "DT", count: 15, sheetTitle: "PGBP Sheet 1" }],
++        },
++      },
++    }, resAdd);
++    assert.equal(resAdd.statusCode, 200);
++
++    const resDel = makeRes();
++    await handler({
++      headers: actor,
++      query: {},
++      body: {
++        action: "deleteSolvedQuestions",
++        payload: { studentId: "UMP0101", date: "2026-11-28", subject: "DT", chapterId: "SQCH-DT-04" },
++      },
++    }, resDel);
++    assert.equal(resDel.statusCode, 200);
++    assert.deepEqual(actionsSeen, ["addSolvedQuestions", "deleteSolvedQuestions"]);
++  } finally {
++    global.fetch = prevFetch;
++  }
++});
++
++test("original student webapp uses crisp Royal Blue UI with zero glassmorphism, Home Live Quiz banner, and Mentor Chapter submit flow", async () => {
++  const fs = await import("node:fs");
++  const path = await import("node:path");
++  const { fileURLToPath } = await import("node:url");
++  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
++
++  const html = fs.readFileSync(path.join(root, "index.html"), "utf8");
++  const style = fs.readFileSync(path.join(root, "style.css"), "utf8");
++  const midnight = fs.readFileSync(path.join(root, "midnight.css"), "utf8");
++  const appJs = fs.readFileSync(path.join(root, "app.js"), "utf8");
++
++  assert.doesNotMatch(style, /backdrop-filter\s*:\s*blur/i, "style.css must have zero glassmorphic blur");
++  assert.doesNotMatch(midnight, /backdrop-filter\s*:\s*blur/i, "midnight.css must have zero glassmorphic blur");
++  assert.match(style, /--royal-700:\s*#1D4ED8/i, "Royal Blue palette token must be present");
++
++  assert.match(html, /data-testid="home-livequiz-banner"/, "Home dashboard must display the Live Quiz Coming Soon banner");
++  assert.match(html, /data-testid="home-submit-chapter-btn"/, "Home dashboard must display the Submit Chapter Questions button");
++  assert.match(html, /data-view="solved"/, "Sidebar must include dedicated Solved Questions tab");
++  assert.match(html, /id="solved-chapter-modal"/, "Solved chapter submission modal must exist");
++  assert.match(appJs, /function renderSolvedQuestions\(\)/, "app.js must wire renderSolvedQuestions");
++});
+diff --git a/test/student-auth-boundary.test.mjs b/test/student-auth-boundary.test.mjs
+index deb2a08..d53eb12 100644
+--- a/test/student-auth-boundary.test.mjs
++++ b/test/student-auth-boundary.test.mjs
+@@ -6,7 +6,7 @@ const actor={'x-student-id':'UMP0001','x-session-password':'synthetic-local'};
+ const response=()=>({statusCode:200,headers:{},status(n){this.statusCode=n;return this;},setHeader(k,v){this.headers[k.toLowerCase()]=v;},json(body){this.body=body;return this;}});
+ const req=(action,headers=actor)=>({headers,query:{},body:{action,payload:{studentId:'UMP0001'}}});
+ async function withFetch(fn,run){const old=global.fetch;global.fetch=fn;try{await run();}finally{global.fetch=old;}}
+-for(const action of ['getStats','getStudyLog','getWeeklyReports','getStudentMentorNotes','getStudentFeedback','getAnnouncements','getLeaderboard','notes.listForStudent','attendance.status','addStudyLog','deleteStudyLog','attendance.markAbsent','attendance.requestLeave','attendance.cancelLeave','feedback.read','saveDeviceToken']) {
++for(const action of ['getStats','getStudyLog','getSolvedQuestions','getWeeklyReports','getStudentMentorNotes','getStudentFeedback','getAnnouncements','getLeaderboard','notes.listForStudent','attendance.status','addStudyLog','deleteStudyLog','addSolvedQuestions','deleteSolvedQuestions','attendance.markAbsent','attendance.requestLeave','attendance.cancelLeave','feedback.read','saveDeviceToken']) {
+  test(`${action}: ID-only never reaches any upstream`,async()=>{await withFetch(()=>assert.fail('No provider fallback'),async()=>{const out=response();await handler(req(action,{'x-student-id':'UMP0001'}),out);assert.equal(out.statusCode,401);assert.equal(out.headers['cache-control'],'no-store');});});
+ }
+ for(const action of ['announcements.create','notes.create','notes.finalizeUpload','notes.delete','students.addNote','feedback.send']) test(`${action}: no student-to-mentor dispatch`,async()=>{await withFetch(()=>assert.fail('No forwarding'),async()=>{const out=response();await handler(req(action),out);assert.equal(out.statusCode,403);});});

@@ -19,9 +19,21 @@ jest.mock('@/components/students/StudentAccessToggle', () => () =>
 );
 
 const mockMutateAsync = jest.fn().mockResolvedValue({ remindedCount: 1 });
+const mockCreateChapterAsync = jest.fn().mockResolvedValue({
+  ok: true,
+  chapter: { chapterId: 'SQCH-NEW-1', subject: 'DT', chapterName: 'Ch 4 — PGBP' },
+});
 
 jest.mock('@/api/hooks', () => ({
   useSolvedQuestionsReport: jest.fn(),
+  useCreateSolvedQuestionChapter: () => ({
+    isPending: false,
+    mutateAsync: mockCreateChapterAsync,
+  }),
+  useDeleteSolvedQuestionChapter: () => ({
+    isPending: false,
+    mutateAsync: jest.fn().mockResolvedValue({ ok: true }),
+  }),
   useRemindSolvedQuestions: () => ({
     isPending: false,
     mutateAsync: mockMutateAsync,
@@ -45,6 +57,16 @@ test('renders separate DT and GST cards, submitted vs not-submitted rows, Drive 
     refetch: jest.fn(),
     data: {
       batches: ['All Batches', 'Last 25 days planner batch'],
+      chapters: [
+        {
+          chapterId: 'SQCH-DT-04',
+          subject: 'DT',
+          chapterName: 'Ch 4 — PGBP',
+          targetQuestions: 25,
+          submittedCount: 1,
+          notSubmittedCount: 1,
+        },
+      ],
       summary: {
         expectedCount: 2,
         submittedCount: 1,
@@ -114,6 +136,9 @@ test('renders separate DT and GST cards, submitted vs not-submitted rows, Drive 
 
     expect(host.querySelector('[data-testid="sq-subject-card-DT"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="sq-subject-card-GST"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="sq-chapter-pill-SQCH-DT-04"]').textContent).toContain('Ch 4 — PGBP');
+    expect(host.querySelector('[data-testid="sq-chapter-pill-SQCH-DT-04"]').textContent).toContain('1 Done');
+    expect(host.querySelector('[data-testid="sq-chapter-pill-SQCH-DT-04"]').textContent).toContain('1 Pending');
     expect(host.querySelector('[data-testid="sq-row-UMP1001"]').textContent).toContain('DT:');
     expect(host.querySelector('[data-testid="sq-row-UMP1001"]').textContent).toContain('14');
     expect(host.querySelector('[data-testid="sq-row-UMP1001"]').textContent).toContain('GST:');
