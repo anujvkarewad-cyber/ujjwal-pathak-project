@@ -71,8 +71,8 @@ async def _verify_current_password(sid, password, account):
 
 from db import get_db, STUDENT_ACCOUNTS
 
-READ_ACTIONS = frozenset({"getStats", "getStudyLog", "getWeeklyReports", "getStudentMentorNotes", "getStudentFeedback", "getAnnouncements", "getLeaderboard", "notes.listForStudent", "attendance.status"})
-WRITE_ACTIONS = frozenset({"addStudyLog", "deleteStudyLog", "attendance.markAbsent", "attendance.requestLeave", "attendance.cancelLeave", "feedback.read"})
+READ_ACTIONS = frozenset({"getStats", "getStudyLog", "getSolvedQuestions", "getWeeklyReports", "getStudentMentorNotes", "getStudentFeedback", "getAnnouncements", "getLeaderboard", "notes.listForStudent", "attendance.status"})
+WRITE_ACTIONS = frozenset({"addStudyLog", "deleteStudyLog", "addSolvedQuestions", "deleteSolvedQuestions", "attendance.markAbsent", "attendance.requestLeave", "attendance.cancelLeave", "feedback.read"})
 
 def deny(status, message):
     raise HTTPException(status_code=status, detail=message, headers={"Cache-Control":"no-store"})

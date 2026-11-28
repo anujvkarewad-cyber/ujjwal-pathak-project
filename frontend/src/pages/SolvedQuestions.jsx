@@ -11,13 +11,17 @@ import {
   FileText,
   Filter,
   PlaneTakeoff,
+  Plus,
   RefreshCw,
   RotateCcw,
   Search,
+  Trash2,
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
+  useCreateSolvedQuestionChapter,
+  useDeleteSolvedQuestionChapter,
   useRemindSolvedQuestions,
   useSendFeedback,
   useSolvedQuestionsReport,
@@ -78,8 +82,17 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
   const [batch, setBatch] = useState(scopedBatch || 'All Batches');
   const [group, setGroup] = useState(scopedGroup || 'All Groups');
   const [subject, setSubject] = useState('All Subjects');
+  const [chapterId, setChapterId] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [search, setSearch] = useState('');
+
+  const [createChapterOpen, setCreateChapterOpen] = useState(false);
+  const [newChapterSubject, setNewChapterSubject] = useState('DT');
+  const [newChapterName, setNewChapterName] = useState('');
+  const [newChapterBatch, setNewChapterBatch] = useState(scopedBatch || 'All Batches');
+  const [newChapterGroup, setNewChapterGroup] = useState(scopedGroup || 'All Groups');
+  const [newChapterTarget, setNewChapterTarget] = useState('25');
+  const [newChapterDue, setNewChapterDue] = useState('');
 
   const [remindModalOpen, setRemindModalOpen] = useState(false);
   const [remindTargets, setRemindTargets] = useState([]);
@@ -103,10 +116,64 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
     batch: effectiveBatch,
     group: effectiveGroup,
     subject,
+    chapterId,
   });
 
+  const createChapterMutation = useCreateSolvedQuestionChapter();
+  const deleteChapterMutation = useDeleteSolvedQuestionChapter();
   const remindMutation = useRemindSolvedQuestions();
   const sendFeedbackMutation = useSendFeedback();
+
+  const chapters = useMemo(() => data?.chapters || [], [data?.chapters]);
+  const filteredChapters = useMemo(
+    () =>
+      subject === 'All Subjects'
+        ? chapters
+        : chapters.filter((c) => c.subject === subject),
+    [chapters, subject],
+  );
+  const selectedChapter = data?.selectedChapter || chapters.find((c) => c.chapterId === chapterId) || null;
+
+  const handleCreateChapter = async (e) => {
+    e.preventDefault();
+    const cleanName = newChapterName.trim();
+    if (!cleanName) {
+      toast.error('Enter a chapter name first.');
+      return;
+    }
+    try {
+      const res = await createChapterMutation.mutateAsync({
+        subject: newChapterSubject,
+        chapterName: cleanName,
+        batch: scopedBatch || newChapterBatch || 'All Batches',
+        group: scopedGroup || newChapterGroup || 'All Groups',
+        targetQuestions: Math.max(0, Number(newChapterTarget) || 0),
+        dueDate: newChapterDue || '',
+      });
+      const created = res?.chapter;
+      toast.success(
+        `Chapter created: ${created?.subject || newChapterSubject} — ${created?.chapterName || cleanName}`,
+      );
+      setNewChapterName('');
+      setCreateChapterOpen(false);
+      if (created?.chapterId) {
+        setChapterId(created.chapterId);
+        setSubject(created.subject || 'All Subjects');
+      }
+    } catch (err) {
+      toast.error(err?.message || 'Could not create chapter.');
+    }
+  };
+
+  const handleDeleteChapter = async (cid, label) => {
+    try {
+      await deleteChapterMutation.mutateAsync(cid);
+      if (chapterId === cid) setChapterId('');
+      toast.success(`Removed chapter: ${label}`);
+    } catch (err) {
+      toast.error(err?.message || 'Could not delete chapter.');
+    }
+  };
 
   const applyPreset = (nextPreset) => {
     setPreset(nextPreset);
@@ -137,7 +204,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
   );
 
   const nonSubmittingRows = useMemo(
-    () => expectedRows.filter((item) => item.status === 'not_submitted'),
+    () => expectedRows.filter((item) => item.status === 'not_submitted' || item.status === 'logged_other'),
     [expectedRows],
   );
 
@@ -145,14 +212,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
     const q = search.trim().toLowerCase();
     return expectedRows.filter((row) => {
       if (statusFilter === 'submitted' && row.status !== 'submitted') return false;
-      if (statusFilter === 'not_submitted' && row.status !== 'not_submitted') return false;
-      if (
-        statusFilter === 'logged_only' &&
-        row.status !== 'logged_only' &&
-        row.status !== 'logged_other'
-      ) {
-        return false;
-      }
+      if (statusFilter === 'not_submitted' && row.status !== 'not_submitted' && row.status !== 'logged_other') return false;
       if (statusFilter === 'excused' && row.status !== 'leave' && row.status !== 'absent') {
         return false;
       }
@@ -181,12 +241,18 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
       toast.info('Everyone expected in this view has already submitted.');
       return;
     }
-    const subjLabel = subject !== 'All Subjects' ? `${subject} ` : 'subject-wise ';
-    const dateLabel = fromDate === toDate ? fromDate : `${fromDate} to ${toDate}`;
     setRemindTargets(targets);
-    setRemindMessage(
-      `Reminder: Please submit your ${subjLabel}solved questions & practice sheet (${dateLabel}) in your Daily Study Log.`,
-    );
+    if (selectedChapter) {
+      setRemindMessage(
+        `Reminder: Please submit your solved questions for ${selectedChapter.subject} — ${selectedChapter.chapterName} in Solved Questions.`,
+      );
+    } else {
+      const subjLabel = subject !== 'All Subjects' ? `${subject} ` : 'subject-wise ';
+      const dateLabel = fromDate === toDate ? fromDate : `${fromDate} to ${toDate}`;
+      setRemindMessage(
+        `Reminder: Please submit your ${subjLabel}solved questions & practice sheet (${dateLabel}) in Solved Sheets.`,
+      );
+    }
     setRemindModalOpen(true);
   };
 
@@ -196,7 +262,9 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
       const res = await remindMutation.mutateAsync({
         studentIds: remindTargets.map((r) => r.studentId),
         date: toDate,
-        subject: subject !== 'All Subjects' ? subject : undefined,
+        subject: selectedChapter?.subject || (subject !== 'All Subjects' ? subject : undefined),
+        chapterId: selectedChapter?.chapterId || undefined,
+        chapterName: selectedChapter?.chapterName || undefined,
         message: remindMessage.trim(),
       });
       toast.success(
@@ -220,16 +288,15 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
       'Batch',
       'Group',
       'Status',
-      'Hours',
       'Total Solved',
       ...SOLVED_QUESTION_SUBJECTS,
       'Sheet / Topics',
-      'Proof / Sheet Links',
+      'Practice Sheet Links',
     ];
     const lines = [headers.map(csvEscape).join(',')];
     visibleRows.forEach((row) => {
       const sheetNotes = (row.sheets || [])
-        .filter((s) => s.subject !== 'Daily Proof' && s.sheetName)
+        .filter((s) => s.sheetName)
         .map((s) => `${s.subject}: ${s.sheetName}`)
         .join(' | ');
       const proofLinks = Array.from(
@@ -245,7 +312,6 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
         row.batch,
         row.group,
         row.status,
-        row.hours,
         row.totalSolved,
         ...SOLVED_QUESTION_SUBJECTS.map((subj) => row.bySubject?.[subj] ?? 0),
         sheetNotes,
@@ -268,11 +334,291 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
     (!scopedBatch && batch !== 'All Batches') ||
     (!scopedGroup && group !== 'All Groups') ||
     subject !== 'All Subjects' ||
+    Boolean(chapterId) ||
     statusFilter !== 'all' ||
     Boolean(search.trim());
 
   return (
     <div className="space-y-6" data-testid="solved-questions-page">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-slate-900 px-4 py-3 text-xs text-slate-700 dark:text-slate-200">
+        <div className="flex items-center gap-2">
+          <BookOpenCheck className="w-4 h-4 text-[#1D4ED8] shrink-0" />
+          <span>
+            <strong>Separate Solved Questions &amp; Chapter Tracker:</strong> Create chapter names per subject (with DT &amp; GST separate) and check chapter-wise who submitted and who has not submitted.
+          </span>
+        </div>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            data-testid="sq-open-create-chapter"
+            onClick={() => setCreateChapterOpen((v) => !v)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#1E40AF] transition-colors"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            {createChapterOpen ? 'Close Chapter Form' : 'Create Chapter'}
+          </button>
+          {!scopedBatch && (
+            <Link
+              to="/tracker"
+              className="inline-flex items-center gap-1 font-semibold text-[#1D4ED8] hover:underline"
+            >
+              View Daily Study Tracker →
+            </Link>
+          )}
+        </div>
+      </div>
+
+      {/* Mentor Chapter Creation & Chapter Selector Panel */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5 space-y-4" data-testid="sq-chapters-panel">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="font-heading font-bold text-sm text-slate-900 dark:text-white">
+              Mentor-Created Chapters — Check Kisne Kiya &amp; Kisne Nahi Kiya
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              Select any chapter below to immediately view submitted vs pending students across your batch.
+            </p>
+          </div>
+          {chapterId && (
+            <button
+              type="button"
+              onClick={() => {
+                setChapterId('');
+                setStatusFilter('all');
+              }}
+              className="text-xs font-semibold text-[#1D4ED8] hover:underline"
+            >
+              ← Back to Daily Overview
+            </button>
+          )}
+        </div>
+
+        {createChapterOpen && (
+          <form
+            onSubmit={handleCreateChapter}
+            data-testid="sq-create-chapter-form"
+            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 rounded-xl border border-blue-200 dark:border-blue-500/30 bg-slate-50 dark:bg-slate-950 p-4"
+          >
+            <label className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
+              <span>Subject (DT &amp; GST Separate)</span>
+              <select
+                data-testid="sq-chapter-subject-input"
+                value={newChapterSubject}
+                onChange={(e) => setNewChapterSubject(e.target.value)}
+                className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white"
+              >
+                {SOLVED_QUESTION_SUBJECTS.map((s) => (
+                  <option key={s} value={s}>{s}</option>
+                ))}
+              </select>
+            </label>
+
+            <label className="sm:col-span-2 space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
+              <span>Chapter Name</span>
+              <input
+                type="text"
+                data-testid="sq-chapter-name-input"
+                placeholder="e.g. Ch 4 — Income under Head PGBP"
+                value={newChapterName}
+                onChange={(e) => setNewChapterName(e.target.value)}
+                className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+              />
+            </label>
+
+            {!scopedBatch && (
+              <label className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span>Batch</span>
+                <select
+                  value={newChapterBatch}
+                  onChange={(e) => setNewChapterBatch(e.target.value)}
+                  className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white"
+                >
+                  {batchOptions.map((b) => (
+                    <option key={b} value={b}>{b}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+
+            <label className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
+              <span>Target Questions</span>
+              <input
+                type="number"
+                min="0"
+                max="500"
+                value={newChapterTarget}
+                onChange={(e) => setNewChapterTarget(e.target.value)}
+                className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white"
+              />
+            </label>
+
+            <div className="flex items-end gap-2">
+              <label className="flex-1 space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span>Due Date (Opt.)</span>
+                <input
+                  type="date"
+                  value={newChapterDue}
+                  onChange={(e) => setNewChapterDue(e.target.value)}
+                  className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs text-slate-900 dark:text-white"
+                />
+              </label>
+              <button
+                type="submit"
+                data-testid="sq-chapter-submit-btn"
+                disabled={createChapterMutation.isPending}
+                className="h-9 rounded-lg bg-[#1D4ED8] px-4 text-xs font-bold text-white hover:bg-[#1E40AF] disabled:opacity-50"
+              >
+                {createChapterMutation.isPending ? 'Saving…' : 'Save'}
+              </button>
+            </div>
+          </form>
+        )}
+
+        {filteredChapters.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-slate-200 dark:border-slate-800 px-4 py-3 text-xs text-slate-500 dark:text-slate-400">
+            No chapters created yet{subject !== 'All Subjects' ? ` for ${subject}` : ''}. Click <strong>Create Chapter</strong> above so students can select the chapter and submit solved questions directly against it.
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-2.5">
+            <button
+              type="button"
+              onClick={() => setChapterId('')}
+              className={cn(
+                'rounded-xl border px-3.5 py-2.5 text-left text-xs font-semibold transition-colors',
+                !chapterId
+                  ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                  : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:border-blue-300',
+              )}
+            >
+              <div>All Daily Submissions</div>
+              <div className={cn('text-[11px] mt-0.5', !chapterId ? 'text-blue-100' : 'text-slate-400')}>
+                Date-wise overview
+              </div>
+            </button>
+
+            {filteredChapters.map((ch) => {
+              const active = chapterId === ch.chapterId;
+              return (
+                <div
+                  key={ch.chapterId}
+                  data-testid={`sq-chapter-pill-${ch.chapterId}`}
+                  className={cn(
+                    'group inline-flex items-stretch rounded-xl border transition-colors overflow-hidden',
+                    active
+                      ? 'border-[#1D4ED8] bg-blue-50 dark:bg-blue-950/60 ring-2 ring-blue-500/20'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-blue-300',
+                  )}
+                >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setChapterId(active ? '' : ch.chapterId);
+                      setStatusFilter('all');
+                    }}
+                    className="px-3.5 py-2.5 text-left"
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        className={cn(
+                          'px-1.5 py-0.5 rounded text-[10px] font-bold border',
+                          SUBJECT_BADGE_STYLE[ch.subject] || 'bg-slate-100 text-slate-700 border-slate-200',
+                        )}
+                      >
+                        {ch.subject}
+                      </span>
+                      <span className="font-bold text-xs text-slate-900 dark:text-white">
+                        {ch.chapterName}
+                      </span>
+                    </div>
+                    <div className="mt-1 flex items-center gap-2 text-[11px]">
+                      <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                        {ch.submittedCount ?? 0} Done
+                      </span>
+                      <span className="text-slate-300 dark:text-slate-700">•</span>
+                      <span className="font-semibold text-rose-600 dark:text-rose-400">
+                        {ch.notSubmittedCount ?? 0} Pending
+                      </span>
+                      {ch.targetQuestions > 0 && (
+                        <>
+                          <span className="text-slate-300 dark:text-slate-700">•</span>
+                          <span className="text-slate-500">Target {ch.targetQuestions} Qs</span>
+                        </>
+                      )}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    title="Delete chapter"
+                    onClick={() => handleDeleteChapter(ch.chapterId, `${ch.subject} — ${ch.chapterName}`)}
+                    className="px-2.5 border-l border-slate-100 dark:border-slate-800 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {selectedChapter && (
+          <div
+            data-testid="sq-selected-chapter-banner"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1D4ED8]/30 bg-[#EFF6FF] dark:bg-blue-950/40 px-4 py-3"
+          >
+            <div>
+              <div className="text-[11px] font-bold uppercase tracking-wider text-[#1D4ED8]">
+                Active Chapter Completion Filter · {selectedChapter.subject}
+              </div>
+              <div className="font-heading font-bold text-base text-slate-900 dark:text-white">
+                {selectedChapter.chapterName}
+                {selectedChapter.targetQuestions > 0 ? ` · Target ${selectedChapter.targetQuestions} Qs` : ''}
+                {selectedChapter.dueDate ? ` · Due ${selectedChapter.dueDate}` : ''}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="sq-chapter-filter-submitted"
+                onClick={() => setStatusFilter(statusFilter === 'submitted' ? 'all' : 'submitted')}
+                className={cn(
+                  'rounded-lg px-3 py-1.5 text-xs font-bold border transition-colors',
+                  statusFilter === 'submitted'
+                    ? 'bg-emerald-600 text-white border-emerald-600'
+                    : 'bg-white dark:bg-slate-900 text-emerald-700 border-emerald-300',
+                )}
+              >
+                Submitted ({summary.submittedSolvedCount})
+              </button>
+              <button
+                type="button"
+                data-testid="sq-chapter-filter-pending"
+                onClick={() => setStatusFilter(statusFilter === 'not_submitted' ? 'all' : 'not_submitted')}
+                className={cn(
+                  'rounded-lg px-3 py-1.5 text-xs font-bold border transition-colors',
+                  statusFilter === 'not_submitted'
+                    ? 'bg-rose-600 text-white border-rose-600'
+                    : 'bg-white dark:bg-slate-900 text-rose-700 border-rose-300',
+                )}
+              >
+                Not Submitted ({summary.notSubmittedCount})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('all')}
+                className={cn(
+                  'rounded-lg px-3 py-1.5 text-xs font-bold border transition-colors',
+                  statusFilter === 'all'
+                    ? 'bg-[#1D4ED8] text-white border-[#1D4ED8]'
+                    : 'bg-white dark:bg-slate-900 text-slate-700 border-slate-300',
+                )}
+              >
+                All ({summary.expectedCount})
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
       {data?.sources && <SheetSourceStatus source={data.sources} />}
 
       {/* KPI Summary Strip */}
@@ -289,13 +635,13 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
           data-testid="sq-kpi-submitted"
         >
           <div className="text-[11px] uppercase tracking-[0.18em] font-semibold text-slate-500 dark:text-slate-400">
-            Submitted Solved Qs
+            Submitted Sheets / Qs
           </div>
           <div className="mt-2 font-heading text-3xl font-bold text-emerald-600 dark:text-emerald-400">
             {isLoading ? '—' : summary.submittedSolvedCount}
           </div>
           <div className="mt-1 text-[11px] text-slate-400">
-            {isLoading ? '' : `${summary.submissionRate}% overall tracker rate`}
+            {isLoading ? '' : `${summary.submissionRate}% solved-sheet submission rate`}
           </div>
         </button>
 
@@ -573,7 +919,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                 ['all', `All (${expectedRows.length})`],
                 ['not_submitted', `Not Submitted (${summary.notSubmittedCount})`],
                 ['submitted', `Submitted (${summary.submittedSolvedCount})`],
-                ['logged_only', `Logged Only (${summary.loggedOnlyCount})`],
+                ['excused', `Leave / Exempt (${summary.excusedCount})`],
               ].map(([key, label]) => (
                 <button
                   key={key}
@@ -609,6 +955,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                   if (!scopedBatch) setBatch('All Batches');
                   if (!scopedGroup) setGroup('All Groups');
                   setSubject('All Subjects');
+                  setChapterId('');
                   setStatusFilter('all');
                   setSearch('');
                 }}
@@ -690,12 +1037,10 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                             Submitted
                           </span>
                         )}
-                        {(row.status === 'logged_only' || row.status === 'logged_other') && (
-                          <span className="inline-flex items-center gap-1.5 rounded-full bg-blue-50 dark:bg-blue-500/10 px-2.5 py-1 text-xs font-semibold text-blue-700 dark:text-blue-300">
+                        {row.status === 'logged_other' && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 dark:bg-amber-500/10 px-2.5 py-1 text-xs font-semibold text-amber-700 dark:text-amber-300">
                             <Clock className="w-3.5 h-3.5" />
-                            {row.status === 'logged_other'
-                              ? `Logged other (${row.hours}h)`
-                              : `Logged (${row.hours}h · no Q count)`}
+                            Submitted Other Subject
                           </span>
                         )}
                         {row.status === 'not_submitted' && (
@@ -727,7 +1072,9 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                         <div className="font-heading text-base font-bold text-slate-900 dark:text-white">
                           {row.totalSolved} Qs
                         </div>
-                        <div className="text-xs text-slate-500">{row.hours}h studied</div>
+                        <div className="text-xs text-slate-500">
+                          {proofItems.length} {proofItems.length === 1 ? 'sheet' : 'sheets'}
+                        </div>
                       </td>
 
                       <td className="px-5 py-3.5 max-w-md">

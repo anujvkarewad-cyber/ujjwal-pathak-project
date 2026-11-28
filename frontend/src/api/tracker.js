@@ -72,13 +72,36 @@ export const resolveMentorProofUrl = (proofUrl) => {
   return raw;
 };
 
-export const getSolvedQuestionsReport = ({ from, to, batch, group, subject }) =>
+export const getSolvedQuestionsReport = ({ from, to, batch, group, subject, chapterId }) =>
   backendApiCall('/api/student-dashboard/solved-questions-report', {
-    params: { from, to, batch, group, subject },
+    params: { from, to, batch, group, subject, chapterId: chapterId || undefined },
   });
 
-export const remindSolvedQuestions = ({ studentIds, date, subject, message }) =>
+export const getSolvedQuestionChapters = ({ subject } = {}) =>
+  backendApiCall('/api/student-dashboard/solved-question-chapters', {
+    params: { subject: subject || undefined },
+  });
+
+export const createSolvedQuestionChapter = ({
+  subject,
+  chapterName,
+  batch = 'All Batches',
+  group = 'All Groups',
+  targetQuestions = 0,
+  dueDate = '',
+}) =>
+  backendApiCall('/api/student-dashboard/solved-question-chapters', {
+    method: 'POST',
+    body: { subject, chapterName, batch, group, targetQuestions, dueDate },
+  });
+
+export const deleteSolvedQuestionChapter = (chapterId) =>
+  backendApiCall(`/api/student-dashboard/solved-question-chapters/${encodeURIComponent(chapterId)}`, {
+    method: 'DELETE',
+  });
+
+export const remindSolvedQuestions = ({ studentIds, date, subject, chapterId, chapterName, message }) =>
   backendApiCall('/api/student-dashboard/solved-questions-remind', {
     method: 'POST',
-    body: { studentIds, date, subject, message },
+    body: { studentIds, date, subject, chapterId, chapterName, message },
   });

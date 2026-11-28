@@ -36,6 +36,8 @@ ANSWER_SHEET_FILES = "answer_sheet_files"
 STUDENT_ADMIN_AUDIT = "student_admin_audit"
 DASHBOARD_SHARED = "dashboard_shared"
 DASHBOARD_STUDENTS = "dashboard_students"
+STUDENT_SOLVED_SHEETS = "student_solved_sheets"
+SOLVED_QUESTION_CHAPTERS = "solved_question_chapters"
 KNOWLEDGE_CHUNKS = "knowledge_chunks"
 MIGRATIONS = "migrations"
 DEVICE_TOKENS = "device_tokens"
@@ -123,6 +125,10 @@ async def ensure_indexes():
     await db[STUDENT_ACCOUNTS].create_index("studentId", unique=True)
     await db[STUDENT_ADMIN_AUDIT].create_index([("studentId", 1), ("at", -1)])
     await db[DASHBOARD_STUDENTS].create_index("studentId", unique=True)
+    await db[STUDENT_SOLVED_SHEETS].create_index([("studentId", 1), ("date", 1)], unique=True)
+    await db[STUDENT_SOLVED_SHEETS].create_index("date")
+    await db[SOLVED_QUESTION_CHAPTERS].create_index("chapterId", unique=True)
+    await db[SOLVED_QUESTION_CHAPTERS].create_index([("subject", 1), ("createdAt", -1)])
     await db[MIGRATIONS].create_index("key", unique=True)
     await db[ANSWER_SHEET_FILES].create_index("fileId", unique=True)
     await db[ANSWER_SHEET_FILES].create_index([("studentId", 1), ("testId", 1)])

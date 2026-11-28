@@ -86,17 +86,34 @@ export const useSolvedQuestionsReport = ({
   batch = "All Batches",
   group = "All Groups",
   subject = "All Subjects",
+  chapterId = "",
   enabled = true,
 }) =>
   useQuery({
-    queryKey: ["tracker", "solved-questions", from, to, batch, group, subject],
+    queryKey: ["tracker", "solved-questions", from, to, batch, group, subject, chapterId],
     queryFn: () =>
-      trackerApi.getSolvedQuestionsReport({ from, to, batch, group, subject }),
+      trackerApi.getSolvedQuestionsReport({ from, to, batch, group, subject, chapterId }),
     enabled: enabled && Boolean(from && to),
     staleTime: 0,
     refetchInterval: 30000,
     refetchOnWindowFocus: true,
   });
+
+export const useCreateSolvedQuestionChapter = () => {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: trackerApi.createSolvedQuestionChapter,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["tracker"] }),
+  });
+};
+
+export const useDeleteSolvedQuestionChapter = () => {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: trackerApi.deleteSolvedQuestionChapter,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["tracker"] }),
+  });
+};
 
 export const useRemindSolvedQuestions = () => {
   const queryClient = useQueryClient();

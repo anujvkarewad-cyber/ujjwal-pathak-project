@@ -113,6 +113,418 @@ async def bootstrap():
                 except Exception as se:
                     print(f"[dev_server] seed failed: {se}")
 
+    if _flag("SEED_STUDENT_PREVIEW") and not uses_real_mongo():
+        await _seed_student_preview()
+
+
+async def _seed_student_preview():
+    """Local sandbox preview seed (never runs against real MongoDB)."""
+    from datetime import timedelta
+    from db import (
+        DASHBOARD_SHARED,
+        DASHBOARD_STUDENTS,
+        MENTOR_TESTS,
+        SOLVED_QUESTION_CHAPTERS,
+        STUDENT_ACCOUNTS,
+        STUDENT_SOLVED_SHEETS,
+        get_db,
+    )
+    from routers.student_auth import StudentImportItem, upsert_student_account
+    from routers.student_dashboard import (
+        IST,
+        _now,
+        _rebuild_leaderboard,
+        _recompute_stats,
+        _weekly_reports_from_logs,
+    )
+    from datetime import datetime
+
+    db = get_db()
+    if await db[STUDENT_ACCOUNTS].count_documents({"studentId": "UMP0101"}) > 0:
+        return
+
+    today = datetime.now(IST).date()
+    cohort = [
+        ("UMP0101", "Aarav Sharma", "Demo@2026", "Group 1", "Super 75 Batch 1", 2.25, 24),
+        ("UMP0102", "Riya Deshmukh", "Demo@2026", "Both Groups", "Super 75 Batch 1", 4.5, 28),
+        ("UMP0103", "Karan Mehta", "Demo@2026", "Group 1", "Super 75 Batch 1", 3.5, 19),
+        ("UMP0104", "Sneha Kulkarni", "Demo@2026", "Group 2", "Super 75 Batch 1", 3.0, 15),
+        ("UMP0105", "Pranav Joshi", "Demo@2026", "Both Groups", "Super 75 Batch 1", 2.0, 11),
+    ]
+    weekly_pattern = [2.25, 2.5, 1.75, 2.0, 1.5, 1.25, 1.25]  # sums to 12.5h = 12h 30m!
+
+    for idx, (sid, name, pw, grp, batch_name, base_h, streak_days) in enumerate(cohort):
+        await upsert_student_account(
+            StudentImportItem(
+                studentId=sid,
+                studentName=name,
+                password=pw,
+                email=f"{sid.lower()}@preview.ump.local",
+                attempt="Jan 2027",
+                batch=batch_name,
+                group=grp,
+                joinedOn=(today - timedelta(days=35)).isoformat(),
+            )
+        )
+        logs = []
+        for d_off in range(streak_days):
+            day = today - timedelta(days=d_off)
+            if sid == "UMP0101" and d_off < 7:
+                hrs = weekly_pattern[d_off]
+            else:
+                hrs = round(max(1.5, base_h + ((d_off + idx) % 3) * 0.5 - 0.25), 2)
+            logs.append({
+                "date": day.isoformat(),
+                "topic": "Accounts, Law, DT, GST" if "1" in grp or "Both" in grp else "Costing, Audit, FM, SM",
+                "hours": hrs,
+                "proof": "",
+                "targetCompleted": "Yes",
+                "tomorrowTarget": "Complete scheduled ICAI chapter practice",
+                "submittedAt": _now(),
+            })
+        stats = _recompute_stats(logs, {})
+        reports = _weekly_reports_from_logs(logs, stats)
+        await db[DASHBOARD_STUDENTS].update_one(
+            {"studentId": sid},
+            {
+                "$set": {
+                    "studentId": sid,
+                    "studentName": name,
+                    "studyLog": logs,
+                    "stats": stats,
+                    "reports": reports,
+                    "feedback": [
+                        {
+                            "id": f"FB-DEMO-{sid}",
+                            "studentId": sid,
+                            "date": today.isoformat(),
+                            "mentor": "Ujjwal Pathak",
+                            "message": "Strong 24-day streak! Keep separating DT and GST practice sheets daily.",
+                        }
+                    ],
+                    "updatedAt": _now(),
+                }
+            },
+            upsert=True,
+        )
+
+    # Seed Mentor-Created Chapter Assignments for Solved Questions (DT & GST separate)
+    seeded_chapters = [
+        {
+            "chapterId": "SQCH-DT-04",
+            "subject": "DT",
+            "chapterName": "Ch 4 — Income under Head PGBP",
+            "chapterNameLower": "ch 4 — income under head pgbp",
+            "batch": "All Batches",
+            "group": "Group 1",
+            "targetQuestions": 25,
+            "dueDate": (today + timedelta(days=2)).isoformat(),
+            "createdAt": _now(),
+            "updatedAt": _now(),
+            "createdBy": "mentor",
+        },
+        {
+            "chapterId": "SQCH-GST-06",
+            "subject": "GST",
+            "chapterName": "Ch 6 — Input Tax Credit (Sec 16-18)",
+            "chapterNameLower": "ch 6 — input tax credit (sec 16-18)",
+            "batch": "All Batches",
+            "group": "Group 1",
+            "targetQuestions": 20,
+            "dueDate": (today + timedelta(days=3)).isoformat(),
+            "createdAt": _now(),
+            "updatedAt": _now(),
+            "createdBy": "mentor",
+        },
+        {
+            "chapterId": "SQCH-ACC-05",
+            "subject": "Accounts",
+            "chapterName": "Ch 5 — Amalgamation & Adjustments",
+            "chapterNameLower": "ch 5 — amalgamation & adjustments",
+            "batch": "All Batches",
+            "group": "Group 1",
+            "targetQuestions": 15,
+            "dueDate": today.isoformat(),
+            "createdAt": _now(),
+            "updatedAt": _now(),
+            "createdBy": "mentor",
+        },
+        {
+            "chapterId": "SQCH-LAW-03",
+            "subject": "Law",
+            "chapterName": "Ch 3 — Prospectus & Allotment of Securities",
+            "chapterNameLower": "ch 3 — prospectus & allotment of securities",
+            "batch": "All Batches",
+            "group": "Group 1",
+            "targetQuestions": 18,
+            "dueDate": (today + timedelta(days=4)).isoformat(),
+            "createdAt": _now(),
+            "updatedAt": _now(),
+            "createdBy": "mentor",
+        },
+    ]
+    for ch_doc in seeded_chapters:
+        await db[SOLVED_QUESTION_CHAPTERS].update_one(
+            {"chapterId": ch_doc["chapterId"]},
+            {"$set": ch_doc},
+            upsert=True,
+        )
+
+    # Seed separate Solved Sheets records in student_solved_sheets
+    await db[STUDENT_SOLVED_SHEETS].update_one(
+        {"studentId": "UMP0101", "date": today.isoformat()},
+        {
+            "$set": {
+                "studentId": "UMP0101",
+                "date": today.isoformat(),
+                "subjects": {
+                    "Accounts": {
+                        "count": 15,
+                        "chapterId": "SQCH-ACC-05",
+                        "sheetName": "Ch 5 — Amalgamation & Adjustments",
+                        "proofUrl": "/assets/ca-inter-study-handbook.pdf",
+                    },
+                    "DT": {
+                        "count": 25,
+                        "chapterId": "SQCH-DT-04",
+                        "sheetName": "Ch 4 — Income under Head PGBP",
+                        "proofUrl": "/assets/ca-inter-study-handbook.pdf",
+                    },
+                },
+                "chapterSubmissions": [
+                    {
+                        "chapterId": "SQCH-ACC-05",
+                        "subject": "Accounts",
+                        "chapterName": "Ch 5 — Amalgamation & Adjustments",
+                        "count": 15,
+                        "proofUrl": "/assets/ca-inter-study-handbook.pdf",
+                        "notes": "Completed all ICAI SM + RTP sums",
+                        "submittedAt": _now(),
+                    },
+                    {
+                        "chapterId": "SQCH-DT-04",
+                        "subject": "DT",
+                        "chapterName": "Ch 4 — Income under Head PGBP",
+                        "count": 25,
+                        "proofUrl": "/assets/ca-inter-study-handbook.pdf",
+                        "notes": "Sec 28-44AD practice completed",
+                        "submittedAt": _now(),
+                    },
+                ],
+                "totalSolved": 40,
+                "submittedAt": _now(),
+                "updatedAt": _now(),
+            }
+        },
+        upsert=True,
+    )
+    await db[STUDENT_SOLVED_SHEETS].update_one(
+        {"studentId": "UMP0102", "date": today.isoformat()},
+        {
+            "$set": {
+                "studentId": "UMP0102",
+                "date": today.isoformat(),
+                "subjects": {
+                    "DT": {
+                        "count": 28,
+                        "chapterId": "SQCH-DT-04",
+                        "sheetName": "Ch 4 — Income under Head PGBP",
+                        "proofUrl": "/assets/ca-inter-study-handbook.pdf",
+                    },
+                    "GST": {
+                        "count": 22,
+                        "chapterId": "SQCH-GST-06",
+                        "sheetName": "Ch 6 — Input Tax Credit (Sec 16-18)",
+                        "proofUrl": "/assets/ca-inter-study-handbook.pdf",
+                    },
+                },
+                "chapterSubmissions": [
+                    {
+                        "chapterId": "SQCH-DT-04",
+                        "subject": "DT",
+                        "chapterName": "Ch 4 — Income under Head PGBP",
+                        "count": 28,
+                        "proofUrl": "/assets/ca-inter-study-handbook.pdf",
+                        "notes": "All RTP + MTP questions solved",
+                        "submittedAt": _now(),
+                    },
+                    {
+                        "chapterId": "SQCH-GST-06",
+                        "subject": "GST",
+                        "chapterName": "Ch 6 — Input Tax Credit (Sec 16-18)",
+                        "count": 22,
+                        "proofUrl": "/assets/ca-inter-study-handbook.pdf",
+                        "notes": "Blocked credit Sec 17(5) questions done",
+                        "submittedAt": _now(),
+                    },
+                ],
+                "totalSolved": 50,
+                "submittedAt": _now(),
+                "updatedAt": _now(),
+            }
+        },
+        upsert=True,
+    )
+
+    sample_notes = [
+        {
+            "id": "NOTE-ACC-05",
+            "title": "Advanced Accounting — Ch 5: Financial Statement Adjustments",
+            "description": "Complete ICAI concept capsule, journal treatments & exam illustrations.",
+            "date": today.isoformat(),
+            "subject": "Accounts",
+            "category": "Super 75 Concept Notes",
+            "series": "Super 75 Concept Notes",
+            "chapter": "Chapter 5 - Adjustments",
+            "url": "/assets/ca-inter-study-handbook.pdf",
+            "fileUrl": "/assets/ca-inter-study-handbook.pdf",
+            "fileName": "Accounts-Ch5-Adjustments.pdf",
+            "batch": "All Batches",
+            "group": "All Groups",
+        },
+        {
+            "id": "NOTE-LAW-03",
+            "title": "Corporate & Other Laws — Ch 3: Prospectus & Allotment",
+            "description": "Section-by-section summary chart with case law triggers & penalty matrix.",
+            "date": today.isoformat(),
+            "subject": "Law",
+            "category": "Super 75 Concept Notes",
+            "series": "Super 75 Concept Notes",
+            "chapter": "Chapter 3 - Prospectus & Allotment",
+            "url": "/assets/ca-inter-study-handbook.pdf",
+            "fileUrl": "/assets/ca-inter-study-handbook.pdf",
+            "fileName": "Law-Ch3-Prospectus.pdf",
+            "batch": "All Batches",
+            "group": "All Groups",
+        },
+        {
+            "id": "NOTE-DT-04",
+            "title": "Direct Tax (DT) — Ch 4: Computation of Total Income & PGBP",
+            "description": "Disallowance checklist u/s 36, 37, 40(a), 43B & depreciation working notes.",
+            "date": today.isoformat(),
+            "subject": "DT",
+            "category": "Super 75 Tax Workbook",
+            "series": "Super 75 Tax Workbook",
+            "chapter": "Chapter 4 - Computation of Tax",
+            "url": "/assets/ca-inter-study-handbook.pdf",
+            "fileUrl": "/assets/ca-inter-study-handbook.pdf",
+            "fileName": "DT-Ch4-PGBP-Workbook.pdf",
+            "batch": "All Batches",
+            "group": "All Groups",
+        },
+        {
+            "id": "NOTE-GST-06",
+            "title": "Goods & Services Tax (GST) — Ch 6: Input Tax Credit (Sec 16–18)",
+            "description": "Blocked credits u/s 17(5), Rule 42/43 reversal steps & RTP illustrations.",
+            "date": today.isoformat(),
+            "subject": "GST",
+            "category": "Super 75 Tax Workbook",
+            "series": "Super 75 Tax Workbook",
+            "chapter": "Chapter 6 - Input Tax Credit",
+            "url": "/assets/ca-inter-study-handbook.pdf",
+            "fileUrl": "/assets/ca-inter-study-handbook.pdf",
+            "fileName": "GST-Ch6-ITC-Notes.pdf",
+            "batch": "All Batches",
+            "group": "All Groups",
+        },
+        {
+            "id": "NOTE-COST-02",
+            "title": "Cost & Management Accounting — Marginal Costing & CVP",
+            "description": "Break-even, key factor decisions & P/V ratio master sheet.",
+            "date": (today - timedelta(days=2)).isoformat(),
+            "subject": "Costing",
+            "category": "Super 75 Practice Sheets",
+            "series": "Super 75 Practice Sheets",
+            "chapter": "Chapter 2 - Marginal Costing",
+            "url": "/assets/ca-inter-study-handbook.pdf",
+            "fileUrl": "/assets/ca-inter-study-handbook.pdf",
+            "fileName": "Costing-Marginal-Sheet.pdf",
+            "batch": "All Batches",
+            "group": "All Groups",
+        },
+        {
+            "id": "NOTE-AUDIT-04",
+            "title": "Auditing & Ethics — Audit Evidence & SA 500 Series",
+            "description": "Keywords, audit procedures & assertion mapping for descriptive answers.",
+            "date": (today - timedelta(days=3)).isoformat(),
+            "subject": "Audit",
+            "category": "Super 75 Concept Notes",
+            "series": "Super 75 Concept Notes",
+            "chapter": "Chapter 4 - Audit Evidence",
+            "url": "/assets/ca-inter-study-handbook.pdf",
+            "fileUrl": "/assets/ca-inter-study-handbook.pdf",
+            "fileName": "Audit-SA500-Capsule.pdf",
+            "batch": "All Batches",
+            "group": "All Groups",
+        },
+    ]
+
+    sample_announcements = [
+        {
+            "id": "ANN-101",
+            "title": "Separate Daily Tracker & Solved Sheets Submissions Now Live",
+            "body": "Log your daily study hours in Daily Tracker and upload your subject-wise practice sheets (DT & GST separate) in Solved Sheets before 11:30 PM IST.",
+            "date": today.isoformat(),
+            "batch": "All Batches",
+            "group": "All Groups",
+            "priority": "important",
+            "author": "Ujjwal Pathak",
+        },
+        {
+            "id": "ANN-102",
+            "title": "Chapter-Wise Live Quiz — Direct Tax & Accounting Standards",
+            "body": "Join today's timed 15-minute chapter-wise Live Quiz at 7:00 PM IST to benchmark accuracy and speed under exam conditions.",
+            "date": today.isoformat(),
+            "batch": "All Batches",
+            "group": "All Groups",
+            "priority": "info",
+            "author": "Ujjwal Pathak",
+        },
+        {
+            "id": "ANN-103",
+            "title": "Weekend Cumulative Test — DT & GST (50 Marks)",
+            "body": "Question paper unlocks tomorrow at 10:00 AM IST. Upload your scanned PDF answer sheet within the test window for mentor remarks.",
+            "date": (today - timedelta(days=1)).isoformat(),
+            "batch": "All Batches",
+            "group": "All Groups",
+            "priority": "important",
+            "author": "Ujjwal Pathak",
+        },
+    ]
+
+    await db[DASHBOARD_SHARED].update_one(
+        {"_id": "shared"},
+        {"$set": {"notes": sample_notes, "announcements": sample_announcements, "updatedAt": _now()}},
+        upsert=True,
+    )
+
+    await db[MENTOR_TESTS].update_one(
+        {"testId": "TEST-TAX-01"},
+        {
+            "$set": {
+                "testId": "TEST-TAX-01",
+                "title": "Test – Direct Tax & GST Computation",
+                "subject": "DT",
+                "chapter": "Chapter 4 - Computation of Tax",
+                "chapters": ["Chapter 4 - Computation of Tax", "Chapter 6 - Input Tax Credit"],
+                "kind": "paper-test",
+                "published": True,
+                "totalMarks": 50,
+                "durationMinutes": 90,
+                "batch": "Super 75 Batch 1",
+                "group": "Group 1",
+                "attempt": "Jan 2027",
+                "paper_url": "/assets/ca-inter-study-handbook.pdf",
+                "answer_sheet_text": "Model Key: Verify Sec 43B actual payment disallowances and Sec 17(5) blocked ITC working notes.",
+                "createdAt": _now(),
+            }
+        },
+        upsert=True,
+    )
+
+    await _rebuild_leaderboard(db)
+    print("[dev_server] SEED_STUDENT_PREVIEW complete (UMP0101 / Demo@2026 ready)")
+
 
 def main():
     port = int(os.environ.get("PORT", "8010"))
