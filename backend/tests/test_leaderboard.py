@@ -3,13 +3,14 @@
 The endpoint replaces the legacy Apps Script `leaderboard.list` call, which
 returned every student with zero stats and no rank field at all.
 """
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
 from week_window import week_start
 
-TODAY = date.today()
+IST = timezone(timedelta(hours=5, minutes=30))
+TODAY = datetime.now(IST).date()
 # Every day of the week the board is currently ranking, oldest first. Pinning the seed
 # to "yesterday" made these tests pass six days a week and fail on the first day of a
 # new week, when yesterday belongs to the week that already closed.

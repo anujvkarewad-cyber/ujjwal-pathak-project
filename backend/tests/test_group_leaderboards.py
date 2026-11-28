@@ -14,7 +14,7 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 IST = timezone(timedelta(hours=5, minutes=30))
-TODAY = date.today()
+TODAY = datetime.now(IST).date()
 from week_window import week_start  # noqa: E402
 
 WEEK_DAYS = [(week_start(TODAY) + timedelta(days=i)).isoformat()

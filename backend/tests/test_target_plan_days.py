@@ -5,12 +5,16 @@ screen. It was never implemented, so every open returned 404 (93 times in 24 h
 on 03-04 Nov 2026). These tests pin the contract the app expects.
 """
 import asyncio
-from datetime import date, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
 from auth import hash_password
+
+IST = timezone(timedelta(hours=5, minutes=30))
+def _today_ist():
+    return datetime.now(IST).date()
 
 SID = "LOCAL_PLAN_1"
 PASSWORD = "local-synthetic-password"
@@ -27,7 +31,7 @@ def client():
 def seeded():
     from db import STUDENT_ACCOUNTS, get_db
 
-    today = date.today()
+    today = _today_ist()
 
     async def setup():
         db = get_db()
@@ -67,7 +71,7 @@ def test_returns_every_published_day_with_ticks(client, seeded):
     res = client.get(f"/api/ai/target-plan-days?studentId={seeded}", headers=HEADERS)
     assert res.status_code == 200
     body = res.json()
-    assert body["today"] == date.today().isoformat()
+    assert body["today"] == _today_ist().isoformat()
     assert [d["day"] for d in body["days"]] == [1, 2, 3]
     assert body["days"][0]["isToday"] is True
     assert body["days"][1]["isToday"] is False
@@ -111,7 +115,7 @@ def _publish(group, batch, day, plan_id="tp-aud", subject="Accounts"):
             {"$set": {"_id": f"{plan_id}-{batch}-{group}-{day}", "id": f"{plan_id}-{group}-{day}",
                       "active": True, "attempt": "Jan 2027", "batch": batch, "group": group,
                       "planId": plan_id, "planDay": day, "subject": subject,
-                      "startDate": date.today().isoformat(), "endDate": date.today().isoformat(),
+                      "startDate": _today_ist().isoformat(), "endDate": _today_ist().isoformat(),
                       "tasks": [{"id": f"{plan_id}-{group}-d{day}", "label": "task", "detail": "",
                                  "kind": "chapter"}]}},
             upsert=True,
@@ -230,8 +234,8 @@ def test_day_strip_still_returns_day_with_noise_present(client):
                 {"$set": {"_id": f"noise-free-{index:04d}", "id": f"noise-free-{index:04d}",
                           "active": True, "attempt": "Jan 2027", "batch": f"OTHER {index % 4}",
                           "group": "Group 1", "planId": "tp-other", "planDay": (index % 40) + 1,
-                          "subject": "Accounts", "startDate": date.today().isoformat(),
-                          "endDate": date.today().isoformat(),
+                          "subject": "Accounts", "startDate": _today_ist().isoformat(),
+                          "endDate": _today_ist().isoformat(),
                           "tasks": [{"id": f"n-{index}", "label": "noise", "detail": "",
                                      "kind": "chapter"}]}}, upsert=True)
 
