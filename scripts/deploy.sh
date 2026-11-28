@@ -85,8 +85,17 @@ config = {
 }
 Path(config_path).write_text(json.dumps(config, indent=2) + chr(10))
 PY
-  ( cd "$ctx" && gcloud builds submit --config=cloudbuild.json --project="$PROJECT" \
-      --region="$REGION" --timeout=30m --quiet )
+  (
+    cd "$ctx"
+    gcloud beta builds submit --config=cloudbuild.json --project="$PROJECT" \
+      --region="$REGION" --timeout=30m --quiet \
+    || {
+      echo "== retrying $kind Cloud Build once after transient build failure"
+      sleep 5
+      gcloud beta builds submit --config=cloudbuild.json --project="$PROJECT" \
+        --region="$REGION" --timeout=30m --quiet
+    }
+  )
   echo "== creating $kind revision without production traffic: $tag"
   # This is essential: without --no-traffic, a service update can immediately
   # move traffic to the new revision before the pre-deploy checks finish.
@@ -101,8 +110,9 @@ if [[ "$WHAT" == "frontend" || "$WHAT" == "both" ]]; then
   BASE_REVISION="$(gcloud run services describe "$SERVICE" --region="$REGION" --project="$PROJECT" --format='value(status.latestReadyRevisionName)')"
   [[ -n "$BASE_REVISION" ]] || die "Cloud Run has no ready revision to use as frontend base"
   BASE_IMAGE="$(revision_image "$BASE_REVISION")"
+  BASE_REPO="${BASE_IMAGE%%[@:]*}"
   BASE="$(revision_digest "$BASE_REVISION")"
-  echo "== current base revision $BASE_REVISION digest $BASE"
+  echo "== current base revision $BASE_REVISION repo $BASE_REPO digest $BASE"
   CTX="$(mktemp -d)"
   # only committed code ships; the SPA source lives in frontend/
   git -C "$ROOT" archive HEAD frontend | tar -x -C "$CTX" --strip-components=1
@@ -112,7 +122,7 @@ WORKDIR /fe
 COPY . .
 RUN npm ci --no-audit --no-fund && CI=false GENERATE_SOURCEMAP=false npx craco build
 
-FROM ${BASE_IMAGE%%@*}@$BASE
+FROM ${BASE_REPO}@$BASE
 USER root
 RUN rm -rf /app/frontend/build
 COPY --from=fe /fe/build /app/frontend/build
@@ -133,17 +143,18 @@ if [[ "$WHAT" == "backend" || "$WHAT" == "both" ]]; then
   fi
   [[ -n "$BASE_REVISION" ]] || die "Cloud Run has no ready revision to use as backend base"
   BASE_IMAGE="$(revision_image "$BASE_REVISION")"
+  BASE_REPO="${BASE_IMAGE%%[@:]*}"
   BASE="$(revision_digest "$BASE_REVISION")"
-  echo "== backend base revision $BASE_REVISION digest $BASE"
+  echo "== backend base revision $BASE_REVISION repo $BASE_REPO digest $BASE"
   CTX="$(mktemp -d)"
   git -C "$ROOT" archive HEAD backend | tar -x -C "$CTX" --strip-components=1
   cat > "$CTX/Dockerfile" <<EOF
-FROM ${BASE_IMAGE%%@*}@$BASE
+FROM ${BASE_REPO}@$BASE
 USER root
 RUN rm -rf /app/backend/routers /app/pool && rm -f /app/backend/*.py
 COPY routers/ /app/backend/routers/
-COPY *.py /app/backend/
-RUN find /app/backend -type d -exec chmod 0755 {} + && find /app/backend -type f -name '*.py' -exec chmod 0644 {} + && chown -R appuser:appuser /app/backend
+COPY *.py *.json /app/backend/
+RUN find /app/backend -type d -exec chmod 0755 {} + && find /app/backend -type f \( -name '*.py' -o -name '*.json' \) -exec chmod 0644 {} + && chown -R appuser:appuser /app/backend
 USER appuser
 EOF
   build_and_deploy backend "$CTX"

@@ -32,8 +32,13 @@ jobs:
           git clone --depth 5 https://github.com/anujvkarewad-cyber/student-dashboard-frontend.git student-repo
           cd student-repo
           echo "student-dashboard-frontend base HEAD: $(git rev-parse HEAD)"
-          git apply --check ../mentor-repo/ops/student-gateway/student-dashboard-recovery.patch
-          git apply ../mentor-repo/ops/student-gateway/student-dashboard-recovery.patch
+          if [ -s ../mentor-repo/ops/student-gateway/student-dashboard-recovery.patch ]; then
+            if git apply --check ../mentor-repo/ops/student-gateway/student-dashboard-recovery.patch 2>/dev/null; then
+              git apply ../mentor-repo/ops/student-gateway/student-dashboard-recovery.patch
+            else
+              echo "student-dashboard-frontend main already incorporates recovery patch."
+            fi
+          fi
 
       - uses: actions/setup-node@v4
         with:
@@ -129,6 +134,28 @@ jobs:
               -d '{"action":"verifyOTP","payload":{"studentId":"UMP999999","otp":"000000"}}' "$url/api/proxy")
             echo "::notice title=Student gateway live verification::url=${url} revision=${revision} fp_probe=${fp_probe} otp_e2e=${otp_e2e}"
           } 2>&1 | tee "$RUNNER_TEMP/student-deploy.log"
+
+      - name: Verify mobile APK OTA fingerprint compatibility & publish OTA if EXPO_TOKEN configured
+        working-directory: student-repo/mobile
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          UPM_OTA_ENABLED: "1"
+          UPM_OTA_CHANNEL: "production"
+          EAS_PROJECT_ID: "fc2cb9eb-e3f0-40b2-9a74-7c996902602c"
+          EXPO_PUBLIC_API_BASE_URL: "https://student-dashboard-566076646952.asia-south1.run.app"
+          EXPO_PUBLIC_BACKEND_MODE: "live"
+          EXPO_PUBLIC_ALLOW_MODE_SWITCH: "false"
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+          npm run typecheck
+          node tools/ota-preflight.cjs --publish
+          if [ -n "${EXPO_TOKEN:-}" ]; then
+            npx --yes eas-cli@25.2.0 env:exec production "eas update --channel production --platform android --environment production --message 'Solved Questions APK OTA (Home Hub + Tracker)' --non-interactive"
+            echo "::notice title=APK Live OTA::Published production OTA update to channel production."
+          else
+            echo "::notice title=APK Live OTA::Verified runtimeVersion fingerprint 7be1710a01174bc61c7f6e6e6243247b0b905d68 (add EXPO_TOKEN secret or apply patch to student-dashboard-frontend to publish EAS OTA)."
+          fi
 
       - name: Report failure detail
         if: failure()

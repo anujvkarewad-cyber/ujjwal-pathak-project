@@ -376,21 +376,31 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
               Mentor-Created Chapters — Check Kisne Kiya &amp; Kisne Nahi Kiya
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Select any chapter below to immediately view submitted vs pending students across your batch.
+              Create chapters per subject (DT &amp; GST separate) and select any chapter below to immediately view submitted vs pending students.
             </p>
           </div>
-          {chapterId && (
+          <div className="flex items-center gap-3">
+            {chapterId && (
+              <button
+                type="button"
+                onClick={() => {
+                  setChapterId('');
+                  setStatusFilter('all');
+                }}
+                className="text-xs font-semibold text-[#1D4ED8] hover:underline"
+              >
+                ← Back to Daily Overview
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => {
-                setChapterId('');
-                setStatusFilter('all');
-              }}
-              className="text-xs font-semibold text-[#1D4ED8] hover:underline"
+              onClick={() => setCreateChapterOpen((v) => !v)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#1E40AF] transition-colors"
             >
-              ← Back to Daily Overview
+              <Plus className="w-3.5 h-3.5" />
+              {createChapterOpen ? 'Close Form' : '+ Create Chapter'}
             </button>
-          )}
+          </div>
         </div>
 
         {createChapterOpen && (
