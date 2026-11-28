@@ -1,5 +1,18 @@
+diff --git a/Dockerfile b/Dockerfile
+index b8254f8..cd56dd1 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -16,7 +16,7 @@ COPY api ./api
+ COPY lib ./lib
+ 
+ # Static PWA
+-COPY index.html manifest.json style.css ./
++COPY index.html manifest.json style.css midnight.css ./
+ COPY api.js app.js firebase-init.js firebase-messaging-sw.js learning-data.js \
+      learning-tools.js live-bank-loader.js mcq-cloud-sync.js mcq-progress-share.js \
+      mentor-host.js service-worker.js web-tests.js smart-targets-web.js app-extras.js ./
 diff --git a/api.js b/api.js
-index 2c3ab7b..9eb1418 100644
+index 2c3ab7b..30cae9d 100644
 --- a/api.js
 +++ b/api.js
 @@ -1,5 +1,5 @@
@@ -29,7 +42,7 @@ index 2c3ab7b..9eb1418 100644
        if (typeof window.UMP_PRESERVE_TRACKER_DRAFT === 'function') window.UMP_PRESERVE_TRACKER_DRAFT();
        window.UMP_CLEAR_PRIVATE_SESSION();
        if (typeof window.dispatchEvent === 'function') window.dispatchEvent(new Event('ump:private-invalidated'));
-@@ -243,6 +256,35 @@ window.UMP_API = {
+@@ -243,6 +256,42 @@ window.UMP_API = {
      return callAPI("addStudyLog",{studentId,...fields,proofUrl});
    },
  
@@ -38,9 +51,16 @@ index 2c3ab7b..9eb1418 100644
 +  },
 +
 +  async addSolvedQuestions(studentId, entry) {
-+    const rawItems = Array.isArray(entry?.solvedQuestions) ? entry.solvedQuestions : [];
++    if (!Array.isArray(entry?.solvedQuestions)) {
++      if (entry?.sheetFile) {
++        const sheetUrl = await uploadStudyProof(studentId, entry.sheetFile);
++        const { sheetFile, ...rest } = entry;
++        return callAPI("addSolvedQuestions", { studentId, ...rest, proofUrl: sheetUrl });
++      }
++      return callAPI("addSolvedQuestions", { studentId, ...(entry || {}) });
++    }
 +    const uploadedItems = [];
-+    for (const item of rawItems) {
++    for (const item of entry.solvedQuestions) {
 +      if (!item) continue;
 +      if (item.sheetFile) {
 +        const sheetUrl = await uploadStudyProof(studentId, item.sheetFile);
@@ -257,12 +277,12 @@ index e2a6e0f..62db30b 100644
      return res.status(500).json({
        error: err.message
 diff --git a/app.js b/app.js
-index 0d4a356..04a2cc9 100644
+index 0d4a356..253e2da 100644
 --- a/app.js
 +++ b/app.js
 @@ -1,4 +1,5 @@
 -const APP_VERSION = "2.8.7";
-+const APP_VERSION = "2.9.1";
++const APP_VERSION = "2.9.2";
 +const LIVE_QUIZ_ENABLED = false;
  
  (function () {
@@ -1172,7 +1192,7 @@ index 0d4a356..04a2cc9 100644
    }
  
    async function refreshCurrentView() {
-@@ -3182,4 +3314,382 @@ const APP_VERSION = "2.8.7";
+@@ -3182,4 +3314,375 @@ const APP_VERSION = "2.8.7";
      });
    });
  
@@ -1332,34 +1352,27 @@ index 0d4a356..04a2cc9 100644
 +    errBox.style.display = "none";
 +
 +    try {
-+      let proofUrl = "";
++      let encodedProof = null;
 +      if (proofFile) {
-+        const encoded = await readSolvedProofFile(proofFile);
-+        if (encoded) {
-+          const up = await api.uploadProof(
-+            state.student.studentId,
-+            state.student.studentName,
-+            dateVal,
-+            encoded
-+          );
-+          if (up && up.fileUrl) proofUrl = up.fileUrl;
-+        }
++        encodedProof = await readSolvedProofFile(proofFile);
 +      }
 +
-+      const payload = {
-+        date: dateVal,
++      const item = {
 +        count: countVal,
 +        notes: notesVal,
 +      };
 +      if (chapterVal && chapterVal !== "__custom__") {
-+        payload.chapterId = chapterVal;
++        item.chapterId = chapterVal;
 +      } else {
-+        payload.subject = subjVal;
-+        payload.sheetName = sheetVal || `${subjVal} Practice Sheet`;
++        item.subject = subjVal;
++        item.sheetName = sheetVal || `${subjVal} Practice Sheet`;
 +      }
-+      if (proofUrl) payload.proofUrl = proofUrl;
++      if (encodedProof) item.sheetFile = encodedProof;
 +
-+      const res = await api.addSolvedQuestions(state.student.studentId, payload);
++      const res = await api.addSolvedQuestions(state.student.studentId, {
++        date: dateVal,
++        solvedQuestions: [item],
++      });
 +      if (!res || res.success === false) {
 +        throw new Error((res && res.message) || "Submission failed.");
 +      }
@@ -1682,7 +1695,7 @@ index 0000000..6e968c2
 +6713
 +%%EOF
 diff --git a/index.html b/index.html
-index 19fd1b7..6c90cc2 100644
+index 19fd1b7..a548f52 100644
 --- a/index.html
 +++ b/index.html
 @@ -21,9 +21,10 @@
@@ -1693,8 +1706,8 @@ index 19fd1b7..6c90cc2 100644
 +<meta name="theme-color" content="#1D4ED8">
  
 -<link rel="stylesheet" href="style.css">
-+<link rel="stylesheet" href="style.css?v=2.9.1">
-+<link rel="stylesheet" href="midnight.css?v=2.9.1">
++<link rel="stylesheet" href="style.css?v=2.9.2">
++<link rel="stylesheet" href="midnight.css?v=2.9.2">
  
  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
  </head>
@@ -1959,10 +1972,10 @@ index 19fd1b7..6c90cc2 100644
 -<script src="firebase-init.js"></script>
 -<script src="learning-data.js"></script>
 -<script src="mentor-host.js"></script>
-+<script src="api.js?v=2.9.1"></script>
-+<script src="firebase-init.js?v=2.9.1"></script>
-+<script src="learning-data.js?v=2.9.1"></script>
-+<script src="mentor-host.js?v=2.9.1"></script>
++<script src="api.js?v=2.9.2"></script>
++<script src="firebase-init.js?v=2.9.2"></script>
++<script src="learning-data.js?v=2.9.2"></script>
++<script src="mentor-host.js?v=2.9.2"></script>
  <script>
    // Provider origins are not exposed to browsers. This guard uses only the
    // same-origin Cloudflare gateway if the resolver failed to load.
@@ -1981,17 +1994,17 @@ index 19fd1b7..6c90cc2 100644
 -<script src="app-extras.js"></script>
 -    <script src="smart-targets-web.js"></script>
 -    <script src="app.js"></script>
-+<script src="live-bank-loader.js?v=2.9.1"></script>
-+<script src="mcq-cloud-sync.js?v=2.9.1"></script>
-+<script src="mcq-progress-share.js?v=2.9.1"></script>
-+<script src="practice-client.js?v=2.9.1"></script>
-+<script src="receipt-audio-vault.js?v=2.9.1"></script>
-+  <script src="receipt-voice.js?v=2.9.1"></script>
-+<script src="learning-tools.js?v=2.9.1"></script>
-+<script src="web-tests.js?v=2.9.1"></script>
-+<script src="app-extras.js?v=2.9.1"></script>
-+    <script src="smart-targets-web.js?v=2.9.1"></script>
-+    <script src="app.js?v=2.9.1"></script>
++<script src="live-bank-loader.js?v=2.9.2"></script>
++<script src="mcq-cloud-sync.js?v=2.9.2"></script>
++<script src="mcq-progress-share.js?v=2.9.2"></script>
++<script src="practice-client.js?v=2.9.2"></script>
++<script src="receipt-audio-vault.js?v=2.9.2"></script>
++  <script src="receipt-voice.js?v=2.9.2"></script>
++<script src="learning-tools.js?v=2.9.2"></script>
++<script src="web-tests.js?v=2.9.2"></script>
++<script src="app-extras.js?v=2.9.2"></script>
++    <script src="smart-targets-web.js?v=2.9.2"></script>
++    <script src="app.js?v=2.9.2"></script>
  <script>
  
  if ("serviceWorker" in navigator) {
@@ -2087,10 +2100,10 @@ index 19fd1b7..6c90cc2 100644
  
 diff --git a/midnight.css b/midnight.css
 new file mode 100644
-index 0000000..dbdcf0c
+index 0000000..a30b0ea
 --- /dev/null
 +++ b/midnight.css
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,326 @@
 +/* ==========================================================
 +   UMP Royal Blue Component Layer + Live Quiz Coming Soon
 +   Solid crisp surfaces · Zero glassmorphism
@@ -2124,29 +2137,40 @@ index 0000000..dbdcf0c
 +
 +/* Dashboard Home — Solved Questions Quick Action Bar */
 +.sq-home-strip {
++  position: relative;
 +  display: flex;
 +  align-items: center;
 +  justify-content: space-between;
 +  gap: 16px;
 +  flex-wrap: wrap;
-+  padding: 16px 20px;
-+  margin-bottom: 18px;
-+  border-radius: 16px;
-+  background: #FFFFFF;
++  padding: 18px 20px 18px 22px;
++  margin: 0 0 20px;
++  border-radius: 18px;
++  background: linear-gradient(135deg, #FFFFFF 0%, #EFF6FF 100%);
 +  border: 1px solid #BFDBFE;
-+  border-left: 5px solid #1D4ED8;
-+  box-shadow: 0 2px 8px rgba(15, 37, 87, 0.05);
++  box-shadow: 0 4px 16px rgba(29, 78, 216, 0.07);
++  overflow: hidden;
++}
++.sq-home-strip::before {
++  content: "";
++  position: absolute;
++  left: 0;
++  top: 0;
++  bottom: 0;
++  width: 5px;
++  background: #1D4ED8;
 +}
 +.sq-home-left {
 +  display: flex;
-+  align-items: center;
++  align-items: flex-start;
 +  gap: 14px;
++  flex: 1 1 240px;
 +  min-width: 0;
 +}
 +.sq-home-icon {
 +  width: 44px;
 +  height: 44px;
-+  border-radius: 12px;
++  border-radius: 13px;
 +  background: #EFF6FF;
 +  border: 1px solid #DBEAFE;
 +  color: #1D4ED8;
@@ -2157,20 +2181,44 @@ index 0000000..dbdcf0c
 +  flex-shrink: 0;
 +}
 +.sq-home-title {
-+  font-size: 15px;
++  font-size: 15.5px;
 +  font-weight: 800;
 +  color: #0F172A;
 +}
 +.sq-home-sub {
 +  font-size: 12.5px;
++  line-height: 1.45;
 +  color: #475569;
-+  margin-top: 2px;
++  margin-top: 3px;
 +}
 +.sq-home-actions {
 +  display: flex;
 +  align-items: center;
 +  gap: 10px;
 +  flex-wrap: wrap;
++}
++.sq-home-actions .btn-primary {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  gap: 8px;
++  border-radius: 12px;
++  padding: 11px 16px;
++  font-size: 13px;
++  font-weight: 700;
++  white-space: nowrap;
++}
++@media (max-width: 640px) {
++  .sq-home-strip {
++    padding: 16px 16px 16px 18px;
++    flex-direction: column;
++    align-items: stretch;
++    gap: 14px;
++  }
++  .sq-home-actions,
++  .sq-home-actions .btn-primary {
++    width: 100%;
++  }
 +}
 +
 +/* Solved Questions Dedicated View (#solved) */
@@ -2382,6 +2430,207 @@ index 0000000..dbdcf0c
 +  letter-spacing: 0.08em;
 +  flex-shrink: 0;
 +}
+diff --git a/mobile/src/api/client.ts b/mobile/src/api/client.ts
+index db1b6cb..039f95b 100644
+--- a/mobile/src/api/client.ts
++++ b/mobile/src/api/client.ts
+@@ -3,13 +3,13 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
+ import * as FileSystem from 'expo-file-system/legacy';
+ import { readWorkspaceInbox } from '../services/workspaceInbox';
+ import { config } from '../config';
+-import type { Announcement, ApiSuccess, AppRelease, AttendanceStatus, LeaderboardEntry, MentorFeedback, MentorNote, Stats, Student, StudyLog, StudyLogPayload, StudyNote, WeeklyReport } from '../types';
++import type { AddSolvedQuestionsPayload, Announcement, ApiSuccess, AppRelease, AttendanceStatus, LeaderboardEntry, MentorFeedback, MentorNote, SolvedQuestionsSummary, Stats, Student, StudyLog, StudyLogPayload, StudyNote, WeeklyReport } from '../types';
+ type ApiEnvelope<T> = { result?: T; error?: string };
+ type NativeJsonResponse<T> = { status: number; data: ApiEnvelope<T> };
+ export type ApiMode = 'mock' | 'live-readonly' | 'live';
+ 
+ const AUTH_FLOW_ACTIONS = new Set(['validateLogin','validateStudent','forgotPassword','verifyOTP','resetPassword','changePassword']);
+-const PRIVATE_ACTIONS = new Set(['getStats','getStudyLog','getWeeklyReports','getStudentMentorNotes','getStudentFeedback','getAnnouncements','getLeaderboard','notes.listForStudent','attendance.status','addStudyLog','deleteStudyLog','attendance.markAbsent','attendance.requestLeave','attendance.cancelLeave','feedback.read','saveDeviceToken','messages.thread','messages.send','ai.ask','ai.dailyTarget','ai.evaluate','revision.plan']);
++const PRIVATE_ACTIONS = new Set(['getStats','getStudyLog','getSolvedQuestions','getWeeklyReports','getStudentMentorNotes','getStudentFeedback','getAnnouncements','getLeaderboard','notes.listForStudent','attendance.status','addStudyLog','deleteStudyLog','addSolvedQuestions','deleteSolvedQuestions','attendance.markAbsent','attendance.requestLeave','attendance.cancelLeave','feedback.read','saveDeviceToken','messages.thread','messages.send','ai.ask','ai.dailyTarget','ai.evaluate','revision.plan']);
+ 
+ const MODE_STORAGE_KEY = 'ump_api_mode_v2';
+ 
+@@ -135,6 +135,19 @@ class ApiClient {
+       const active = await getSavedSession();
+       if (epoch !== getSessionGeneration() || active?.studentId !== saved?.studentId || active?.password !== saved?.password) throw new Error('Student session changed.');
+       const authFlow = AUTH_FLOW_ACTIONS.has(action);
++      if (status === 403 && action === 'getSolvedQuestions') {
++        return {
++          entries: [],
++          assignedChapters: [],
++          bySubject: {},
++          todaySubjects: [],
++          todaySubmitted: false,
++          totalQuestions: 0,
++          totalSheets: 0,
++          daysSubmitted: 0,
++          streak: 0,
++        } as T;
++      }
+       if ((status === 401 && !authFlow) || (status === 403 && protectedCall)) {
+         await clearSavedSession();
+         const expired = new Error('Your session expired. Your draft is kept — sign in again to continue.');
+@@ -289,6 +302,32 @@ class ApiClient {
+     return this.call<ApiSuccess>('addStudyLog', { studentId, ...entry });
+   }
+ 
++  async getSolvedQuestions(studentId: string): Promise<SolvedQuestionsSummary> {
++    return this.call<SolvedQuestionsSummary>('getSolvedQuestions', { studentId });
++  }
++
++  async addSolvedQuestions(
++    studentId: string,
++    entry: AddSolvedQuestionsPayload,
++  ): Promise<ApiSuccess & { summary?: SolvedQuestionsSummary }> {
++    this.blockBackendWrite('Solved questions submission');
++    return this.call<ApiSuccess & { summary?: SolvedQuestionsSummary }>('addSolvedQuestions', {
++      studentId,
++      ...entry,
++    });
++  }
++
++  async deleteSolvedQuestions(
++    studentId: string,
++    entry: { date: string; subject: string; chapterId?: string },
++  ): Promise<ApiSuccess & { summary?: SolvedQuestionsSummary }> {
++    this.blockBackendWrite('Solved questions delete');
++    return this.call<ApiSuccess & { summary?: SolvedQuestionsSummary }>('deleteSolvedQuestions', {
++      studentId,
++      ...entry,
++    });
++  }
++
+   async getLeaderboard(studentId?: string): Promise<LeaderboardEntry[]> {
+     return this.call<LeaderboardEntry[]>('getLeaderboard', studentId ? { studentId } : {});
+   }
+diff --git a/mobile/src/components/ReformHubCards.tsx b/mobile/src/components/ReformHubCards.tsx
+index 8d6e9ca..2ed29a6 100644
+--- a/mobile/src/components/ReformHubCards.tsx
++++ b/mobile/src/components/ReformHubCards.tsx
+@@ -18,23 +18,71 @@ export const ReformHubCards = ({ navigation }: { navigation: NativeStackNavigati
+   ];
+ 
+   return (
+-    <View style={styles.grid}>
+-      {items.map((it) => (
+-        <Pressable key={it.label} onPress={it.go} style={({ pressed }) => [styles.card, pressed && styles.pressed]}>
+-          <View style={[styles.iconBox, { backgroundColor: it.soft }]}>
+-            <Ionicons name={it.icon} size={20} color={it.tint} />
+-          </View>
+-          <Text style={styles.label}>{it.label}</Text>
+-          <Text style={styles.sub} numberOfLines={2}>{it.sub}</Text>
+-        </Pressable>
+-      ))}
++    <View style={styles.wrap}>
++      <View style={styles.grid}>
++        {items.map((it) => (
++          <Pressable key={it.label} onPress={it.go} style={({ pressed }) => [styles.card, pressed && styles.pressed]}>
++            <View style={[styles.iconBox, { backgroundColor: it.soft }]}>
++              <Ionicons name={it.icon} size={20} color={it.tint} />
++            </View>
++            <Text style={styles.label}>{it.label}</Text>
++            <Text style={styles.sub} numberOfLines={2}>{it.sub}</Text>
++          </Pressable>
++        ))}
++      </View>
++
++      <Pressable
++        accessibilityRole="button"
++        onPress={() => navigation.navigate('SolvedQuestions')}
++        style={({ pressed }) => [styles.solvedCard, pressed && styles.pressed]}
++      >
++        <View style={[styles.iconBox, styles.solvedIconBox]}>
++          <Ionicons name="checkbox" size={21} color={colors.primary} />
++        </View>
++        <View style={styles.solvedCopy}>
++          <Text style={styles.solvedTitle}>Chapter Solved Questions</Text>
++          <Text style={styles.solvedSub} numberOfLines={2}>
++            Select mentor-created chapters &amp; submit solved Qs (DT &amp; GST separate)
++          </Text>
++        </View>
++        <View style={styles.solvedPill}>
++          <Text style={styles.solvedPillText}>Submit</Text>
++          <Ionicons name="arrow-forward" size={14} color={colors.surface} />
++        </View>
++      </Pressable>
+     </View>
+   );
+ };
+ 
+ const styles = StyleSheet.create({
+-  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.md, marginVertical: spacing.md },
++  wrap: { marginVertical: spacing.md, gap: spacing.md },
++  grid: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.md },
+   card: { width: '48%', backgroundColor: 'rgba(255,255,255,0.88)', borderRadius: radius.lg, borderWidth: 1, borderColor: 'rgba(255,255,255,0.94)', padding: spacing.md, gap: 6, ...shadow },
++  solvedCard: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: spacing.md,
++    backgroundColor: '#FFFFFF',
++    borderRadius: radius.lg,
++    borderWidth: 1,
++    borderColor: '#BFDBFE',
++    padding: spacing.md,
++    ...shadow,
++  },
++  solvedIconBox: { backgroundColor: colors.primarySoft },
++  solvedCopy: { flex: 1, gap: 3 },
++  solvedTitle: { fontSize: 14, fontWeight: '900', color: colors.ink },
++  solvedSub: { fontSize: 11, color: colors.muted, lineHeight: 15 },
++  solvedPill: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: 5,
++    backgroundColor: colors.primary,
++    paddingHorizontal: 12,
++    paddingVertical: 8,
++    borderRadius: radius.pill,
++  },
++  solvedPillText: { fontSize: 12, fontWeight: '800', color: colors.surface },
+   pressed: { opacity: 0.85, transform: [{ scale: 0.98 }] },
+   iconBox: { width: 38, height: 38, borderRadius: 12, alignItems: 'center', justifyContent: 'center' },
+   label: { fontSize: 13.5, fontWeight: '800', color: colors.ink },
+diff --git a/mobile/src/navigation/AppNavigator.tsx b/mobile/src/navigation/AppNavigator.tsx
+index a9b0e03..4cef6ad 100644
+--- a/mobile/src/navigation/AppNavigator.tsx
++++ b/mobile/src/navigation/AppNavigator.tsx
+@@ -9,6 +9,7 @@ import { ActivityIndicator, BackHandler, Image, Platform, StyleSheet, Text, Toas
+ import { useAuth } from '../context/AuthContext';
+ import { useData } from '../context/DataContext';
+ import { AddStudyLogScreen } from '../screens/AddStudyLogScreen';
++import { SolvedQuestionsScreen } from '../screens/SolvedQuestionsScreen';
+ import { ChangePasswordScreen } from '../screens/ChangePasswordScreen';
+ import { DailyMcqScreen } from '../screens/DailyMcqScreen';
+ import { DailyTargetScreen } from '../screens/DailyTargetScreen';
+@@ -154,6 +155,8 @@ export const AppNavigator = () => {
+       navigationRef.navigate('Main', { screen: 'Material' });
+     } else if (link.includes('report')) {
+       navigationRef.navigate('Reports');
++    } else if (link.includes('solved')) {
++      navigationRef.navigate('SolvedQuestions');
+     } else if (link.includes('tracker')) {
+       navigationRef.navigate('Main', { screen: 'Tracker' });
+     } else if (link.includes('mcq')) {
+@@ -223,6 +226,7 @@ export const AppNavigator = () => {
+             <RootStack.Screen name="Reports" component={ReportsScreen} options={{ title: 'Weekly reports' }} />
+             <RootStack.Screen name="Leaderboard" component={LeaderboardScreen} options={{ title: 'Leaderboard' }} />
+             <RootStack.Screen name="AddStudyLog" component={AddStudyLogScreen} options={{ title: 'Log study hours', presentation: 'modal', animation: 'slide_from_bottom' }} />
++            <RootStack.Screen name="SolvedQuestions" component={SolvedQuestionsScreen} options={{ title: 'Chapter Solved Questions' }} />
+             {/* v1.11.0 reform screens */}
+             <RootStack.Screen name="Tests" component={TestsScreen} options={{ title: 'Tests' }} />
+             <RootStack.Screen name="MentorTest" component={MentorTestScreen} options={{ title: 'Mentor Test' }} />
+diff --git a/mobile/src/navigation/types.ts b/mobile/src/navigation/types.ts
+index 73fc8ad..bf76f27 100644
+--- a/mobile/src/navigation/types.ts
++++ b/mobile/src/navigation/types.ts
+@@ -27,6 +27,7 @@ export type RootStackParamList = {
+   Reports: undefined;
+   Leaderboard: undefined;
+   AddStudyLog: undefined;
++  SolvedQuestions: { chapterId?: string; subject?: string } | undefined;
+   // v1.11.0 — reform feature screens
+   Tests: undefined;
+   MentorTest: { testId: string };
 diff --git a/mobile/src/screens/AddStudyLogScreen.tsx b/mobile/src/screens/AddStudyLogScreen.tsx
 index c9f9c3b..aacdfc5 100644
 --- a/mobile/src/screens/AddStudyLogScreen.tsx
@@ -2395,6 +2644,1071 @@ index c9f9c3b..aacdfc5 100644
  const reasons = ['Health Issue', 'Family Function', 'Office / Job', 'College', 'Travelling', 'Power / Internet Issue', 'Personal Work', 'Low Motivation', 'Other'];
  const supportOptions = ['No', 'Subject Doubt', 'Time Management', 'Motivation', 'Study Planning', 'Personal Discussion'];
  // Cloud Run accepts the original binary and enforces the same limit/type list.
+diff --git a/mobile/src/screens/SolvedQuestionsScreen.tsx b/mobile/src/screens/SolvedQuestionsScreen.tsx
+new file mode 100644
+index 0000000..b4cbf99
+--- /dev/null
++++ b/mobile/src/screens/SolvedQuestionsScreen.tsx
+@@ -0,0 +1,809 @@
++import { Ionicons } from '@expo/vector-icons';
++import { useFocusEffect } from '@react-navigation/native';
++import type { NativeStackScreenProps } from '@react-navigation/native-stack';
++import * as DocumentPicker from 'expo-document-picker';
++import * as FileSystem from 'expo-file-system/legacy';
++import React, { useCallback, useEffect, useMemo, useState } from 'react';
++import {
++  ActivityIndicator,
++  Alert,
++  KeyboardAvoidingView,
++  Linking,
++  Modal,
++  Platform,
++  Pressable,
++  RefreshControl,
++  ScrollView,
++  StyleSheet,
++  Text,
++  View,
++} from 'react-native';
++import { SafeAreaView } from 'react-native-safe-area-context';
++import { api } from '../api/client';
++import { PrivateProofViewer } from '../components/PrivateProofViewer';
++import { Card, Chip, EmptyState, ErrorBanner, FormInput, PrimaryButton } from '../components/ui';
++import { useAuth } from '../context/AuthContext';
++import type { RootStackParamList } from '../navigation/types';
++import { isPrivateProofLink, loadPrivateProof, type PrivateProof } from '../services/privateProof';
++import { getSavedSession, getSessionGeneration } from '../storage/session';
++import { colors, radius, shadow, spacing } from '../theme';
++import type { SolvedAssignedChapter, SolvedQuestionsSummary } from '../types';
++
++type Props = NativeStackScreenProps<RootStackParamList, 'SolvedQuestions'>;
++type PickedProof = { uri: string; name: string; mimeType: string; size: number };
++
++export const SOLVED_SUBJECTS = ['Accounts', 'Law', 'DT', 'GST', 'Costing', 'Audit', 'FM', 'SM'] as const;
++const MAX_PROOF_BYTES = 10 * 1024 * 1024;
++const PROOF_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
++
++const proofMimeType = (name: string, reported?: string | null) => {
++  const mime = String(reported || '').split(';')[0].toLowerCase();
++  if (PROOF_MIME_TYPES.includes(mime)) return mime;
++  const extension = name.toLowerCase().split('.').pop();
++  if (extension === 'jpg' || extension === 'jpeg') return 'image/jpeg';
++  if (extension === 'png') return 'image/png';
++  if (extension === 'webp') return 'image/webp';
++  if (extension === 'pdf') return 'application/pdf';
++  return '';
++};
++
++const safeCacheName = (name: string) => name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-100) || 'sheet';
++
++const istDateKey = () => {
++  try {
++    const parts = new Intl.DateTimeFormat('en-CA', {
++      timeZone: 'Asia/Kolkata',
++      year: 'numeric',
++      month: '2-digit',
++      day: '2-digit',
++    }).formatToParts(new Date());
++    const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
++    if (map.year && map.month && map.day) return `${map.year}-${map.month}-${map.day}`;
++  } catch { /* fallback below */ }
++  const d = new Date();
++  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
++};
++
++const niceDate = (value?: string) => {
++  if (!value) return '—';
++  const d = new Date(`${value.slice(0, 10)}T00:00:00`);
++  return Number.isNaN(d.getTime())
++    ? value
++    : d.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
++};
++
++const EMPTY_SUMMARY: SolvedQuestionsSummary = {
++  entries: [],
++  assignedChapters: [],
++  bySubject: {},
++  todaySubjects: [],
++  todaySubmitted: false,
++  totalQuestions: 0,
++  totalSheets: 0,
++  daysSubmitted: 0,
++  streak: 0,
++};
++
++export const SolvedQuestionsScreen = ({ route }: Props) => {
++  const { student, backendMode } = useAuth();
++  const canSubmit = backendMode !== 'live-readonly';
++  const [summary, setSummary] = useState<SolvedQuestionsSummary>(EMPTY_SUMMARY);
++  const [loading, setLoading] = useState(true);
++  const [refreshing, setRefreshing] = useState(false);
++  const [error, setError] = useState('');
++  const [subjectFilter, setSubjectFilter] = useState<string>(route.params?.subject || 'All');
++  const [proofViewer, setProofViewer] = useState<PrivateProof | null>(null);
++
++  // Submit modal state
++  const [modalVisible, setModalVisible] = useState(false);
++  const [selectedChapterId, setSelectedChapterId] = useState<string>('');
++  const [customSubject, setCustomSubject] = useState<string>('DT');
++  const [customSheetName, setCustomSheetName] = useState<string>('');
++  const [date, setDate] = useState<string>(istDateKey());
++  const [countText, setCountText] = useState<string>('');
++  const [notes, setNotes] = useState<string>('');
++  const [pickedProof, setPickedProof] = useState<PickedProof | null>(null);
++  const [submitting, setSubmitting] = useState(false);
++  const [submitError, setSubmitError] = useState('');
++
++  useEffect(() => {
++    setProofViewer(null);
++  }, [student?.studentId]);
++
++  const loadSummary = useCallback(async (isRefresh = false) => {
++    if (!student?.studentId) return;
++    const epoch = getSessionGeneration();
++    if (isRefresh) setRefreshing(true);
++    else setLoading(true);
++    setError('');
++    try {
++      const next = await api.getSolvedQuestions(student.studentId);
++      if (epoch !== getSessionGeneration()) return;
++      setSummary(next || EMPTY_SUMMARY);
++    } catch (err) {
++      if (epoch !== getSessionGeneration()) return;
++      setError(err instanceof Error ? err.message : 'Could not load solved questions.');
++    } finally {
++      if (epoch === getSessionGeneration()) {
++        setLoading(false);
++        setRefreshing(false);
++      }
++    }
++  }, [student?.studentId]);
++
++  useFocusEffect(
++    useCallback(() => {
++      void loadSummary(false);
++    }, [loadSummary]),
++  );
++
++  const openSubmitModal = useCallback((chapter?: SolvedAssignedChapter | null, presetSubject?: string) => {
++    setSubmitError('');
++    setPickedProof(null);
++    setDate(istDateKey());
++    setNotes('');
++    if (chapter) {
++      setSelectedChapterId(chapter.chapterId);
++      setCustomSubject(chapter.subject || 'DT');
++      setCustomSheetName(chapter.chapterName || '');
++      setCountText(chapter.questionsSolved ? String(chapter.questionsSolved) : chapter.targetQuestions ? String(chapter.targetQuestions) : '');
++    } else {
++      setSelectedChapterId('__custom__');
++      setCustomSubject(presetSubject && presetSubject !== 'All' ? presetSubject : 'DT');
++      setCustomSheetName('');
++      setCountText('');
++    }
++    setModalVisible(true);
++  }, []);
++
++  useEffect(() => {
++    const targetCid = route.params?.chapterId;
++    if (!targetCid || !summary.assignedChapters.length) return;
++    const match = summary.assignedChapters.find((c) => c.chapterId === targetCid);
++    if (match) openSubmitModal(match);
++  }, [openSubmitModal, route.params?.chapterId, summary.assignedChapters]);
++
++  const assigned = useMemo(
++    () => (Array.isArray(summary.assignedChapters) ? summary.assignedChapters : []),
++    [summary.assignedChapters],
++  );
++  const completedCount = useMemo(() => assigned.filter((c) => c.submitted).length, [assigned]);
++  const pendingCount = useMemo(() => assigned.filter((c) => !c.submitted).length, [assigned]);
++
++  const visibleChapters = useMemo(
++    () => (subjectFilter === 'All' ? assigned : assigned.filter((c) => c.subject === subjectFilter)),
++    [assigned, subjectFilter],
++  );
++
++  const historyRows = useMemo(() => {
++    const out: Array<{
++      date: string;
++      subject: string;
++      chapterId: string;
++      title: string;
++      count: number;
++      proofUrl: string;
++    }> = [];
++    (summary.entries || []).forEach((dayEntry) => {
++      (dayEntry.items || []).forEach((item) => {
++        if (subjectFilter !== 'All' && item.subject !== subjectFilter) return;
++        out.push({
++          date: dayEntry.date,
++          subject: item.subject,
++          chapterId: item.chapterId || '',
++          title: item.chapterName || item.sheetName || `${item.subject} Practice Sheet`,
++          count: Number(item.count || 0),
++          proofUrl: item.proofUrl || '',
++        });
++      });
++    });
++    return out;
++  }, [subjectFilter, summary.entries]);
++
++  const chooseProof = async () => {
++    setSubmitError('');
++    try {
++      const result = await DocumentPicker.getDocumentAsync({
++        type: PROOF_MIME_TYPES,
++        copyToCacheDirectory: true,
++        multiple: false,
++      });
++      if (result.canceled) return;
++      const asset = result.assets[0];
++      const mimeType = proofMimeType(asset.name, asset.mimeType);
++      if (!mimeType) {
++        setPickedProof(null);
++        setSubmitError('Choose a JPEG, PNG, WebP or PDF sheet file.');
++        return;
++      }
++      let uri = asset.uri;
++      if (!uri.startsWith('file://')) {
++        if (!FileSystem.cacheDirectory) throw new Error('App cache is unavailable on this phone.');
++        const destination = `${FileSystem.cacheDirectory}sq-proof-${Date.now()}-${safeCacheName(asset.name)}`;
++        await FileSystem.copyAsync({ from: uri, to: destination });
++        uri = destination;
++      }
++      const info = await FileSystem.getInfoAsync(uri);
++      if (!info.exists) throw new Error('Selected sheet file could not be read. Choose it again.');
++      const size = Number(('size' in info && info.size) || asset.size || 0);
++      if (size > MAX_PROOF_BYTES) {
++        setPickedProof(null);
++        setSubmitError('Practice sheet proof must be 10 MB or smaller.');
++        return;
++      }
++      if (size <= 0) throw new Error('Selected file is empty. Choose another file.');
++      setPickedProof({ uri, name: asset.name, mimeType, size });
++    } catch (err) {
++      setPickedProof(null);
++      setSubmitError(err instanceof Error ? err.message : 'Could not read selected file.');
++    }
++  };
++
++  const handleSubmit = async () => {
++    if (!student?.studentId) return;
++    const parsedCount = Number.parseInt(countText.trim(), 10);
++    if (!/^\d{4}-\d{2}-\d{2}$/.test(date.trim())) {
++      setSubmitError('Enter a valid date in YYYY-MM-DD format.');
++      return;
++    }
++    if (!Number.isFinite(parsedCount) || parsedCount < 1 || parsedCount > 500) {
++      setSubmitError('Enter how many questions you solved (1 to 500).');
++      return;
++    }
++    setSubmitError('');
++    setSubmitting(true);
++    try {
++      let proofUrl = '';
++      if (pickedProof) {
++        const saved = await getSavedSession();
++        if (!saved || saved.studentId !== student.studentId) {
++          throw new Error('Your saved session expired. Sign in again before uploading sheet proof.');
++        }
++        const uploaded = await api.uploadProof({
++          studentId: saved.studentId,
++          password: saved.password,
++          fileName: pickedProof.name,
++          mimeType: pickedProof.mimeType,
++          fileUri: pickedProof.uri,
++        });
++        proofUrl = uploaded.proofUrl;
++      }
++
++      const item: {
++        chapterId?: string;
++        subject?: string;
++        sheetName?: string;
++        count: number;
++        notes?: string;
++        proofUrl?: string;
++      } = {
++        count: parsedCount,
++        notes: notes.trim(),
++      };
++
++      if (selectedChapterId && selectedChapterId !== '__custom__') {
++        item.chapterId = selectedChapterId;
++      } else {
++        item.subject = customSubject;
++        item.sheetName = customSheetName.trim() || `${customSubject} Practice Sheet`;
++      }
++      if (proofUrl) item.proofUrl = proofUrl;
++
++      const res = await api.addSolvedQuestions(student.studentId, {
++        date: date.trim(),
++        solvedQuestions: [item],
++      });
++      if (!res || res.success === false) {
++        throw new Error(res?.message || 'Could not submit solved questions.');
++      }
++      if (res.summary) setSummary(res.summary);
++      else await loadSummary(true);
++      setModalVisible(false);
++      Alert.alert('Chapter submitted', `${parsedCount} solved questions recorded.`);
++    } catch (err) {
++      setSubmitError(err instanceof Error ? err.message : 'Could not submit solved questions.');
++    } finally {
++      setSubmitting(false);
++    }
++  };
++
++  const viewProof = async (value: string) => {
++    try {
++      if (isPrivateProofLink(value)) {
++        setProofViewer(await loadPrivateProof(value));
++        return;
++      }
++      const url = new URL(value);
++      if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Invalid proof link.');
++      await Linking.openURL(url.toString());
++    } catch {
++      Alert.alert('Sheet proof unavailable', 'Sign in again or ask your mentor to check access.');
++    }
++  };
++
++  const confirmDelete = (row: { date: string; subject: string; chapterId: string; title: string }) => {
++    if (!student?.studentId) return;
++    Alert.alert('Remove submission?', `${row.subject} · ${row.title}`, [
++      { text: 'Cancel', style: 'cancel' },
++      {
++        text: 'Remove',
++        style: 'destructive',
++        onPress: async () => {
++          try {
++            const res = await api.deleteSolvedQuestions(student.studentId, {
++              date: row.date,
++              subject: row.subject,
++              chapterId: row.chapterId || undefined,
++            });
++            if (res?.summary) setSummary(res.summary);
++            else await loadSummary(true);
++          } catch (err) {
++            Alert.alert('Could not remove', err instanceof Error ? err.message : 'Try again.');
++          }
++        },
++      },
++    ]);
++  };
++
++  const selectedMentorChapter = useMemo(
++    () => assigned.find((c) => c.chapterId === selectedChapterId) || null,
++    [assigned, selectedChapterId],
++  );
++
++  return (
++    <SafeAreaView style={styles.safe} edges={['bottom']}>
++      <ScrollView
++        contentContainerStyle={styles.content}
++        showsVerticalScrollIndicator={false}
++        refreshControl={
++          <RefreshControl
++            refreshing={refreshing}
++            onRefresh={() => void loadSummary(true)}
++            colors={[colors.primary]}
++          />
++        }
++      >
++        <Card style={styles.heroCard}>
++          <View style={styles.heroHeader}>
++            <View style={styles.heroIcon}>
++              <Ionicons name="checkbox" size={22} color={colors.primary} />
++            </View>
++            <View style={styles.heroCopy}>
++              <Text style={styles.eyebrow}>SEPARATE FROM DAILY STUDY HOURS</Text>
++              <Text style={styles.heroTitle}>Chapter Solved Questions</Text>
++              <Text style={styles.heroSub}>
++                Pick chapters created by your mentor (DT &amp; GST separate) and submit solved questions.
++              </Text>
++            </View>
++          </View>
++          {canSubmit ? (
++            <PrimaryButton
++              label="Submit Solved Questions"
++              icon="paper-plane-outline"
++              onPress={() => openSubmitModal(assigned.find((c) => !c.submitted) || null, subjectFilter)}
++            />
++          ) : null}
++        </Card>
++
++        {error ? <ErrorBanner message={error} onRetry={() => void loadSummary(false)} /> : null}
++
++        <View style={styles.kpiRow}>
++          <Card style={[styles.kpiCard, styles.kpiGreen]}>
++            <Text style={styles.kpiLabel}>DONE</Text>
++            <Text style={[styles.kpiValue, { color: colors.success }]}>{completedCount}</Text>
++          </Card>
++          <Card style={[styles.kpiCard, styles.kpiAmber]}>
++            <Text style={styles.kpiLabel}>PENDING</Text>
++            <Text style={[styles.kpiValue, { color: colors.amber }]}>{pendingCount}</Text>
++          </Card>
++          <Card style={styles.kpiCard}>
++            <Text style={styles.kpiLabel}>SOLVED QS</Text>
++            <Text style={styles.kpiValue}>{summary.totalQuestions ?? 0}</Text>
++          </Card>
++          <Card style={styles.kpiCard}>
++            <Text style={styles.kpiLabel}>SHEETS</Text>
++            <Text style={styles.kpiValue}>{summary.totalSheets ?? 0}</Text>
++          </Card>
++        </View>
++
++        <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterRow}>
++          {['All', ...SOLVED_SUBJECTS].map((subj) => (
++            <Chip
++              key={subj}
++              label={subj === 'All' ? 'All Subjects' : subj}
++              selected={subjectFilter === subj}
++              onPress={() => setSubjectFilter(subj)}
++            />
++          ))}
++        </ScrollView>
++
++        <View style={styles.sectionHead}>
++          <Text style={styles.sectionTitle}>Mentor-Assigned Chapters</Text>
++          <Text style={styles.sectionMeta}>{visibleChapters.length} chapters</Text>
++        </View>
++
++        {loading && !assigned.length ? (
++          <ActivityIndicator color={colors.primary} style={styles.loader} />
++        ) : visibleChapters.length === 0 ? (
++          <EmptyState
++            icon="book-outline"
++            title={subjectFilter === 'All' ? 'No mentor chapters assigned yet' : `No ${subjectFilter} chapters yet`}
++            message="When your mentor creates a chapter, it appears here automatically. You can still submit extra practice sheets above."
++          />
++        ) : (
++          <View style={styles.stack}>
++            {visibleChapters.map((ch) => (
++              <Card key={ch.chapterId} style={[styles.chapterCard, ch.submitted && styles.chapterDone]}>
++                <View style={styles.chapterTop}>
++                  <View style={styles.subjPill}>
++                    <Text style={styles.subjPillText}>{ch.subject}</Text>
++                  </View>
++                  <View style={[styles.statusPill, ch.submitted ? styles.statusDone : styles.statusPending]}>
++                    <Ionicons
++                      name={ch.submitted ? 'checkmark-circle' : 'time-outline'}
++                      size={13}
++                      color={ch.submitted ? colors.success : colors.amber}
++                    />
++                    <Text style={[styles.statusText, ch.submitted ? styles.statusTextDone : styles.statusTextPending]}>
++                      {ch.submitted ? `Submitted · ${ch.questionsSolved || 0} Qs` : 'Pending'}
++                    </Text>
++                  </View>
++                </View>
++
++                <Text style={styles.chapterName}>{ch.chapterName}</Text>
++                <Text style={styles.chapterMeta}>
++                  {[
++                    ch.targetQuestions ? `Target: ${ch.targetQuestions} Qs` : '',
++                    ch.dueDate ? `Due: ${niceDate(ch.dueDate)}` : '',
++                    ch.submitted && ch.submittedDate ? `Submitted: ${niceDate(ch.submittedDate)}` : '',
++                  ]
++                    .filter(Boolean)
++                    .join(' · ') || 'Assigned by Mentor'}
++                </Text>
++
++                <View style={styles.chapterActions}>
++                  {ch.proofUrl ? (
++                    <Pressable style={styles.proofLink} onPress={() => void viewProof(ch.proofUrl!)}>
++                      <Ionicons name="document-text-outline" size={16} color={colors.primary} />
++                      <Text style={styles.proofLinkText}>View Sheet</Text>
++                    </Pressable>
++                  ) : (
++                    <View />
++                  )}
++                  {canSubmit ? (
++                    <Pressable
++                      style={[styles.chapterSubmitBtn, ch.submitted && styles.chapterUpdateBtn]}
++                      onPress={() => openSubmitModal(ch)}
++                    >
++                      <Ionicons
++                        name={ch.submitted ? 'create-outline' : 'paper-plane'}
++                        size={14}
++                        color={ch.submitted ? colors.primary : colors.surface}
++                      />
++                      <Text style={[styles.chapterSubmitText, ch.submitted && styles.chapterUpdateText]}>
++                        {ch.submitted ? 'Update' : 'Submit Chapter'}
++                      </Text>
++                    </Pressable>
++                  ) : null}
++                </View>
++              </Card>
++            ))}
++          </View>
++        )}
++
++        <View style={styles.sectionHead}>
++          <Text style={styles.sectionTitle}>Recent Submissions</Text>
++          <Text style={styles.sectionMeta}>{historyRows.length} entries</Text>
++        </View>
++
++        {historyRows.length === 0 ? (
++          <Card style={styles.emptyHistory}>
++            <Text style={styles.emptyHistoryText}>No solved question submissions recorded yet.</Text>
++          </Card>
++        ) : (
++          <View style={styles.stack}>
++            {historyRows.map((row, idx) => (
++              <Card key={`${row.date}-${row.subject}-${row.chapterId}-${idx}`} style={styles.historyCard}>
++                <View style={styles.historyBody}>
++                  <View style={styles.historyTop}>
++                    <View style={styles.subjPill}>
++                      <Text style={styles.subjPillText}>{row.subject}</Text>
++                    </View>
++                    <Text style={styles.historyDate}>{niceDate(row.date)}</Text>
++                  </View>
++                  <Text style={styles.historyTitle} numberOfLines={2}>{row.title}</Text>
++                </View>
++                <View style={styles.countBadge}>
++                  <Text style={styles.countBadgeText}>{row.count} Qs</Text>
++                </View>
++                {row.proofUrl ? (
++                  <Pressable onPress={() => void viewProof(row.proofUrl)} hitSlop={10}>
++                    <Ionicons name="open-outline" size={19} color={colors.primary} />
++                  </Pressable>
++                ) : null}
++                {canSubmit ? (
++                  <Pressable onPress={() => confirmDelete(row)} hitSlop={10}>
++                    <Ionicons name="trash-outline" size={18} color={colors.red} />
++                  </Pressable>
++                ) : null}
++              </Card>
++            ))}
++          </View>
++        )}
++      </ScrollView>
++
++      <Modal visible={modalVisible} animationType="slide" transparent onRequestClose={() => setModalVisible(false)}>
++        <KeyboardAvoidingView
++          style={styles.modalBackdrop}
++          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
++        >
++          <View style={styles.modalSheet}>
++            <View style={styles.modalHeader}>
++              <Text style={styles.modalTitle}>Submit Chapter Questions</Text>
++              <Pressable onPress={() => setModalVisible(false)} hitSlop={12}>
++                <Ionicons name="close" size={22} color={colors.muted} />
++              </Pressable>
++            </View>
++
++            <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
++              <Text style={styles.fieldLabel}>Select Mentor Chapter *</Text>
++              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chapterChipRow}>
++                {assigned.map((ch) => (
++                  <Chip
++                    key={ch.chapterId}
++                    label={`${ch.subject}: ${ch.chapterName}`}
++                    selected={selectedChapterId === ch.chapterId}
++                    onPress={() => {
++                      setSelectedChapterId(ch.chapterId);
++                      if (ch.targetQuestions && !countText) setCountText(String(ch.targetQuestions));
++                    }}
++                  />
++                ))}
++                <Chip
++                  label="+ Custom Practice Sheet"
++                  selected={selectedChapterId === '__custom__' || !selectedChapterId}
++                  onPress={() => setSelectedChapterId('__custom__')}
++                />
++              </ScrollView>
++
++              {selectedMentorChapter ? (
++                <View style={styles.selectedChapterBox}>
++                  <Text style={styles.selectedChapterSubj}>{selectedMentorChapter.subject}</Text>
++                  <Text style={styles.selectedChapterTitle}>{selectedMentorChapter.chapterName}</Text>
++                </View>
++              ) : (
++                <>
++                  <Text style={styles.fieldLabel}>Subject (DT &amp; GST Separate) *</Text>
++                  <View style={styles.subjGrid}>
++                    {SOLVED_SUBJECTS.map((subj) => (
++                      <Chip
++                        key={subj}
++                        label={subj}
++                        selected={customSubject === subj}
++                        onPress={() => setCustomSubject(subj)}
++                      />
++                    ))}
++                  </View>
++                  <FormInput
++                    label="Chapter / Sheet Name"
++                    value={customSheetName}
++                    onChangeText={setCustomSheetName}
++                    placeholder="e.g. Ch 4 — PGBP Sheet 1"
++                  />
++                </>
++              )}
++
++              <FormInput
++                label="Questions Solved *"
++                value={countText}
++                onChangeText={setCountText}
++                placeholder="e.g. 25"
++                keyboardType="number-pad"
++              />
++
++              <FormInput
++                label="Submission Date (YYYY-MM-DD)"
++                value={date}
++                onChangeText={setDate}
++                placeholder="YYYY-MM-DD"
++                autoCapitalize="none"
++              />
++
++              <FormInput
++                label="Notes (Optional)"
++                value={notes}
++                onChangeText={setNotes}
++                placeholder="Any doubt or tricky question numbers"
++              />
++
++              <Text style={styles.fieldLabel}>Practice Sheet Photo / PDF (Optional)</Text>
++              <Pressable style={styles.proofPicker} onPress={() => void chooseProof()}>
++                <Ionicons name="attach" size={19} color={colors.primary} />
++                <Text style={styles.proofPickerText} numberOfLines={1}>
++                  {pickedProof ? pickedProof.name : 'Attach solved sheet photo or PDF (max 10 MB)'}
++                </Text>
++                {pickedProof ? (
++                  <Pressable onPress={() => setPickedProof(null)} hitSlop={8}>
++                    <Ionicons name="close-circle" size={18} color={colors.muted} />
++                  </Pressable>
++                ) : null}
++              </Pressable>
++
++              {submitError ? <Text style={styles.submitError}>{submitError}</Text> : null}
++
++              <View style={styles.modalActions}>
++                <PrimaryButton
++                  label="Cancel"
++                  variant="secondary"
++                  onPress={() => setModalVisible(false)}
++                  disabled={submitting}
++                  style={styles.flexBtn}
++                />
++                <PrimaryButton
++                  label="Submit"
++                  icon="paper-plane-outline"
++                  loading={submitting}
++                  onPress={() => void handleSubmit()}
++                  style={styles.flexBtn}
++                />
++              </View>
++            </ScrollView>
++          </View>
++        </KeyboardAvoidingView>
++      </Modal>
++
++      <PrivateProofViewer proof={proofViewer} onClose={() => setProofViewer(null)} />
++    </SafeAreaView>
++  );
++};
++
++const styles = StyleSheet.create({
++  safe: { flex: 1, backgroundColor: colors.canvas },
++  content: { padding: spacing.lg, paddingBottom: 48, gap: spacing.md },
++  heroCard: { gap: spacing.md, borderColor: '#BFDBFE', borderWidth: 1, backgroundColor: '#F8FAFF' },
++  heroHeader: { flexDirection: 'row', gap: spacing.md, alignItems: 'flex-start' },
++  heroIcon: {
++    width: 44,
++    height: 44,
++    borderRadius: 13,
++    backgroundColor: colors.primarySoft,
++    alignItems: 'center',
++    justifyContent: 'center',
++  },
++  heroCopy: { flex: 1, gap: 3 },
++  eyebrow: { fontSize: 10, fontWeight: '900', letterSpacing: 1, color: colors.primary },
++  heroTitle: { fontSize: 19, fontWeight: '900', color: colors.ink },
++  heroSub: { fontSize: 12.5, lineHeight: 18, color: colors.muted },
++  loader: { marginVertical: spacing.lg },
++  kpiRow: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.sm },
++  kpiCard: { flex: 1, minWidth: '22%', padding: spacing.md, alignItems: 'center', gap: 4 },
++  kpiGreen: { borderColor: '#A7F3D0', borderWidth: 1 },
++  kpiAmber: { borderColor: '#FDE68A', borderWidth: 1 },
++  kpiLabel: { fontSize: 9.5, fontWeight: '800', color: colors.muted, letterSpacing: 0.6 },
++  kpiValue: { fontSize: 20, fontWeight: '900', color: colors.ink },
++  filterRow: { gap: 8, paddingVertical: 2 },
++  sectionHead: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    justifyContent: 'space-between',
++    marginTop: spacing.xs,
++  },
++  sectionTitle: { fontSize: 16, fontWeight: '900', color: colors.ink },
++  sectionMeta: { fontSize: 12, fontWeight: '700', color: colors.muted },
++  stack: { gap: spacing.sm },
++  chapterCard: { gap: 8, padding: spacing.md },
++  chapterDone: { borderColor: '#A7F3D0', borderWidth: 1, backgroundColor: '#F8FFFC' },
++  chapterTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
++  subjPill: {
++    paddingHorizontal: 10,
++    paddingVertical: 4,
++    borderRadius: radius.pill,
++    backgroundColor: colors.primarySoft,
++  },
++  subjPillText: { fontSize: 11, fontWeight: '800', color: colors.primary },
++  statusPill: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: 4,
++    paddingHorizontal: 9,
++    paddingVertical: 4,
++    borderRadius: radius.pill,
++  },
++  statusDone: { backgroundColor: '#ECFDF5' },
++  statusPending: { backgroundColor: colors.amberSoft },
++  statusText: { fontSize: 11, fontWeight: '800' },
++  statusTextDone: { color: colors.success },
++  statusTextPending: { color: '#B45309' },
++  chapterName: { fontSize: 15, fontWeight: '800', color: colors.ink },
++  chapterMeta: { fontSize: 12, color: colors.muted },
++  chapterActions: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    justifyContent: 'space-between',
++    paddingTop: 8,
++    borderTopWidth: 1,
++    borderTopColor: colors.border,
++  },
++  proofLink: { flexDirection: 'row', alignItems: 'center', gap: 5 },
++  proofLinkText: { fontSize: 12.5, fontWeight: '700', color: colors.primary },
++  chapterSubmitBtn: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: 6,
++    backgroundColor: colors.primary,
++    paddingHorizontal: 13,
++    paddingVertical: 8,
++    borderRadius: 11,
++  },
++  chapterUpdateBtn: {
++    backgroundColor: colors.primarySoft,
++  },
++  chapterSubmitText: { fontSize: 12.5, fontWeight: '800', color: colors.surface },
++  chapterUpdateText: { color: colors.primary },
++  emptyHistory: { padding: spacing.md, alignItems: 'center' },
++  emptyHistoryText: { fontSize: 13, color: colors.muted },
++  historyCard: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, padding: spacing.md },
++  historyBody: { flex: 1, gap: 4 },
++  historyTop: { flexDirection: 'row', alignItems: 'center', gap: 8 },
++  historyDate: { fontSize: 11.5, color: colors.muted, fontWeight: '600' },
++  historyTitle: { fontSize: 14, fontWeight: '700', color: colors.ink },
++  countBadge: {
++    backgroundColor: colors.tealSoft,
++    paddingHorizontal: 10,
++    paddingVertical: 5,
++    borderRadius: radius.pill,
++  },
++  countBadgeText: { fontSize: 12, fontWeight: '800', color: colors.teal },
++  modalBackdrop: {
++    flex: 1,
++    backgroundColor: 'rgba(15, 23, 42, 0.48)',
++    justifyContent: 'flex-end',
++  },
++  modalSheet: {
++    backgroundColor: colors.surface,
++    borderTopLeftRadius: 24,
++    borderTopRightRadius: 24,
++    padding: spacing.lg,
++    maxHeight: '88%',
++    ...shadow,
++  },
++  modalHeader: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    justifyContent: 'space-between',
++    marginBottom: spacing.md,
++  },
++  modalTitle: { fontSize: 18, fontWeight: '900', color: colors.ink },
++  fieldLabel: {
++    fontSize: 12,
++    fontWeight: '800',
++    color: colors.inkSoft,
++    marginTop: spacing.sm,
++    marginBottom: 6,
++  },
++  chapterChipRow: { gap: 8, paddingBottom: 6 },
++  selectedChapterBox: {
++    padding: spacing.md,
++    borderRadius: radius.md,
++    backgroundColor: colors.primarySoft,
++    marginVertical: 6,
++    gap: 2,
++  },
++  selectedChapterSubj: { fontSize: 11, fontWeight: '900', color: colors.primary },
++  selectedChapterTitle: { fontSize: 14.5, fontWeight: '800', color: colors.ink },
++  subjGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: spacing.sm },
++  proofPicker: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: 8,
++    padding: 13,
++    borderRadius: radius.md,
++    borderWidth: 1,
++    borderColor: colors.border,
++    backgroundColor: colors.canvas,
++  },
++  proofPickerText: { flex: 1, fontSize: 13, color: colors.inkSoft, fontWeight: '600' },
++  submitError: { color: colors.red, fontSize: 12.5, fontWeight: '700', marginTop: spacing.sm },
++  modalActions: { flexDirection: 'row', gap: spacing.sm, marginTop: spacing.lg, marginBottom: spacing.sm },
++  flexBtn: { flex: 1 },
++});
+diff --git a/mobile/src/screens/TrackerScreen.tsx b/mobile/src/screens/TrackerScreen.tsx
+index f494a92..3fefb29 100644
+--- a/mobile/src/screens/TrackerScreen.tsx
++++ b/mobile/src/screens/TrackerScreen.tsx
+@@ -175,6 +175,26 @@ export const TrackerScreen = () => {
+               <View style={styles.divider} />
+               <Summary icon="trending-up-outline" label="Average" value={format(stats.averageHours)} />
+             </Card>
++            <Pressable
++              accessibilityRole="button"
++              onPress={() => navigation.navigate('SolvedQuestions')}
++              style={({ pressed }) => [styles.solvedTrackerCard, pressed && { opacity: 0.9 }]}
++            >
++              <View style={styles.solvedTrackerIcon}>
++                <Ionicons name="checkbox" size={21} color={colors.primary} />
++              </View>
++              <View style={styles.solvedTrackerBody}>
++                <Text style={styles.solvedTrackerEyebrow}>SEPARATE FROM STUDY HOURS</Text>
++                <Text style={styles.solvedTrackerTitle}>Chapter Solved Questions</Text>
++                <Text style={styles.solvedTrackerSub}>
++                  Pick mentor-created chapters &amp; submit solved questions (DT &amp; GST separate).
++                </Text>
++              </View>
++              <View style={styles.solvedTrackerAction}>
++                <Text style={styles.solvedTrackerActionText}>Open</Text>
++                <Ionicons name="chevron-forward" size={15} color={colors.primary} />
++              </View>
++            </Pressable>
+             {canSubmit ? <LeaveAbsentCard onChanged={() => void loadAttendance()} /> : null}
+             <View style={styles.listHeader}><Text style={styles.listTitle}>Recent sessions</Text><Text style={styles.listCount}>{rows.length} entries</Text></View>
+           </>
+@@ -200,7 +220,40 @@ const styles = StyleSheet.create({
+   readOnlyPillText: { color: colors.success, fontSize: 7, fontWeight: '900', letterSpacing: 0.7 },
+   readOnlyBanner: { flexDirection: 'row', alignItems: 'center', gap: spacing.sm, backgroundColor: colors.tealSoft, borderRadius: radius.md, padding: spacing.md, marginBottom: spacing.lg },
+   readOnlyBannerText: { flex: 1, color: colors.inkSoft, fontSize: 9, lineHeight: 14 },
+-  summaryCard: { paddingVertical: spacing.lg, paddingHorizontal: spacing.sm, flexDirection: 'row', marginBottom: spacing.xxl, shadowOpacity: 0.05 },
++  summaryCard: { paddingVertical: spacing.lg, paddingHorizontal: spacing.sm, flexDirection: 'row', marginBottom: spacing.md, shadowOpacity: 0.05 },
++  solvedTrackerCard: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: spacing.md,
++    backgroundColor: colors.surface,
++    borderRadius: radius.lg,
++    borderWidth: 1,
++    borderColor: '#BFDBFE',
++    padding: spacing.md,
++    marginBottom: spacing.lg,
++  },
++  solvedTrackerIcon: {
++    width: 42,
++    height: 42,
++    borderRadius: 13,
++    backgroundColor: colors.primarySoft,
++    alignItems: 'center',
++    justifyContent: 'center',
++  },
++  solvedTrackerBody: { flex: 1, gap: 2 },
++  solvedTrackerEyebrow: { color: colors.primary, fontSize: 9, fontWeight: '900', letterSpacing: 0.8 },
++  solvedTrackerTitle: { color: colors.ink, fontSize: 14.5, fontWeight: '900' },
++  solvedTrackerSub: { color: colors.muted, fontSize: 11.5, lineHeight: 16 },
++  solvedTrackerAction: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: 3,
++    backgroundColor: colors.primarySoft,
++    paddingHorizontal: 10,
++    paddingVertical: 7,
++    borderRadius: radius.pill,
++  },
++  solvedTrackerActionText: { color: colors.primary, fontSize: 12, fontWeight: '800' },
+   summaryItem: { flex: 1, alignItems: 'center' },
+   summaryIcon: { width: 35, height: 35, borderRadius: 12, backgroundColor: colors.primarySoft, alignItems: 'center', justifyContent: 'center', marginBottom: spacing.sm },
+   summaryValue: { color: colors.ink, fontSize: 19, fontWeight: '900' },
+diff --git a/mobile/src/types.ts b/mobile/src/types.ts
+index 98b286e..abe269c 100644
+--- a/mobile/src/types.ts
++++ b/mobile/src/types.ts
+@@ -163,3 +163,61 @@ export type AttendanceStatus = {
+   recentAbsent: { date: string; reason: string }[];
+   limits: { maxLeaveDays: number; backfillDays: number };
+ };
++
++export type SolvedAssignedChapter = {
++  chapterId: string;
++  subject: string;
++  chapterName: string;
++  targetQuestions?: number;
++  dueDate?: string;
++  submitted: boolean;
++  questionsSolved?: number;
++  submittedDate?: string;
++  proofUrl?: string;
++};
++
++export type SolvedDayItem = {
++  subject: string;
++  chapterId?: string;
++  chapterName?: string;
++  sheetName?: string;
++  count: number;
++  proofUrl?: string;
++  notes?: string;
++};
++
++export type SolvedDayEntry = {
++  date: string;
++  totalQuestions?: number;
++  items?: SolvedDayItem[];
++};
++
++export type SolvedQuestionsSummary = {
++  entries: SolvedDayEntry[];
++  assignedChapters: SolvedAssignedChapter[];
++  bySubject?: Record<string, number>;
++  todaySubjects?: string[];
++  todaySubmitted?: boolean;
++  totalQuestions: number;
++  totalSheets: number;
++  daysSubmitted?: number;
++  streak?: number;
++};
++
++export type AddSolvedQuestionsPayload = {
++  date: string;
++  chapterId?: string;
++  subject?: string;
++  sheetName?: string;
++  count?: number;
++  notes?: string;
++  proofUrl?: string;
++  solvedQuestions?: Array<{
++    chapterId?: string;
++    subject?: string;
++    sheetName?: string;
++    count: number;
++    notes?: string;
++    proofUrl?: string;
++  }>;
++};
+diff --git a/mobile/test/solved-questions-apk.test.cjs b/mobile/test/solved-questions-apk.test.cjs
+new file mode 100644
+index 0000000..6ea9151
+--- /dev/null
++++ b/mobile/test/solved-questions-apk.test.cjs
+@@ -0,0 +1,105 @@
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const path = require('node:path');
++const vm = require('node:vm');
++const ts = require('typescript');
++
++const mobileRoot = path.resolve(__dirname, '..');
++const readSrc = (rel) => fs.readFileSync(path.join(mobileRoot, 'src', rel), 'utf8');
++
++test('Home Hub and Tracker Screen both expose Chapter Solved Questions entry points', () => {
++  const hub = readSrc('components/ReformHubCards.tsx');
++  const tracker = readSrc('screens/TrackerScreen.tsx');
++  const nav = readSrc('navigation/AppNavigator.tsx');
++  const screen = readSrc('screens/SolvedQuestionsScreen.tsx');
++
++  assert.match(hub, /navigation\.navigate\('SolvedQuestions'\)/);
++  assert.match(hub, /Chapter Solved Questions/);
++  assert.match(tracker, /navigation\.navigate\('SolvedQuestions'\)/);
++  assert.match(tracker, /Chapter Solved Questions/);
++  assert.match(nav, /name="SolvedQuestions"\s+component=\{SolvedQuestionsScreen\}/);
++
++  for (const subj of ['Accounts', 'Law', 'DT', 'GST', 'Costing', 'Audit', 'FM', 'SM']) {
++    assert.match(screen, new RegExp(`'${subj}'`), `SolvedQuestionsScreen must include ${subj}`);
++  }
++});
++
++test('native ApiClient wires getSolvedQuestions, addSolvedQuestions, deleteSolvedQuestions with rollout-safe 403 handling', async () => {
++  const clientCode = ts.transpileModule(readSrc('api/client.ts'), {
++    compilerOptions: {
++      module: ts.ModuleKind.CommonJS,
++      target: ts.ScriptTarget.ES2022,
++    },
++  }).outputText;
++
++  let session = { studentId: 'UMP0101', password: 'Demo@2026' };
++  let epoch = 0;
++  let status = 200;
++  let reply = { result: { entries: [], assignedChapters: [], totalQuestions: 18, totalSheets: 1 } };
++  let cleared = 0;
++  const calls = [];
++
++  class XHR {
++    headers = {};
++    open() {}
++    setRequestHeader(k, v) { this.headers[k] = v; }
++    send(body) {
++      calls.push({ headers: this.headers, body: JSON.parse(body) });
++      this.status = status;
++      this.responseText = JSON.stringify(reply);
++      this.onload();
++    }
++  }
++
++  const modules = {
++    '../storage/session': {
++      getSavedSession: async () => session,
++      getSessionGeneration: () => epoch,
++      clearSavedSession: async () => { epoch++; session = null; cleared++; },
++    },
++    '@react-native-async-storage/async-storage': {},
++    'expo-file-system/legacy': {},
++    '../services/workspaceInbox': { readWorkspaceInbox: async () => null },
++    '../config': { config: { apiUrl: 'https://student.example.test/api/proxy', requestTimeoutMs: 1000, defaultApiMode: 'live' } },
++  };
++
++  const ctx = {
++    exports: {},
++    XMLHttpRequest: XHR,
++    require: (name) => {
++      assert.ok(modules[name], `missing mock for ${name}`);
++      return modules[name];
++    },
++  };
++  vm.runInNewContext(clientCode, ctx);
++  const { api } = ctx.exports;
++
++  const got = await api.getSolvedQuestions('UMP0101');
++  assert.equal(got.totalQuestions, 18);
++  assert.equal(calls[0].body.action, 'getSolvedQuestions');
++  assert.equal(calls[0].headers['X-Student-Id'], 'UMP0101');
++
++  reply = { result: { success: true } };
++  await api.addSolvedQuestions('UMP0101', {
++    date: '2026-11-28',
++    solvedQuestions: [{ chapterId: 'SQCH-DT-01', count: 20 }],
++  });
++  assert.equal(calls[1].body.action, 'addSolvedQuestions');
++  assert.equal(calls[1].body.payload.solvedQuestions[0].chapterId, 'SQCH-DT-01');
++
++  await api.deleteSolvedQuestions('UMP0101', {
++    date: '2026-11-28',
++    subject: 'DT',
++    chapterId: 'SQCH-DT-01',
++  });
++  assert.equal(calls[2].body.action, 'deleteSolvedQuestions');
++
++  // Rollout safety: 403 on getSolvedQuestions must NOT clear saved student session
++  status = 403;
++  reply = { error: 'Student action denied.' };
++  const fallback = await api.getSolvedQuestions('UMP0101');
++  assert.equal(fallback.totalQuestions, 0);
++  assert.equal(cleared, 0);
++  assert.equal(session.studentId, 'UMP0101');
++});
 diff --git a/server.js b/server.js
 index a20b68d..dc4f6e9 100644
 --- a/server.js
@@ -2478,7 +3792,7 @@ index a20b68d..dc4f6e9 100644
        return;
      }
 diff --git a/service-worker.js b/service-worker.js
-index 0738a9a..27ffeb0 100644
+index 0738a9a..32f8fe8 100644
 --- a/service-worker.js
 +++ b/service-worker.js
 @@ -43,9 +43,9 @@ if (messaging) {
@@ -2486,7 +3800,7 @@ index 0738a9a..27ffeb0 100644
  
  // ---------- PWA cache ----------
 -const CACHE_VERSION = "2.8.7"; // Smart Targets day strip restored (smart-targets-web.js)
-+const CACHE_VERSION = "2.9.1"; // Fix immediate logout during backend rollout + calm notifications + Light Royal Blue UI
++const CACHE_VERSION = "2.9.2"; // Include midnight.css in Cloud Run image + polished Live Quiz & Solved Questions cards
  const CACHE_NAME = `upm-static-${CACHE_VERSION}`;
 -const STATIC_FILES = ["/", "/style.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
 +const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
@@ -2494,7 +3808,7 @@ index 0738a9a..27ffeb0 100644
  self.addEventListener("install", (event) => {
    console.log("[SW] install", CACHE_VERSION);
 diff --git a/style.css b/style.css
-index 3f0030e..515677d 100644
+index 3f0030e..474900f 100644
 --- a/style.css
 +++ b/style.css
 @@ -363,11 +363,9 @@ font-size:15px;
@@ -2647,10 +3961,10 @@ index 3f0030e..515677d 100644
      border-radius:18px;
  
 -    background:rgba(20,24,35,.82);
--
--    backdrop-filter:blur(20px);
 +    background:#0F2557;
  
+-    backdrop-filter:blur(20px);
+-
 -    border:1px solid rgba(255,255,255,.12);
 +    border:1px solid #2563EB;
  
@@ -2780,14 +4094,14 @@ index 3f0030e..515677d 100644
 +  box-shadow: none !important;
 +  border-radius: 12px !important;
 +  transition: background-color .16s ease, color .16s ease, border-color .16s ease;
-+}
+ }
+-.nav-item:hover { color: var(--neu-accent) !important; box-shadow: var(--neu-raised); }
 +.nav-item i { color: #64748B !important; }
 +.nav-item:hover {
 +  background: #F4F7FE !important;
 +  color: #1D4ED8 !important;
 +  box-shadow: none !important;
- }
--.nav-item:hover { color: var(--neu-accent) !important; box-shadow: var(--neu-raised); }
++}
 +.nav-item:hover i { color: #2563EB !important; }
  .nav-item.active,
  .nav-item[aria-current="page"] {
@@ -3046,13 +4360,13 @@ index 3f0030e..515677d 100644
 +  border: 1px solid var(--royal-800) !important;
 +  box-shadow: 0 4px 12px rgba(29, 78, 216, 0.24) !important;
 +  border-radius: 12px !important;
-+}
-+.btn-primary:hover, .btn-login:hover {
-+  background: var(--royal-800) !important;
-+  box-shadow: 0 6px 16px rgba(30, 58, 138, 0.30) !important;
  }
 -.btn-primary:hover, .btn-login:hover { box-shadow: var(--neu-raised), 0 8px 18px rgba(91,110,225,.28) !important; }
 -.btn-primary i, .btn-login i { color: #fff !important; }
++.btn-primary:hover, .btn-login:hover {
++  background: var(--royal-800) !important;
++  box-shadow: 0 6px 16px rgba(30, 58, 138, 0.30) !important;
++}
 +.btn-primary i, .btn-login i { color: #FFFFFF !important; }
  
  /* segmented control */
@@ -3322,7 +4636,7 @@ index 3f0030e..515677d 100644
  
  /* ---- Smart Targets checklist (webapp) ---- */
  .st-days{display:flex;gap:8px;overflow-x:auto;padding:6px 2px 10px}
-@@ -5256,3 +5322,509 @@ input:focus, textarea:focus, select:focus {
+@@ -5256,3 +5322,835 @@ input:focus, textarea:focus, select:focus {
  .ex-wa-row .ex-input { flex: 1; min-width: 140px; }
  .ex-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
  @media (max-width: 640px) { .ex-grid2 { grid-template-columns: 1fr; } }
@@ -3832,12 +5146,338 @@ index 3f0030e..515677d 100644
 +  }
 +}
 +
++/* ================================================================
++   HOME LIVE QUIZ BANNER & CHAPTER SOLVED QUESTIONS CARDS
++   Included in style.css as well as midnight.css so cards always
++   render with crisp Royal Blue & Amber surfaces on web + mobile.
++================================================================ */
++.nav-item {
++  position: relative;
++}
++.nav-soon {
++  margin-left: auto;
++  padding: 2px 7px;
++  border-radius: 999px;
++  background: #FFFBEB;
++  border: 1px solid #F3DFAE;
++  color: #92400E;
++  font-size: 9.5px;
++  font-weight: 800;
++  letter-spacing: 0.08em;
++  line-height: 1.4;
++}
++
++.lqsoon-wrap {
++  padding: 4px 0;
++}
++.lqsoon-banner {
++  position: relative;
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 14px;
++  min-height: 74px;
++  padding: 16px 20px 16px 22px;
++  margin: 18px 0 14px;
++  border-radius: 18px;
++  background: linear-gradient(135deg, #FFFBEB 0%, #FEF3C7 100%);
++  border: 1px solid #FDE68A;
++  box-shadow: 0 4px 14px rgba(180, 83, 9, 0.07);
++  overflow: hidden;
++}
++.lqsoon-banner::before {
++  content: "";
++  position: absolute;
++  left: 0;
++  top: 0;
++  bottom: 0;
++  width: 5px;
++  background: #D97706;
++}
++.lqsoon-icon {
++  width: 44px;
++  height: 44px;
++  border-radius: 13px;
++  background: #FFFFFF;
++  border: 1px solid #FDE68A;
++  color: #D97706;
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  font-size: 18px;
++  flex-shrink: 0;
++  box-shadow: 0 2px 6px rgba(217, 119, 6, 0.1);
++}
++.lqsoon-banner h2,
++.lqsoon-banner .lqsoon-title {
++  flex: 1;
++  min-width: 0;
++  margin: 0;
++  font-size: 16px;
++  line-height: 1.3;
++  font-weight: 800;
++  color: #0F172A;
++  letter-spacing: -0.01em;
++}
++.lqsoon-tag {
++  display: inline-flex;
++  align-items: center;
++  padding: 6px 12px;
++  border-radius: 999px;
++  background: #FFFFFF;
++  border: 1px solid #F59E0B;
++  color: #B45309;
++  font-size: 10.5px;
++  font-weight: 800;
++  letter-spacing: 0.08em;
++  flex-shrink: 0;
++}
++
++.sq-home-strip {
++  position: relative;
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 16px;
++  flex-wrap: wrap;
++  padding: 18px 20px 18px 22px;
++  margin: 0 0 20px;
++  border-radius: 18px;
++  background: linear-gradient(135deg, #FFFFFF 0%, #EFF6FF 100%);
++  border: 1px solid #BFDBFE;
++  box-shadow: 0 4px 16px rgba(29, 78, 216, 0.07);
++  overflow: hidden;
++}
++.sq-home-strip::before {
++  content: "";
++  position: absolute;
++  left: 0;
++  top: 0;
++  bottom: 0;
++  width: 5px;
++  background: #1D4ED8;
++}
++.sq-home-left {
++  display: flex;
++  align-items: flex-start;
++  gap: 14px;
++  flex: 1 1 240px;
++  min-width: 0;
++}
++.sq-home-icon {
++  width: 44px;
++  height: 44px;
++  border-radius: 13px;
++  background: #EFF6FF;
++  border: 1px solid #BFDBFE;
++  color: #1D4ED8;
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  font-size: 18px;
++  flex-shrink: 0;
++}
++.sq-home-title {
++  font-size: 15.5px;
++  font-weight: 800;
++  color: #0F172A;
++  letter-spacing: -0.01em;
++}
++.sq-home-sub {
++  font-size: 12.5px;
++  line-height: 1.45;
++  color: #475569;
++  margin-top: 3px;
++}
++.sq-home-actions {
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  flex-wrap: wrap;
++}
++.sq-home-actions .btn-primary {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  gap: 8px;
++  border-radius: 12px;
++  padding: 11px 16px;
++  font-size: 13px;
++  font-weight: 700;
++  white-space: nowrap;
++}
++
++@media (max-width: 640px) {
++  .lqsoon-banner {
++    padding: 14px 16px 14px 18px;
++    gap: 11px;
++  }
++  .lqsoon-banner h2 {
++    font-size: 15px;
++  }
++  .sq-home-strip {
++    padding: 16px 16px 16px 18px;
++    flex-direction: column;
++    align-items: stretch;
++    gap: 14px;
++  }
++  .sq-home-actions,
++  .sq-home-actions .btn-primary {
++    width: 100%;
++  }
++}
++
++.sq-kpis {
++  display: grid;
++  grid-template-columns: repeat(4, minmax(0, 1fr));
++  gap: 14px;
++  margin-bottom: 18px;
++}
++@media (max-width: 820px) {
++  .sq-kpis {
++    grid-template-columns: repeat(2, minmax(0, 1fr));
++  }
++}
++.sq-kpi-card {
++  background: #FFFFFF;
++  border: 1px solid #E2E8F0;
++  border-top: 3px solid #1D4ED8;
++  border-radius: 14px;
++  padding: 16px;
++}
++.sq-kpi-card span {
++  display: block;
++  font-size: 11px;
++  font-weight: 700;
++  text-transform: uppercase;
++  letter-spacing: 0.06em;
++  color: #64748B;
++}
++.sq-kpi-card strong {
++  display: block;
++  font-size: 26px;
++  font-weight: 800;
++  color: #0F172A;
++  margin-top: 4px;
++}
++.sq-kpi-card.is-green { border-top-color: #059669; }
++.sq-kpi-card.is-green strong { color: #059669; }
++.sq-kpi-card.is-amber { border-top-color: #D97706; }
++.sq-kpi-card.is-amber strong { color: #D97706; }
++
++.sq-subj-bar {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++  margin: 12px 0 16px;
++}
++.sq-subj-btn {
++  padding: 7px 14px;
++  border-radius: 999px;
++  border: 1px solid #CBD5E1;
++  background: #FFFFFF;
++  color: #334155;
++  font-size: 12.5px;
++  font-weight: 700;
++  cursor: pointer;
++}
++.sq-subj-btn:hover {
++  border-color: #2563EB;
++  color: #1D4ED8;
++  background: #EFF6FF;
++}
++.sq-subj-btn.active {
++  background: #1D4ED8;
++  border-color: #1D4ED8;
++  color: #FFFFFF;
++}
++
++.sq-chapter-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
++  gap: 14px;
++}
++.sq-chapter-card {
++  background: #FFFFFF;
++  border: 1px solid #E2E8F0;
++  border-radius: 14px;
++  padding: 16px;
++  display: flex;
++  flex-direction: column;
++  justify-content: space-between;
++  gap: 12px;
++}
++.sq-chapter-card.is-done {
++  border-color: #A7F3D0;
++  background: #F8FFFC;
++}
++.sq-chapter-card.is-pending {
++  border-color: #DBEAFE;
++}
++.sq-chapter-top {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++}
++.sq-subj-tag {
++  display: inline-flex;
++  align-items: center;
++  padding: 3px 10px;
++  border-radius: 999px;
++  background: #EFF6FF;
++  border: 1px solid #BFDBFE;
++  color: #1D4ED8;
++  font-size: 11px;
++  font-weight: 800;
++}
++.sq-status-pill {
++  display: inline-flex;
++  align-items: center;
++  gap: 5px;
++  padding: 3px 10px;
++  border-radius: 999px;
++  font-size: 11px;
++  font-weight: 800;
++}
++.sq-status-pill.done {
++  background: #ECFDF5;
++  border: 1px solid #A7F3D0;
++  color: #047857;
++}
++.sq-status-pill.pending {
++  background: #FFFBEB;
++  border: 1px solid #FDE68A;
++  color: #B45309;
++}
++.sq-chapter-name {
++  font-size: 15px;
++  font-weight: 800;
++  color: #0F172A;
++  line-height: 1.35;
++  margin-top: 6px;
++}
++.sq-chapter-meta {
++  font-size: 12px;
++  color: #64748B;
++  margin-top: 4px;
++}
++.sq-chapter-actions {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++  padding-top: 10px;
++  border-top: 1px solid #F1F5F9;
++}
++
++
 diff --git a/test/solved-sheets-separate.test.mjs b/test/solved-sheets-separate.test.mjs
 new file mode 100644
-index 0000000..d8ba6c0
+index 0000000..5860d9b
 --- /dev/null
 +++ b/test/solved-sheets-separate.test.mjs
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,134 @@
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +
@@ -3949,6 +5589,10 @@ index 0000000..d8ba6c0
 +  assert.match(html, /data-view="solved"/, "Sidebar must include dedicated Solved Questions tab");
 +  assert.match(html, /id="solved-chapter-modal"/, "Solved chapter submission modal must exist");
 +  assert.match(appJs, /function renderSolvedQuestions\(\)/, "app.js must wire renderSolvedQuestions");
++  const dockerfile = fs.readFileSync(path.join(root, "Dockerfile"), "utf8");
++  assert.match(dockerfile, /midnight\.css/, "Dockerfile must copy midnight.css into Cloud Run image");
++  assert.match(style, /\.lqsoon-banner/, "style.css must also style .lqsoon-banner");
++  assert.match(style, /\.sq-home-strip/, "style.css must also style .sq-home-strip");
 +});
 +
 +test("getSolvedQuestions gracefully returns empty summary without logging student out if backend revision predates action", async () => {

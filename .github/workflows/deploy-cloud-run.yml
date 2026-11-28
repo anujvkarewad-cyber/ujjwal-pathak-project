@@ -120,8 +120,8 @@ jobs:
         if: failure()
         run: |
           if [ -s "$RUNNER_TEMP/deploy.log" ]; then
-            detail=$(tail -n 25 "$RUNNER_TEMP/deploy.log" | tr '\n' '~' | sed 's/~/ /g' | cut -c1-5500)
-            echo "::error title=Deploy failed — last 25 log lines::${detail}"
+            detail=$(tail -n 60 "$RUNNER_TEMP/deploy.log" | tr '\n' '~' | sed 's/~/ /g' | cut -c1-5500)
+            echo "::error title=Deploy failed — last 60 log lines::${detail}"
           else
             echo "::error title=Deploy failed::no output was captured from scripts/deploy.sh"
           fi
