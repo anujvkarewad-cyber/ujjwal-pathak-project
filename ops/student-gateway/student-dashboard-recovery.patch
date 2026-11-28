@@ -1,5 +1,5 @@
 diff --git a/api.js b/api.js
-index 2c3ab7b..62ed29d 100644
+index 2c3ab7b..9eb1418 100644
 --- a/api.js
 +++ b/api.js
 @@ -1,5 +1,5 @@
@@ -9,7 +9,27 @@ index 2c3ab7b..62ed29d 100644
  let privateGeneration = 0;
  const pushRequests = new Map();
  async function retireWebPush(actor) {
-@@ -243,6 +243,35 @@ window.UMP_API = {
+@@ -92,6 +92,19 @@ async function callAPI(action, payload = {}) {
+       throw expired;
+     }
+     if (response.status === 403 && PRIVATE_ACTIONS.has(action)) {
++      if (action === 'getSolvedQuestions') {
++        return {
++          entries: [],
++          assignedChapters: [],
++          bySubject: {},
++          todaySubjects: [],
++          todaySubmitted: false,
++          totalQuestions: 0,
++          totalSheets: 0,
++          daysSubmitted: 0,
++          streak: 0,
++        };
++      }
+       if (typeof window.UMP_PRESERVE_TRACKER_DRAFT === 'function') window.UMP_PRESERVE_TRACKER_DRAFT();
+       window.UMP_CLEAR_PRIVATE_SESSION();
+       if (typeof window.dispatchEvent === 'function') window.dispatchEvent(new Event('ump:private-invalidated'));
+@@ -243,6 +256,35 @@ window.UMP_API = {
      return callAPI("addStudyLog",{studentId,...fields,proofUrl});
    },
  
@@ -46,7 +66,7 @@ index 2c3ab7b..62ed29d 100644
  
    deleteStudyLog(studentId, entry) {
 diff --git a/api/proxy.js b/api/proxy.js
-index e2a6e0f..00b8e5b 100644
+index e2a6e0f..62db30b 100644
 --- a/api/proxy.js
 +++ b/api/proxy.js
 @@ -20,6 +20,7 @@ const MENTOR_API_URL = String(process.env.MENTOR_API_URL || "").replace(/\/$/, "
@@ -149,7 +169,20 @@ index e2a6e0f..00b8e5b 100644
  }
  
  async function mongoDashboardRead(action, req) {
-@@ -370,13 +444,10 @@ const updateAction = req.body?.action || req.query?.action;
+@@ -105,6 +179,12 @@ async function mongoDashboardRead(action, req) {
+       signal: controller.signal
+     });
+     if (!dashRes.ok) {
++      if (action === "getSolvedQuestions" && dashRes.status === 403) {
++        const errBody = await dashRes.json().catch(() => null);
++        if (errBody && errBody.detail === "Student action denied.") {
++          return { result: emptyReadResult(action) };
++        }
++      }
+       const error = new Error("Protected dashboard request failed.");
+       error.status = [401,403].includes(dashRes.status) ? dashRes.status : 502;
+       throw error;
+@@ -370,13 +450,10 @@ const updateAction = req.body?.action || req.query?.action;
      }
      if (MONGO_DASHBOARD_ACTIONS.has(updateAction) || STUDENT_WRITES.has(updateAction) || updateAction === "saveDeviceToken" || STUDENT_TOOLS.has(updateAction)) {
        res.setHeader("Cache-Control", "no-store");
@@ -167,7 +200,7 @@ index e2a6e0f..00b8e5b 100644
      }
      if (updateAction === "ai.ask" || updateAction === "ai.dailyTarget" || updateAction === "ai.evaluate" || updateAction === "revision.plan" || updateAction === "messages.thread" || updateAction === "messages.send") {
        await serveMentorTool(req, res, updateAction);
-@@ -532,52 +603,10 @@ const updateAction = req.body?.action || req.query?.action;
+@@ -532,52 +609,10 @@ const updateAction = req.body?.action || req.query?.action;
      }
  
      if (updateAction === "validateStudent") return res.status(503).json({ error: "Student lookup verification unavailable." });
@@ -191,9 +224,7 @@ index e2a6e0f..00b8e5b 100644
 -      return res.status(502).json({
 -        error: "Google server busy hai. 15 second wait karke ek baar phir try karo."
 -      });
-+    if (Object.prototype.hasOwnProperty.call(PASSWORD_RECOVERY_ROUTES, updateAction)) {
-+      return await servePasswordRecovery(req, res, updateAction);
-     }
+-    }
 -
 -    if (!response.ok) {
 -      return res.status(502).json({
@@ -208,7 +239,9 @@ index e2a6e0f..00b8e5b 100644
 -      return res.status(502).json({
 -        error: "Apps Script returned a non-JSON response."
 -      });
--    }
++    if (Object.prototype.hasOwnProperty.call(PASSWORD_RECOVERY_ROUTES, updateAction)) {
++      return await servePasswordRecovery(req, res, updateAction);
+     }
 -
 -    if (updateAction === "validateLogin") {
 -      const result = data && data.result;
@@ -224,12 +257,12 @@ index e2a6e0f..00b8e5b 100644
      return res.status(500).json({
        error: err.message
 diff --git a/app.js b/app.js
-index 0d4a356..d82d0c6 100644
+index 0d4a356..04a2cc9 100644
 --- a/app.js
 +++ b/app.js
 @@ -1,4 +1,5 @@
 -const APP_VERSION = "2.8.7";
-+const APP_VERSION = "2.9.0";
++const APP_VERSION = "2.9.1";
 +const LIVE_QUIZ_ENABLED = false;
  
  (function () {
@@ -1649,7 +1682,7 @@ index 0000000..6e968c2
 +6713
 +%%EOF
 diff --git a/index.html b/index.html
-index 19fd1b7..dc2ba3b 100644
+index 19fd1b7..6c90cc2 100644
 --- a/index.html
 +++ b/index.html
 @@ -21,9 +21,10 @@
@@ -1660,8 +1693,8 @@ index 19fd1b7..dc2ba3b 100644
 +<meta name="theme-color" content="#1D4ED8">
  
 -<link rel="stylesheet" href="style.css">
-+<link rel="stylesheet" href="style.css?v=2.9.0">
-+<link rel="stylesheet" href="midnight.css?v=2.9.0">
++<link rel="stylesheet" href="style.css?v=2.9.1">
++<link rel="stylesheet" href="midnight.css?v=2.9.1">
  
  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
  </head>
@@ -1926,10 +1959,10 @@ index 19fd1b7..dc2ba3b 100644
 -<script src="firebase-init.js"></script>
 -<script src="learning-data.js"></script>
 -<script src="mentor-host.js"></script>
-+<script src="api.js?v=2.9.0"></script>
-+<script src="firebase-init.js?v=2.9.0"></script>
-+<script src="learning-data.js?v=2.9.0"></script>
-+<script src="mentor-host.js?v=2.9.0"></script>
++<script src="api.js?v=2.9.1"></script>
++<script src="firebase-init.js?v=2.9.1"></script>
++<script src="learning-data.js?v=2.9.1"></script>
++<script src="mentor-host.js?v=2.9.1"></script>
  <script>
    // Provider origins are not exposed to browsers. This guard uses only the
    // same-origin Cloudflare gateway if the resolver failed to load.
@@ -1948,17 +1981,17 @@ index 19fd1b7..dc2ba3b 100644
 -<script src="app-extras.js"></script>
 -    <script src="smart-targets-web.js"></script>
 -    <script src="app.js"></script>
-+<script src="live-bank-loader.js?v=2.9.0"></script>
-+<script src="mcq-cloud-sync.js?v=2.9.0"></script>
-+<script src="mcq-progress-share.js?v=2.9.0"></script>
-+<script src="practice-client.js?v=2.9.0"></script>
-+<script src="receipt-audio-vault.js?v=2.9.0"></script>
-+  <script src="receipt-voice.js?v=2.9.0"></script>
-+<script src="learning-tools.js?v=2.9.0"></script>
-+<script src="web-tests.js?v=2.9.0"></script>
-+<script src="app-extras.js?v=2.9.0"></script>
-+    <script src="smart-targets-web.js?v=2.9.0"></script>
-+    <script src="app.js?v=2.9.0"></script>
++<script src="live-bank-loader.js?v=2.9.1"></script>
++<script src="mcq-cloud-sync.js?v=2.9.1"></script>
++<script src="mcq-progress-share.js?v=2.9.1"></script>
++<script src="practice-client.js?v=2.9.1"></script>
++<script src="receipt-audio-vault.js?v=2.9.1"></script>
++  <script src="receipt-voice.js?v=2.9.1"></script>
++<script src="learning-tools.js?v=2.9.1"></script>
++<script src="web-tests.js?v=2.9.1"></script>
++<script src="app-extras.js?v=2.9.1"></script>
++    <script src="smart-targets-web.js?v=2.9.1"></script>
++    <script src="app.js?v=2.9.1"></script>
  <script>
  
  if ("serviceWorker" in navigator) {
@@ -2445,7 +2478,7 @@ index a20b68d..dc4f6e9 100644
        return;
      }
 diff --git a/service-worker.js b/service-worker.js
-index 0738a9a..f9d06b0 100644
+index 0738a9a..27ffeb0 100644
 --- a/service-worker.js
 +++ b/service-worker.js
 @@ -43,9 +43,9 @@ if (messaging) {
@@ -2453,7 +2486,7 @@ index 0738a9a..f9d06b0 100644
  
  // ---------- PWA cache ----------
 -const CACHE_VERSION = "2.8.7"; // Smart Targets day strip restored (smart-targets-web.js)
-+const CACHE_VERSION = "2.9.0"; // Calm non-intrusive notifications + Soft Royal Blue sidebar + Mentor Chapter Solved Questions
++const CACHE_VERSION = "2.9.1"; // Fix immediate logout during backend rollout + calm notifications + Light Royal Blue UI
  const CACHE_NAME = `upm-static-${CACHE_VERSION}`;
 -const STATIC_FILES = ["/", "/style.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
 +const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
@@ -3801,10 +3834,10 @@ index 3f0030e..515677d 100644
 +
 diff --git a/test/solved-sheets-separate.test.mjs b/test/solved-sheets-separate.test.mjs
 new file mode 100644
-index 0000000..c6c2cb0
+index 0000000..d8ba6c0
 --- /dev/null
 +++ b/test/solved-sheets-separate.test.mjs
-@@ -0,0 +1,112 @@
+@@ -0,0 +1,130 @@
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +
@@ -3916,6 +3949,24 @@ index 0000000..c6c2cb0
 +  assert.match(html, /data-view="solved"/, "Sidebar must include dedicated Solved Questions tab");
 +  assert.match(html, /id="solved-chapter-modal"/, "Solved chapter submission modal must exist");
 +  assert.match(appJs, /function renderSolvedQuestions\(\)/, "app.js must wire renderSolvedQuestions");
++});
++
++test("getSolvedQuestions gracefully returns empty summary without logging student out if backend revision predates action", async () => {
++  const prevFetch = global.fetch;
++  global.fetch = async () =>
++    Response.json({ detail: "Student action denied." }, { status: 403 });
++  try {
++    const res = makeRes();
++    await handler(
++      { headers: actor, query: {}, body: { action: "getSolvedQuestions", payload: { studentId: "UMP0101" } } },
++      res
++    );
++    assert.equal(res.statusCode, 200);
++    assert.deepEqual(res.body.result.entries, []);
++    assert.equal(res.body.result.totalQuestions, 0);
++  } finally {
++    global.fetch = prevFetch;
++  }
 +});
 diff --git a/test/student-auth-boundary.test.mjs b/test/student-auth-boundary.test.mjs
 index deb2a08..d53eb12 100644

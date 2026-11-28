@@ -12,12 +12,16 @@ These tests pin the contract:
   * junk date  -> falls back to today instead of writing somewhere arbitrary
 """
 import asyncio
-from datetime import date, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
 from auth import hash_password
+
+IST = timezone(timedelta(hours=5, minutes=30))
+def _today_ist():
+    return datetime.now(IST).date()
 
 SID = "COMPLETE_DATE_1"
 PASSWORD = "complete-date-synthetic-password"
@@ -65,12 +69,12 @@ def test_tick_without_a_date_lands_on_today(client, seeded):
     res = client.post("/api/targets/complete", headers=HEADERS,
                       json={"studentId": seeded, "taskId": "d20-a"})
     assert res.status_code == 200 and res.json()["ok"] is True
-    assert _rows(seeded) == [{"date": date.today().isoformat(), "taskId": "d20-a"}]
+    assert _rows(seeded) == [{"date": _today_ist().isoformat(), "taskId": "d20-a"}]
 
 
 def test_tick_lands_on_the_day_the_student_has_open(client, seeded):
     # Day 1 of the batch calendar, opened weeks after it passed.
-    plan_date = (date.today() - timedelta(days=20)).isoformat()
+    plan_date = (_today_ist() - timedelta(days=20)).isoformat()
     res = client.post("/api/targets/complete", headers=HEADERS,
                       json={"studentId": seeded, "taskId": "d1-a", "date": plan_date})
     assert res.status_code == 200
@@ -78,7 +82,7 @@ def test_tick_lands_on_the_day_the_student_has_open(client, seeded):
 
 
 def test_untick_removes_the_row(client, seeded):
-    plan_date = (date.today() - timedelta(days=20)).isoformat()
+    plan_date = (_today_ist() - timedelta(days=20)).isoformat()
     body = {"studentId": seeded, "taskId": "d1-a", "date": plan_date}
     client.post("/api/targets/complete", headers=HEADERS, json=body)
     assert len(_rows(seeded)) == 1
@@ -90,8 +94,8 @@ def test_untick_removes_the_row(client, seeded):
 
 
 def test_two_days_stay_separate(client, seeded):
-    old = (date.today() - timedelta(days=20)).isoformat()
-    newer = (date.today() - timedelta(days=5)).isoformat()
+    old = (_today_ist() - timedelta(days=20)).isoformat()
+    newer = (_today_ist() - timedelta(days=5)).isoformat()
     for task, when in (("d1-a", old), ("d1-b", old), ("d3-a", newer)):
         client.post("/api/targets/complete", headers=HEADERS,
                     json={"studentId": seeded, "taskId": task, "date": when})
@@ -103,7 +107,7 @@ def test_two_days_stay_separate(client, seeded):
 def test_unusable_date_falls_back_to_today(client, seeded, junk):
     client.post("/api/targets/complete", headers=HEADERS,
                 json={"studentId": seeded, "taskId": "x1", "date": junk})
-    assert _rows(seeded) == [{"date": date.today().isoformat(), "taskId": "x1"}]
+    assert _rows(seeded) == [{"date": _today_ist().isoformat(), "taskId": "x1"}]
 
 
 def test_tick_needs_the_owning_session(client, seeded):

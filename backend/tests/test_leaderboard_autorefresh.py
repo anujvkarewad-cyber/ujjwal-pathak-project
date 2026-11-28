@@ -8,7 +8,8 @@ from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
-TODAY = date.today()
+IST = timezone(timedelta(hours=5, minutes=30))
+TODAY = datetime.now(IST).date()
 RECENT = (TODAY - timedelta(days=1)).isoformat()
 
 
