@@ -83,7 +83,8 @@ else
                 "After Result Batch 1 With Classes" \
                 "Last 25 days planner batch" \
                 "live-quiz-studio" \
-                "UMP0000 Live Test Gate Active"; do
+                "UMP0000 Live Test Gate Active" \
+                "upload-answer-key-pdf-label"; do
     if [[ "$js" == *"$marker"* ]]; then ok "bundle includes '$marker'"; else bad "bundle is missing '$marker' — stale frontend is still serving"; fi
   done
   # 2f. advisory only: the old batch-wide pill must not come back
@@ -100,11 +101,11 @@ else
               /api/student-targets/all-progress /api/student-dashboard/solved-question-chapters \
               /api/student-auth/ump9999-status /api/live-quiz/pdf-health \
               /api/live-quiz/mentor/quizzes /api/live-quiz/mentor/parse-pdf \
-              /api/live-quiz/student/list; do
+              /api/live-quiz/mentor/parse-answer-pdf /api/live-quiz/student/list; do
     if printf '%s' "$spec" | grep -q "\"$path\""; then ok "route $path deployed"; else bad "route $path NOT deployed"; fi
   done
   lq_pdf_health=$(curl -fsS --max-time 30 "$URL/api/live-quiz/pdf-health" 2>/dev/null) || lq_pdf_health=""
-  if [[ -n "$lq_pdf_health" ]] && printf '%s' "$lq_pdf_health" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") and d.get("pymupdf") and d.get("pypdf") and d.get("extractedQuestions") == 1 else 1)'; then
+  if [[ -n "$lq_pdf_health" ]] && printf '%s' "$lq_pdf_health" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") and d.get("pymupdf") and d.get("pypdf") and d.get("extractedQuestions") == 1 and d.get("separatePdfSelfTestOk") else 1)'; then
     ok "Live Quiz PDF parser self-test verified live: $lq_pdf_health"
   else
     bad "Live Quiz PDF parser self-test failed: ${lq_pdf_health:-no response}"
