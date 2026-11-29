@@ -124,3 +124,56 @@ test('editing a published note adds another batch to the same file without repub
   expect(publishInboxFile).not.toHaveBeenCalled();
   expect(container.textContent).toContain('Wahi published file update hui');
 });
+
+test('publish form offers All Batches and all non-excluded batches while hiding Super 30 and Workbook Review', async () => {
+  getInbox.mockResolvedValue({
+    files: [{ id: 'drive-all', name: 'dt-booster.pdf', size: 2048, modifiedTime: '2026-11-01T00:00:00Z' }],
+    batches: [
+      'Before Result Batch 1',
+      'Before Result Batch 2',
+      'After Result Batch 1',
+      'After Result Batch 1 With Classes',
+      'After Result Batch 2',
+      'Last 25 days planner batch',
+      'Super 30',
+      'Workbook Review',
+    ],
+  });
+  getNotes.mockResolvedValue([]);
+
+  await renderInbox();
+
+  const labels = [...container.querySelectorAll('label')].map((l) => l.textContent.trim());
+  expect(labels).toContain('All Batches');
+  expect(labels).toContain('Before Result Batch 1');
+  expect(labels).toContain('Before Result Batch 2');
+  expect(labels).toContain('After Result Batch 1');
+  expect(labels).toContain('After Result Batch 1 With Classes');
+  expect(labels).toContain('After Result Batch 2');
+  expect(labels).toContain('Last 25 days planner batch');
+  expect(labels).not.toContain('Super 30');
+  expect(labels).not.toContain('Workbook Review');
+
+  const allBatchesLabel = [...container.querySelectorAll('label')].find(
+    (l) => l.textContent.trim() === 'All Batches',
+  );
+  await act(async () => {
+    allBatchesLabel.querySelector('input').click();
+  });
+
+  const publishButton = [...container.querySelectorAll('button')].find((button) =>
+    button.textContent.includes('Publish'),
+  );
+  await act(async () => {
+    publishButton.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+
+  expect(publishInboxFile).toHaveBeenCalledWith(
+    expect.objectContaining({
+      fileId: 'drive-all',
+      batches: ['All Batches'],
+    }),
+  );
+});
+

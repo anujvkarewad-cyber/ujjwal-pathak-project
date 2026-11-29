@@ -78,7 +78,10 @@ else
                 "test-chapter-group" "Choose at least one chapter for this subject." \
                 "Choose at least one chapter for this test." \
                 "After this test window closes, any uploaded question paper and answer sheet will appear in student Materials under" \
-                "This chapter selection filters the MCQ question bank for"; do
+                "This chapter selection filters the MCQ question bank for" \
+                "sq-chapter-locked-cohort" \
+                "After Result Batch 1 With Classes" \
+                "Last 25 days planner batch"; do
     if [[ "$js" == *"$marker"* ]]; then ok "bundle includes '$marker'"; else bad "bundle is missing '$marker' — stale frontend is still serving"; fi
   done
   # 2f. advisory only: the old batch-wide pill must not come back
@@ -101,6 +104,11 @@ else
     ok "UMP9999 complete reset verified live: $ump9999_status"
   else
     bad "UMP9999 complete reset check failed: ${ump9999_status:-no response}"
+  fi
+  if printf '%s' "$spec" | python3 -c 'import json,sys; schema=json.load(sys.stdin)["components"]["schemas"]["CreateSolvedQuestionChapterBody"]; props=schema.get("properties", {}); sys.exit(0 if "exclusiveGroup" in props else 1)'; then
+    ok "CreateSolvedQuestionChapterBody includes exclusiveGroup cohort scoping"
+  else
+    bad "CreateSolvedQuestionChapterBody schema missing exclusiveGroup"
   fi
   if printf '%s' "$spec" | python3 -c 'import json,sys; schema=json.load(sys.stdin)["components"]["schemas"]["TestCreate"]; required=schema.get("required", []); sys.exit(0 if "chapters" in required and "title" not in required else 1)'; then
     ok "TestCreate requires chapters and allows an optional title"

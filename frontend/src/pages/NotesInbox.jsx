@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Inbox, RefreshCw, Upload, SkipForward, FileText, AlertTriangle, CheckCircle2, Pencil, Check } from 'lucide-react';
 import { getInbox, publishInboxFile, skipInboxFile } from '@/api/notesInbox';
 import { getNotes, updateNote } from '@/api/notes';
-import { ALL_BATCHES } from '@/constants/batches';
+import { ALL_BATCHES, ENROLLMENT_BATCHES, isExcludedNotesBatch } from '@/constants/batches';
 import { SERIES_OPTIONS, chaptersForSubject } from '@/constants/chapters';
 
 // Series = the folder students see inside the subject ("Super 75" or a
@@ -18,12 +18,21 @@ const loadSavedSeries = () => {
   }
 };
 
-const BATCHES = [
-  'Before Result Batch 1',
-  'Before Result Batch 2',
-  'After Result Batch 1',
-  'After Result Batch 2',
-];
+const BATCHES = ENROLLMENT_BATCHES;
+
+function buildAllowedNotesBatches(dynamicBatches) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of [...BATCHES, ...(Array.isArray(dynamicBatches) ? dynamicBatches : [])]) {
+    const clean = String(raw || '').trim();
+    if (!clean || isExcludedNotesBatch(clean)) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
 const GROUPS = ['Group 1', 'Group 2', 'Both Groups'];
 const SUBJECTS = ['Accounts', 'Law', 'DT', 'GST', 'Costing', 'Audit', 'FM', 'SM'];
 
@@ -31,6 +40,7 @@ const mb = (bytes) => `${(Number(bytes || 0) / 1048576).toFixed(2)} MB`;
 
 export default function NotesInbox() {
   const [files, setFiles] = useState([]);
+  const [inboxBatches, setInboxBatches] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
@@ -53,6 +63,14 @@ export default function NotesInbox() {
   const seriesOptions = Array.from(new Set([...SERIES_OPTIONS, ...savedSeries]));
   const effectiveSeries = series === '__other__' ? customSeries.trim() : series;
   const chapterGroups = chaptersForSubject(subject);
+  const batchOptions = useMemo(
+    () => buildAllowedNotesBatches(inboxBatches),
+    [inboxBatches],
+  );
+  const publishBatchChoices = useMemo(
+    () => [ALL_BATCHES, ...batchOptions],
+    [batchOptions],
+  );
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -60,6 +78,7 @@ export default function NotesInbox() {
     try {
       const data = await getInbox();
       setFiles(data?.files || []);
+      setInboxBatches(Array.isArray(data?.batches) ? data.batches : []);
     } catch (e) {
       setError(e?.message || 'Could not load the inbox.');
     } finally {
@@ -88,7 +107,13 @@ export default function NotesInbox() {
   const current = files[0] || null;
 
   const toggleBatch = (b) =>
-    setBatches((prev) => (prev.includes(b) ? prev.filter((x) => x !== b) : [...prev, b]));
+    setBatches((prev) => {
+      if (b === ALL_BATCHES) {
+        return prev.includes(ALL_BATCHES) ? [] : [ALL_BATCHES];
+      }
+      const specific = prev.filter((x) => x !== ALL_BATCHES);
+      return specific.includes(b) ? specific.filter((x) => x !== b) : [...specific, b];
+    });
 
   const startEditPublished = (note) => {
     setPublishedEditError('');
@@ -241,7 +266,7 @@ export default function NotesInbox() {
           <div>
             <div className="text-sm font-semibold text-slate-700 mb-2">Batches <span className="text-red-500">*</span></div>
             <div className="flex flex-wrap gap-2">
-              {BATCHES.map((b) => (
+              {publishBatchChoices.map((b) => (
                 <label key={b} className={`flex items-center gap-2 px-3 py-2 rounded-lg border text-sm cursor-pointer ${batches.includes(b) ? 'border-indigo-400 bg-indigo-50 text-indigo-700' : 'border-slate-200 text-slate-600'}`}>
                   <input type="checkbox" checked={batches.includes(b)} onChange={() => toggleBatch(b)} className="accent-indigo-600" />
                   {b}
@@ -434,7 +459,7 @@ export default function NotesInbox() {
                         Keep the current batch selected and tick another one to share this same file with both.
                       </p>
                       <div role="group" aria-label={`Published note batches ${noteId}`} className="mt-2 flex flex-wrap gap-2">
-                        {[ALL_BATCHES, ...BATCHES].map((batch) => (
+                        {publishBatchChoices.map((batch) => (
                           <label
                             key={batch}
                             className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-xs cursor-pointer ${editingPublished.batches.includes(batch) ? 'border-indigo-400 bg-indigo-50 text-indigo-700' : 'border-slate-200 bg-white text-slate-600'}`}
