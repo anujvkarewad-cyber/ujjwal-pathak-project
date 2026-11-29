@@ -31,6 +31,7 @@ from routers.daily_targets import (
     TARGETS,
     _audience_matches,
     _ensure_indexes,
+    _group_key,
     _groq_reminder,
     _norm,
     _now,
@@ -316,7 +317,12 @@ async def publish_plan(body: PlanIn, mentor=Depends(require_mentor)):
         from routers.smart_targets import _authoritative_students
         students = await _authoritative_students()
     audience = {"attempt": body.attempt or ALL, "group": body.group or ALL, "batch": body.batch or ALL}
-    count = len([row for row in students if _audience_matches(row, audience)])
+    matched_cohort = [row for row in students if _audience_matches(row, audience)]
+    if _group_key(audience["group"]) == "both":
+        exact_both = [row for row in matched_cohort if _group_key(row.get("group")) == "both"]
+        if exact_both:
+            matched_cohort = exact_both
+    count = len(matched_cohort)
     if count == 0:
         raise HTTPException(status_code=400, detail="No students match this batch, group and attempt.")
 

@@ -25,8 +25,9 @@ class Settings:
     db_name: str = os.environ.get("DB_NAME") or "ujjwal_pathak"
     # Connections per process. Serverless hosts (Cloud Run) run several
     # instances, and Motor's default pool of 100 each would blow past the
-    # 500-connection limit of an Atlas M0/M2 cluster. 20 × 10 instances = 200.
-    mongo_max_pool_size: int = _int("MONGO_MAX_POOL_SIZE", 20)
+    # 500-connection limit of an Atlas M0/M2 cluster. 40 × 10 instances = 400,
+    # giving smooth headroom for 300 concurrent Live Quiz students.
+    mongo_max_pool_size: int = _int("MONGO_MAX_POOL_SIZE", 40)
     mongo_min_pool_size: int = _int("MONGO_MIN_POOL_SIZE", 0)
 
     jwt_secret: str = os.environ.get("JWT_SECRET") or "dev-secret-do-not-use-in-prod"

@@ -84,7 +84,8 @@ else
                 "Last 25 days planner batch" \
                 "live-quiz-studio" \
                 "UMP0000 Live Test Gate Active" \
-                "upload-answer-key-pdf-label"; do
+                "upload-answer-key-pdf-label" \
+                "question-timer-select"; do
     if [[ "$js" == *"$marker"* ]]; then ok "bundle includes '$marker'"; else bad "bundle is missing '$marker' — stale frontend is still serving"; fi
   done
   # 2f. advisory only: the old batch-wide pill must not come back

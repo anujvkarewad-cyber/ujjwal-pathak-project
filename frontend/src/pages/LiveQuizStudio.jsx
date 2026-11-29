@@ -44,6 +44,15 @@ const SUBJECTS = [
   'SM',
 ];
 const DURATION_PRESETS = [15, 20, 30, 45, 60];
+const QUESTION_TIMER_PRESETS = [
+  { value: 0, label: 'Off (Full Quiz Timer)' },
+  { value: 30, label: '30 sec / Question' },
+  { value: 45, label: '45 sec / Question' },
+  { value: 60, label: '60 sec (1 min) / Q' },
+  { value: 90, label: '90 sec (1.5 min) / Q' },
+  { value: 120, label: '120 sec (2 min) / Q' },
+  { value: 180, label: '180 sec (3 min) / Q' },
+];
 
 function toLocalDateTimeInput(dateObj) {
   const pad = (n) => String(n).padStart(2, '0');
@@ -61,6 +70,8 @@ function defaultStartLocal() {
 function makeBlankQuestion(idx = 1, defaultMarks = 1) {
   return {
     id: `Q${idx}`,
+    caseTitle: '',
+    caseStudy: '',
     prompt: '',
     options: [
       { id: 'A', text: '' },
@@ -130,7 +141,9 @@ export default function LiveQuizStudio() {
   const [subject, setSubject] = useState('Mixed / Daily MCQ');
   const [windowStart, setWindowStart] = useState(defaultStartLocal);
   const [durationMinutes, setDurationMinutes] = useState(30);
+  const [questionTimeSeconds, setQuestionTimeSeconds] = useState(0);
   const [maxParticipants, setMaxParticipants] = useState(300);
+  const [openCaseMap, setOpenCaseMap] = useState({});
   const [visibility, setVisibility] = useState('follow_global');
   const [defaultMarks, setDefaultMarks] = useState(1);
   const [sourceFileName, setSourceFileName] = useState('');
@@ -195,6 +208,7 @@ export default function LiveQuizStudio() {
     setSubject('Mixed / Daily MCQ');
     setWindowStart(defaultStartLocal());
     setDurationMinutes(30);
+    setQuestionTimeSeconds(0);
     setMaxParticipants(settings.defaultMaxParticipants || 300);
     setVisibility('follow_global');
     setSourceFileName('');
@@ -204,6 +218,7 @@ export default function LiveQuizStudio() {
     setRawAnswerPasteText('');
     setParseReport(null);
     setQuestions([]);
+    setOpenCaseMap({});
   }, [initialGroupParam, settings.defaultMaxParticipants]);
 
   const handlePdfUpload = async (e) => {
@@ -462,17 +477,23 @@ export default function LiveQuizStudio() {
     setNotice(null);
     try {
       const startIsoWithOffset = windowStart.length === 16 ? `${windowStart}:00+05:30` : windowStart;
+      const qSec = Math.max(0, Number(questionTimeSeconds) || 0);
+      const minNeededDur = qSec > 0 ? Math.max(1, Math.ceil((questions.length * qSec) / 60)) : 1;
+      const effDuration = Math.max(Number(durationMinutes) || 30, minNeededDur);
       const payload = {
         title: title.trim(),
         group,
         subject,
         windowStart: startIsoWithOffset,
-        durationMinutes: Number(durationMinutes) || 30,
+        durationMinutes: effDuration,
+        questionTimeSeconds: qSec,
         maxParticipants: Number(maxParticipants) || 300,
         visibility,
         sourceFileName,
         questions: questions.map((q, idx) => ({
           id: `Q${idx + 1}`,
+          caseTitle: String(q.caseTitle || '').trim(),
+          caseStudy: String(q.caseStudy || '').trim(),
           prompt: String(q.prompt || '').trim(),
           options: (q.options || []).map((o) => ({
             id: o.id,
@@ -481,6 +502,7 @@ export default function LiveQuizStudio() {
           correctOptionId: String(q.correctOptionId || '').trim().toUpperCase(),
           explanation: String(q.explanation || '').trim(),
           marks: Number(q.marks) || 1,
+          ...(Number(q.timeSeconds) > 0 ? { timeSeconds: Number(q.timeSeconds) } : {}),
         })),
       };
 
@@ -523,10 +545,12 @@ export default function LiveQuizStudio() {
         setWindowStart(toLocalDateTimeInput(new Date(q.windowStart)));
       }
       setDurationMinutes(q.durationMinutes || 30);
+      setQuestionTimeSeconds(Number(q.questionTimeSeconds) || 0);
       setMaxParticipants(q.maxParticipants || 300);
       setVisibility(q.visibility || 'follow_global');
       setSourceFileName(q.sourceFileName || '');
       setQuestions(Array.isArray(q.questions) ? q.questions : []);
+      setOpenCaseMap({});
       setParseReport(null);
       setActiveTab('composer');
     } catch (err) {
@@ -816,7 +840,8 @@ export default function LiveQuizStudio() {
                       <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600">
                         <span className="inline-flex items-center gap-1">
                           <Clock className="w-3.5 h-3.5 text-slate-400" />
-                          {formatWindowRange(q.windowStart, q.windowEnd)} ({q.durationMinutes} min)
+                          {formatWindowRange(q.windowStart, q.windowEnd)} ({q.durationMinutes} min
+                          {q.questionTimeSeconds > 0 ? ` · ${q.questionTimeSeconds}s/Q` : ''})
                         </span>
                         <span className="inline-flex items-center gap-1">
                           <FileText className="w-3.5 h-3.5 text-slate-400" />
@@ -1354,6 +1379,49 @@ export default function LiveQuizStudio() {
                   ICAI pattern: No negative marking · Fastest time breaks ties · Max {maxParticipants} seats
                 </p>
               </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Per-Question Timer (Auto-Next)
+                </label>
+                <div className="flex items-center gap-2">
+                  <select
+                    data-testid="question-timer-select"
+                    value={QUESTION_TIMER_PRESETS.some((p) => p.value === questionTimeSeconds) ? questionTimeSeconds : 'custom'}
+                    onChange={(e) => {
+                      if (e.target.value === 'custom') {
+                        setQuestionTimeSeconds((prev) => (prev > 0 ? prev : 90));
+                      } else {
+                        setQuestionTimeSeconds(Number(e.target.value) || 0);
+                      }
+                    }}
+                    className="flex-1 border border-slate-300 rounded-lg px-2.5 py-2 text-sm bg-white"
+                  >
+                    {QUESTION_TIMER_PRESETS.map((p) => (
+                      <option key={p.value} value={p.value}>
+                        {p.label}
+                      </option>
+                    ))}
+                    <option value="custom">Custom seconds…</option>
+                  </select>
+                  {questionTimeSeconds > 0 && (
+                    <input
+                      type="number"
+                      min={10}
+                      max={1800}
+                      value={questionTimeSeconds}
+                      onChange={(e) => setQuestionTimeSeconds(Math.max(0, Math.min(1800, Number(e.target.value) || 0)))}
+                      title="Seconds allowed per question"
+                      className="w-20 border border-slate-300 rounded-lg px-2 py-2 text-sm"
+                    />
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  {questionTimeSeconds > 0
+                    ? `${questionTimeSeconds}s per MCQ — auto-advances at 00:00 (no going back to expired questions).`
+                    : 'Students can move freely across all questions within the overall quiz duration.'}
+                </p>
+              </div>
             </div>
           </div>
 
@@ -1449,23 +1517,93 @@ export default function LiveQuizStudio() {
                               Select Correct Option (A / B / C / D)
                             </span>
                           )}
+                          {q.caseStudy ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-blue-50 border border-blue-200 text-blue-800 text-xs font-bold">
+                              {q.caseTitle || 'Case Study'}
+                            </span>
+                          ) : null}
                         </div>
-                        <button
-                          type="button"
-                          onClick={() => removeQuestion(qIdx)}
-                          className="text-xs font-semibold text-rose-600 hover:underline"
-                        >
-                          Remove
-                        </button>
+                        <div className="flex items-center gap-3">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setOpenCaseMap((prev) => ({
+                                ...prev,
+                                [qIdx]: !(prev[qIdx] ?? Boolean(q.caseStudy)),
+                              }))
+                            }
+                            className="text-xs font-semibold text-blue-700 hover:underline"
+                          >
+                            {(openCaseMap[qIdx] ?? Boolean(q.caseStudy))
+                              ? 'Hide Case Study'
+                              : '+ Case Study / Passage'}
+                          </button>
+                          {q.caseStudy && qIdx + 1 < questions.length ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                updateQuestionField(qIdx + 1, 'caseTitle', q.caseTitle || 'Case Scenario');
+                                updateQuestionField(qIdx + 1, 'caseStudy', q.caseStudy);
+                                setOpenCaseMap((prev) => ({ ...prev, [qIdx + 1]: true }));
+                              }}
+                              className="text-xs font-semibold text-slate-600 hover:text-blue-700 hover:underline"
+                            >
+                              Copy Case to Q{qIdx + 2}
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            onClick={() => removeQuestion(qIdx)}
+                            className="text-xs font-semibold text-rose-600 hover:underline"
+                          >
+                            Remove
+                          </button>
+                        </div>
                       </div>
 
-                      <textarea
-                        rows={2}
-                        value={q.prompt}
-                        onChange={(e) => updateQuestionField(qIdx, 'prompt', e.target.value)}
-                        placeholder="Question stem…"
-                        className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                      />
+                      <div className="flex flex-col gap-2.5">
+                        <textarea
+                          rows={2}
+                          value={q.prompt}
+                          onChange={(e) => updateQuestionField(qIdx, 'prompt', e.target.value)}
+                          placeholder="Question stem…"
+                          className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                        />
+
+                        {(openCaseMap[qIdx] ?? Boolean(q.caseStudy)) && (
+                          <div className="-order-1 rounded-lg border border-blue-200 bg-blue-50/40 p-3 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <input
+                                type="text"
+                                value={q.caseTitle || ''}
+                                onChange={(e) => updateQuestionField(qIdx, 'caseTitle', e.target.value)}
+                                placeholder="Case Scenario Title (e.g. Case Scenario 1 — Q1 to Q4)"
+                                className="flex-1 border border-blue-200 rounded-md px-2.5 py-1 text-xs font-semibold bg-white text-slate-800"
+                              />
+                              {q.caseStudy ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    updateQuestionField(qIdx, 'caseStudy', '');
+                                    updateQuestionField(qIdx, 'caseTitle', '');
+                                    setOpenCaseMap((prev) => ({ ...prev, [qIdx]: false }));
+                                  }}
+                                  className="text-[11px] font-semibold text-rose-600 hover:underline"
+                                >
+                                  Clear Case
+                                </button>
+                              ) : null}
+                            </div>
+                            <textarea
+                              rows={3}
+                              value={q.caseStudy || ''}
+                              onChange={(e) => updateQuestionField(qIdx, 'caseStudy', e.target.value)}
+                              placeholder="Shared Case Study / Case Scenario passage shown above this question…"
+                              className="w-full border border-blue-200 rounded-md px-2.5 py-2 text-xs bg-white leading-relaxed"
+                            />
+                          </div>
+                        )}
+                      </div>
 
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                         {(q.options || []).map((opt) => {

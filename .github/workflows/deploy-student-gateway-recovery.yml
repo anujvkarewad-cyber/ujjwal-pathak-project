@@ -112,6 +112,7 @@ jobs:
             revision=$(jq -er --arg tag "$tag" '.status.traffic[] | select(.tag == $tag) | .revisionName' <<< "$candidate")
             expected_js=$(sha256sum app.js | cut -d' ' -f1)
             expected_lq=$(sha256sum live-quiz-web.js | cut -d' ' -f1)
+            expected_st=$(sha256sum smart-targets-web.js | cut -d' ' -f1)
 
             smoke() {
               local base="$1"
@@ -123,11 +124,13 @@ jobs:
               grep -q 'id="solved-chapter-modal"' <<< "$served_html" || { echo 'Served HTML missing solved-chapter-modal.' >&2; return 1; }
               grep -q 'data-testid="home-livequiz-banner"' <<< "$served_html" || { echo 'Served HTML missing Live Quiz Coming Soon banner.' >&2; return 1; }
               grep -q 'live-quiz-web.js?v=2.9.3' <<< "$served_html" || { echo 'Served HTML missing live-quiz-web.js?v=2.9.3.' >&2; return 1; }
-              local served_js served_lq
+              local served_js served_lq served_st
               served_js=$(curl --fail --silent --show-error --max-time 60 "$base/app.js" | sha256sum | cut -d' ' -f1)
               [[ "$served_js" == "$expected_js" ]] || { echo 'Served app.js is not the tested source.' >&2; return 1; }
               served_lq=$(curl --fail --silent --show-error --max-time 60 "$base/live-quiz-web.js" | sha256sum | cut -d' ' -f1)
               [[ "$served_lq" == "$expected_lq" ]] || { echo 'Served live-quiz-web.js is not the tested source.' >&2; return 1; }
+              served_st=$(curl --fail --silent --show-error --max-time 60 "$base/smart-targets-web.js" | sha256sum | cut -d' ' -f1)
+              [[ "$served_st" == "$expected_st" ]] || { echo 'Served smart-targets-web.js is not the tested source.' >&2; return 1; }
               local lq_auth_code
               lq_auth_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$base/api/mentor/api/live-quiz/mentor/settings")
               [[ "$lq_auth_code" == "401" || "$lq_auth_code" == "403" ]] || { echo "Expected 401/403 from proxied /api/live-quiz/mentor/settings, got $lq_auth_code" >&2; return 1; }

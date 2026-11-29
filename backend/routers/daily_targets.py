@@ -199,7 +199,10 @@ def _specificity(target: dict) -> int:
     score = 0
     if _attempt_key(target.get("attempt")) != "all":
         score += 4
-    if _group_key(target.get("group")) != "all":
+    gk = _group_key(target.get("group"))
+    if gk in {"g1", "g2"}:
+        score += 6
+    elif gk != "all":
         score += 2
     if _batch_key(target.get("batch")) != "all":
         score += 1
@@ -253,17 +256,38 @@ def from_live_plan(row: dict, live: set) -> bool:
     return not plan_id or not live or plan_id in live
 
 
-def _best_targets(student: dict, rows: list, day) -> list:
+def _prefer_exact_group(student: dict, items: list, exact_group_exists: bool = False) -> list:
+    """When a dedicated Group 1 or Group 2 plan/target exists for the student's
+    batch & attempt, never mix 'Both Groups' or 'All' rows/plans into it.
+    Standalone 'Both Groups' plans still serve g1/g2 students when no dedicated
+    single-group plan has been published for their cohort."""
+    sg = _group_key(student.get("group"))
+    if sg in {"g1", "g2"}:
+        has_exact = exact_group_exists or any(_group_key(it.get("group")) == sg for it in items)
+        if has_exact:
+            return [it for it in items if _group_key(it.get("group")) == sg]
+    elif sg == "both":
+        has_both = exact_group_exists or any(_group_key(it.get("group")) == "both" for it in items)
+        if has_both:
+            return [it for it in items if _group_key(it.get("group")) == "both"]
+    return list(items)
+
+
+def _best_targets(student: dict, rows: list, day, exact_group_exists: bool = False) -> list:
+    matched = [
+        row
+        for row in rows
+        if row.get("active") is not False and _covers(row, day) and _audience_matches(student, row)
+    ]
+    matched = _prefer_exact_group(student, matched, exact_group_exists=exact_group_exists)
     chosen = {}
-    for row in rows:
-        if row.get("active") is False or not _covers(row, day) or not _audience_matches(student, row):
-            continue
-        key = _subject_key(row.get("subject"))
-        prev = chosen.get(key)
+    for row in matched:
+        subj = _subject_key(row.get("subject"))
+        prev = chosen.get(subj)
         if not prev or _specificity(row) > _specificity(prev) or (
             _specificity(row) == _specificity(prev) and str(row.get("createdAt") or "") > str(prev.get("createdAt") or "")
         ):
-            chosen[key] = row
+            chosen[subj] = row
     return list(chosen.values())
 
 
@@ -417,7 +441,12 @@ async def _students():
 
 
 def _matching_students(students: list, target: dict) -> list:
-    return [row for row in students if _audience_matches(row, target)]
+    matched = [row for row in students if _audience_matches(row, target)]
+    if _group_key(target.get("group")) == "both":
+        exact_both = [row for row in matched if _group_key(row.get("group")) == "both"]
+        if exact_both:
+            return exact_both
+    return matched
 
 
 class TaskIn(BaseModel):
@@ -717,12 +746,23 @@ async def student_daily_target(studentId: str = Query(min_length=1, max_length=6
     if not student:
         raise HTTPException(status_code=404, detail="Student not found.")
     today = _today()
+    live_plans = await db["target_plans"].find(
+        {"status": {"$ne": "cancelled"}},
+        {"_id": 0, "id": 1, "batch": 1, "group": 1, "attempt": 1},
+    ).to_list(500)
+    live = {str(p.get("id")) for p in live_plans if p.get("id")}
+    matching_plans = [p for p in live_plans if _audience_matches(student, p)]
+    sg = _group_key(student.get("group"))
+    exact_group_plan_exists = sg in {"g1", "g2", "both"} and any(
+        _group_key(p.get("group")) == sg for p in matching_plans
+    )
     window_start = (today - timedelta(days=2)).isoformat()
     rows = await db[TARGETS].find(
         {"active": {"$ne": False}, "endDate": {"$gte": window_start}},
         {"_id": 0},
     ).to_list(300)
-    chosen = _best_targets(student, rows, today)
+    rows = [r for r in rows if from_live_plan(r, live)]
+    chosen = _best_targets(student, rows, today, exact_group_exists=exact_group_plan_exists)
     # Personal day mode: when the student has picked a start day, the plan day
     # they should see is their personal day number, not the calendar date.
     personal = None
@@ -735,16 +775,54 @@ async def student_daily_target(studentId: str = Query(min_length=1, max_length=6
         day_rows = await db[TARGETS].find(
             {"active": {"$ne": False}, "planDay": personal}, {"_id": 0}
         ).to_list(100)
-        day_rows = [row for row in day_rows if _audience_matches(student, row)]
+        day_rows = [
+            row
+            for row in day_rows
+            if from_live_plan(row, live) and _audience_matches(student, row)
+        ]
+        day_rows = _prefer_exact_group(
+            student, day_rows, exact_group_exists=exact_group_plan_exists
+        )
+        if not day_rows:
+            # If the student just completed the final published day of their plan
+            # (advancing `personal` to N+1), keep showing the latest published day
+            # <= personal with its completed tasks instead of 404-wiping the screen.
+            prev_rows = await db[TARGETS].find(
+                {"active": {"$ne": False}, "planDay": {"$lte": personal}}, {"_id": 0}
+            ).to_list(500)
+            prev_rows = [
+                row
+                for row in prev_rows
+                if from_live_plan(row, live) and _audience_matches(student, row)
+            ]
+            prev_rows = _prefer_exact_group(
+                student, prev_rows, exact_group_exists=exact_group_plan_exists
+            )
+            if prev_rows:
+                max_pub_day = max(int(r.get("planDay") or 0) for r in prev_rows)
+                if max_pub_day >= 1:
+                    day_rows = [r for r in prev_rows if int(r.get("planDay") or 0) == max_pub_day]
         if day_rows:
-            chosen = day_rows
+            order = await plan_order(db)
+            top_pid = max(
+                (str(r.get("planId") or "") for r in day_rows),
+                key=lambda pid: order.get(pid, ("", "")),
+            )
+            chosen = [r for r in day_rows if str(r.get("planId") or "") == top_pid]
     due = await due_revisions(sid)
     if not chosen and not due:
         raise HTTPException(status_code=404, detail="No target published.")
     # A tick belongs to the plan day it was made on, so read the done set for every
     # day this response can mention - not just today. Otherwise a student who
     # ticked Day 7 today saw it come back unticked on the next load.
-    day_dates = sorted({str(t.get("date") or "") for t in chosen if t.get("date")})
+    day_dates = sorted(
+        {
+            str(d)[:10]
+            for t in chosen
+            for d in (t.get("date"), t.get("startDate"), t.get("endDate"), today.isoformat())
+            if d
+        }
+    )
     day_dates = [d for d in day_dates if d] or [today.isoformat()]
     done = {
         row.get("taskId")
@@ -768,7 +846,12 @@ async def student_daily_target(studentId: str = Query(min_length=1, max_length=6
                 "done": task.get("id") in done,
             })
     if chosen:
-        yesterday = _best_targets(student, rows, today - timedelta(days=1))
+        yesterday = _best_targets(
+            student,
+            rows,
+            today - timedelta(days=1),
+            exact_group_exists=exact_group_plan_exists,
+        )
         # Historical plain reminders stay stored, but are never sent to students.
         candidates = [row for row in (yesterday or chosen)
                       if row.get("reminderSource") == "groq" and (row.get("revisionReminder") or "").strip()]
@@ -869,7 +952,13 @@ async def student_target_plan_days(
         {"status": {"$ne": "cancelled"}},
         {"_id": 0, "id": 1, "batch": 1, "group": 1, "attempt": 1},
     ).to_list(500)
-    plan_ids = [str(plan.get("id")) for plan in live_plans if _audience_matches(student, plan)]
+    matching_plans = [plan for plan in live_plans if _audience_matches(student, plan)]
+    preferred_plans = _prefer_exact_group(student, matching_plans)
+    sg = _group_key(student.get("group"))
+    exact_group_plan_exists = sg in {"g1", "g2", "both"} and any(
+        _group_key(p.get("group")) == sg for p in preferred_plans
+    )
+    plan_ids = [str(plan.get("id")) for plan in preferred_plans]
     scoped = await db[TARGETS].find(
         _scoped_target_query(plan_ids), {"_id": 0}
     ).to_list(PLAN_DAYS_ROW_LIMIT)
@@ -883,6 +972,7 @@ async def student_target_plan_days(
     live = await live_plan_ids(db)
     order = await plan_order(db)
     rows = [row for row in rows if from_live_plan(row, live) and _audience_matches(student, row)]
+    rows = _prefer_exact_group(student, rows, exact_group_exists=exact_group_plan_exists)
     if not rows:
         return {"today": today.isoformat(), "personalDay": None, "days": []}
 

@@ -244,3 +244,106 @@ def test_day_strip_still_returns_day_with_noise_present(client):
                      headers={"X-Student-Id": sid, "X-Session-Password": PASSWORD})
     assert res.status_code == 200
     assert len(res.json()["days"]) == 1
+
+
+def test_group_1_and_both_groups_published_plans_never_mix(client):
+    """When BOTH a Group 1 plan and a newer Both Groups plan exist for the same batch,
+    Group 1 students get ONLY Group 1 targets and Both Groups students get ONLY Both Groups targets."""
+    batch = "ARB1-ISOLATION"
+    _student("ISO-G1", "Group 1", batch)
+    _student("ISO-BOTH", "Both", batch)
+
+    today_iso = _today_ist().isoformat()
+
+    async def seed_two_cohort_plans():
+        from db import get_db
+        db = get_db()
+        await db["target_plans"].update_one(
+            {"id": "tp-g1-only"},
+            {"$set": {
+                "id": "tp-g1-only", "name": "Group 1 Dedicated Plan", "status": "active",
+                "batch": batch, "group": "Group 1", "attempt": "Jan 2027",
+                "startDate": today_iso, "createdAt": "2026-11-20T08:00:00Z",
+            }},
+            upsert=True,
+        )
+        # Newer Both Groups plan published AFTER Group 1 plan (and even has an extra Day 2!)
+        await db["target_plans"].update_one(
+            {"id": "tp-both-newer"},
+            {"$set": {
+                "id": "tp-both-newer", "name": "Both Groups Combined Plan", "status": "active",
+                "batch": batch, "group": "Both", "attempt": "Jan 2027",
+                "startDate": today_iso, "createdAt": "2026-11-28T09:00:00Z",
+            }},
+            upsert=True,
+        )
+        await db["daily_targets"].update_one(
+            {"_id": "dt-g1-d1"},
+            {"$set": {
+                "_id": "dt-g1-d1", "id": "dt-g1-d1", "active": True,
+                "attempt": "Jan 2027", "batch": batch, "group": "Group 1",
+                "planId": "tp-g1-only", "planDay": 1, "subject": "Advanced Accounting",
+                "startDate": today_iso, "endDate": today_iso,
+                "createdAt": "2026-11-20T08:00:00Z",
+                "tasks": [{"id": "g1-task-1", "label": "AS 2 Valuation of Inventory", "detail": "", "kind": "chapter"}],
+            }},
+            upsert=True,
+        )
+        for day_no in (1, 2):
+            await db["daily_targets"].update_one(
+                {"_id": f"dt-both-d{day_no}"},
+                {"$set": {
+                    "_id": f"dt-both-d{day_no}", "id": f"dt-both-d{day_no}", "active": True,
+                    "attempt": "Jan 2027", "batch": batch, "group": "Both",
+                    "planId": "tp-both-newer", "planDay": day_no, "subject": "Taxation",
+                    "startDate": today_iso, "endDate": today_iso,
+                    "createdAt": "2026-11-28T09:00:00Z",
+                    "tasks": [{"id": f"both-task-{day_no}", "label": f"Both Groups Day {day_no}", "detail": "", "kind": "chapter"}],
+                }},
+                upsert=True,
+            )
+
+    asyncio.run(seed_two_cohort_plans())
+
+    # 1. Plan-days endpoint: Group 1 student sees ONLY tp-g1-only (Day 1), never tp-both-newer!
+    res_g1 = client.get(
+        "/api/ai/target-plan-days?studentId=ISO-G1",
+        headers={"X-Student-Id": "ISO-G1", "X-Session-Password": PASSWORD},
+    )
+    assert res_g1.status_code == 200
+    g1_days = res_g1.json()["days"]
+    assert len(g1_days) == 1
+    assert g1_days[0]["planId"] == "tp-g1-only"
+    assert [t["id"] for t in g1_days[0]["tasks"]] == ["g1-task-1"]
+
+    # 2. Daily-target endpoint: Group 1 student gets ONLY g1-task-1
+    dt_g1 = client.get(
+        "/api/ai/daily-target?studentId=ISO-G1",
+        headers={"X-Student-Id": "ISO-G1", "X-Session-Password": PASSWORD},
+    )
+    assert dt_g1.status_code == 200
+    assert [t["id"] for t in dt_g1.json()["tasks"]] == ["g1-task-1"]
+
+    # 3. Both Groups student gets ONLY tp-both-newer
+    res_both = client.get(
+        "/api/ai/target-plan-days?studentId=ISO-BOTH",
+        headers={"X-Student-Id": "ISO-BOTH", "X-Session-Password": PASSWORD},
+    )
+    assert res_both.status_code == 200
+    assert all(d["planId"] == "tp-both-newer" for d in res_both.json()["days"])
+
+    # 4. Ticking Done on g1-task-1 keeps the target visible with done=True (never disappears!)
+    tick_res = client.post(
+        "/api/targets/complete",
+        headers={"X-Student-Id": "ISO-G1", "X-Session-Password": PASSWORD},
+        json={"studentId": "ISO-G1", "taskId": "g1-task-1", "date": today_iso, "done": True},
+    )
+    assert tick_res.status_code == 200
+
+    dt_after = client.get(
+        "/api/ai/daily-target?studentId=ISO-G1",
+        headers={"X-Student-Id": "ISO-G1", "X-Session-Password": PASSWORD},
+    )
+    assert dt_after.status_code == 200
+    assert dt_after.json()["tasks"][0]["done"] is True
+

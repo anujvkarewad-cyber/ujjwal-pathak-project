@@ -286,6 +286,68 @@ def _extract_answer_key_section(full_text: str) -> tuple[str, dict[int, dict[str
     return body_text, key_map
 
 
+_CASE_START_RE = re.compile(
+    r"(?im)(?:^|\n)\s*("
+    r"(?:Integrated\s+)?Case\s*(?:Scenario|Study)(?:\s*(?:No\.?)?\s*[\-\:\#]?\s*[IVXLCDM\d]+)?"
+    r"|(?:Read|Based\s+on)\s+the\s+following\s+(?:integrated\s+)?(?:case\s*)?(?:scenario|study|passage|facts|information)\b"
+    r"|Directions?\s*(?:for\s*)?(?:Q(?:uestion)?s?\.?\s*(?:Nos?\.?)?\s*)?\d{1,3}\s*(?:to|[\-\–\—])\s*\d{1,3}\b"
+    r")"
+)
+
+_STANDALONE_DIVIDER_RE = re.compile(
+    r"(?im)(?:^|\n)\s*(?:Part\s*[\-\:]?\s*[A-Z0-9]+\s*[\-\:]\s*)?(?:Standalone|Independent|Direct|Individual)\s+MCQs?\b.*$"
+)
+
+_CASE_Q_RANGE_RE = re.compile(
+    r"(?i)(?:answer\s+(?:the\s+following\s+)?|for\s+|refer(?:ring)?\s+to\s+)?"
+    r"(?:MCQ\s*(?:Nos?\.?)?|Q(?:uestion)?s?\s*(?:Nos?\.?)?)\s*\.?\s*(\d{1,3})"
+    r"\s*(?:to|[\-\–\—]|through)\s*"
+    r"(?:Q(?:uestion)?s?\s*(?:Nos?\.?)?\s*\.?\s*)?(\d{1,3})\b"
+)
+
+
+def _parse_case_block(raw_case_block: str, default_start_q: int) -> Optional[dict[str, Any]]:
+    """Extract {'caseTitle', 'caseStudy', 'startQ', 'endQ'} from a Case Scenario text block."""
+    txt = (raw_case_block or "").strip()
+    if len(txt) < 25:
+        return None
+    lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
+    if not lines:
+        return None
+
+    first_line = lines[0]
+    title_m = re.match(
+        r"(?i)^((?:Integrated\s+)?Case\s*(?:Scenario|Study)(?:\s*(?:No\.?)?\s*[\-\:\#]?\s*[IVXLCDM\d]+)?)\s*[\:\-\–\—]?\s*(.*)$",
+        first_line,
+    )
+    if title_m:
+        case_title = re.sub(r"\s+", " ", title_m.group(1)).strip()
+        rem_first = title_m.group(2).strip()
+        body_lines = ([rem_first] if rem_first else []) + lines[1:]
+        case_body = "\n".join(body_lines).strip() or txt
+    else:
+        case_title = "Case Scenario"
+        case_body = txt
+
+    start_q = default_start_q
+    end_q: Optional[int] = None
+    range_m = _CASE_Q_RANGE_RE.search(txt)
+    if range_m:
+        q1, q2 = int(range_m.group(1)), int(range_m.group(2))
+        if 1 <= q1 <= q2 <= 300 and (q2 - q1) <= 25:
+            start_q, end_q = q1, q2
+
+    if len(case_body) < 20:
+        return None
+
+    return {
+        "caseTitle": case_title[:200],
+        "caseStudy": case_body[:12000],
+        "startQ": start_q,
+        "endQ": end_q if end_q is not None else (start_q + 4),
+    }
+
+
 def parse_mcqs_from_text(
     raw_text: str,
     default_marks: int = 1,
@@ -303,6 +365,7 @@ def parse_mcqs_from_text(
     )
     raw_blocks = q_split_re.split(body_text)
     questions: list[dict[str, Any]] = []
+    active_case: Optional[dict[str, Any]] = None
 
     for block in raw_blocks:
         block = block.strip()
@@ -314,6 +377,12 @@ def parse_mcqs_from_text(
             re.DOTALL | re.IGNORECASE,
         )
         if not header_m:
+            # Preamble before Q1: detect shared Case Scenario / Case Study block
+            case_m = _CASE_START_RE.search(block)
+            if case_m:
+                parsed_case = _parse_case_block(block[case_m.start() :], default_start_q=1)
+                if parsed_case:
+                    active_case = parsed_case
             continue
         qnum = int(header_m.group(1) or header_m.group(2) or header_m.group(3))
         content = header_m.group(4).strip()
@@ -385,6 +454,19 @@ def parse_mcqs_from_text(
         if not prompt_text:
             continue
 
+        # Snapshot current active case study for THIS question before checking if a NEW
+        # Case Scenario for subsequent questions trails after this question's last option.
+        q_case_title = ""
+        q_case_study = ""
+        if active_case and active_case["startQ"] <= qnum <= active_case["endQ"]:
+            q_case_title = active_case["caseTitle"]
+            q_case_study = active_case["caseStudy"]
+        elif active_case and qnum > active_case["endQ"]:
+            active_case = None
+
+        next_case_from_tail: Optional[dict[str, Any]] = None
+        clear_case_after_this = False
+
         options: list[dict[str, str]] = []
         for idx, om in enumerate(selected_matches):
             letter = (om.group(1) or om.group(2) or om.group(3) or "").upper()
@@ -395,11 +477,28 @@ def parse_mcqs_from_text(
                 else len(content)
             )
             opt_text = content[start_pos:end_pos].strip()
+            # On the final option, strip any trailing Case Scenario / Standalone MCQs section header
+            # that introduces subsequent questions so Option D stays clean.
+            if idx + 1 == len(selected_matches):
+                case_tail_m = _CASE_START_RE.search(opt_text)
+                if case_tail_m:
+                    tail_block = opt_text[case_tail_m.start() :].strip()
+                    opt_text = opt_text[: case_tail_m.start()].strip()
+                    next_case_from_tail = _parse_case_block(tail_block, default_start_q=qnum + 1)
+                div_m = _STANDALONE_DIVIDER_RE.search(opt_text)
+                if div_m:
+                    opt_text = opt_text[: div_m.start()].strip()
+                    clear_case_after_this = True
             # Check if an asterisk or "[Correct]" marks the option directly
             if opt_text.endswith("*") and not inline_ans:
                 inline_ans = letter
                 opt_text = opt_text[:-1].strip()
             options.append({"id": letter, "text": opt_text})
+
+        if clear_case_after_this:
+            active_case = None
+        if next_case_from_tail:
+            active_case = next_case_from_tail
 
         key_entry = key_map.get(qnum) or {}
         final_ans = inline_ans or key_entry.get("answer") or ""
@@ -409,6 +508,8 @@ def parse_mcqs_from_text(
             {
                 "id": f"Q{len(questions) + 1}",
                 "number": qnum,
+                "caseTitle": q_case_title,
+                "caseStudy": q_case_study,
                 "prompt": prompt_text,
                 "options": options,
                 "correctOptionId": final_ans if final_ans in VALID_LETTERS else "",
@@ -433,6 +534,12 @@ def _normalize_ai_questions(
         prompt = _clean_text(str(item.get("prompt") or item.get("question") or ""))
         if not prompt:
             continue
+        case_title = _clean_text(str(item.get("caseTitle") or "")).strip()[:200]
+        case_study = _clean_text(
+            str(item.get("caseStudy") or item.get("caseScenario") or item.get("passage") or "")
+        ).strip()[:12000]
+        if case_study and not case_title:
+            case_title = "Case Scenario"
         raw_opts = item.get("options") or []
         options: list[dict[str, str]] = []
         if isinstance(raw_opts, dict):
@@ -473,6 +580,8 @@ def _normalize_ai_questions(
             {
                 "id": f"Q{len(out) + 1}",
                 "number": qnum,
+                "caseTitle": case_title,
+                "caseStudy": case_study,
                 "prompt": prompt,
                 "options": options,
                 "correctOptionId": ans if ans in VALID_LETTERS else "",
@@ -520,7 +629,9 @@ async def parse_mcqs_with_ai(
         "You extract CA Intermediate Daily MCQ questions and their official answers from PDF text. "
         "Return strict JSON with top-level key \"questions\" (an array). Each item MUST have:\n"
         "- \"number\": integer question number\n"
-        "- \"prompt\": exact question text (include any short case stem that belongs to the question)\n"
+        "- \"caseTitle\": title of any shared Case Scenario / Case Study (e.g. \"Case Scenario 1\"), else \"\"\n"
+        "- \"caseStudy\": full shared Case Scenario / Case Study passage text if this question is based on a case study above it, else \"\"\n"
+        "- \"prompt\": exact individual question text\n"
         "- \"options\": array of 4 objects [{\"id\":\"A\",\"text\":\"...\"},{\"id\":\"B\",\"text\":\"...\"},{\"id\":\"C\",\"text\":\"...\"},{\"id\":\"D\",\"text\":\"...\"}]\n"
         "- \"correctOptionId\": \"A\", \"B\", \"C\", or \"D\" from the PDF's answer key/solution (or \"\" only if genuinely absent)\n"
         "- \"explanation\": brief explanation/reason from the PDF if present, else \"\"\n"
@@ -1421,6 +1532,9 @@ async def extract_daily_mcqs(
                     aq["correctOptionId"] = rq["correctOptionId"]
                 if not aq.get("explanation") and rq.get("explanation"):
                     aq["explanation"] = rq["explanation"]
+                if not aq.get("caseStudy") and rq.get("caseStudy"):
+                    aq["caseStudy"] = rq["caseStudy"]
+                    aq["caseTitle"] = rq.get("caseTitle") or "Case Scenario"
         if len(ai_questions) >= len(regex_questions) or not regex_questions:
             final_questions = ai_questions
             method = "ai+deterministic" if regex_questions else "ai"
@@ -1434,6 +1548,9 @@ async def extract_daily_mcqs(
                         rq["correctOptionId"] = aq["correctOptionId"]
                     if not rq.get("explanation") and aq.get("explanation"):
                         rq["explanation"] = aq["explanation"]
+                    if not rq.get("caseStudy") and aq.get("caseStudy"):
+                        rq["caseStudy"] = aq["caseStudy"]
+                        rq["caseTitle"] = aq.get("caseTitle") or "Case Scenario"
             final_questions = regex_questions
             method = "deterministic+ai"
 

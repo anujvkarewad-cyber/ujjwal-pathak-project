@@ -141,6 +141,7 @@ async def ensure_indexes():
     await db[LIVE_QUIZZES].create_index("quizId", unique=True)
     await db[LIVE_QUIZZES].create_index([("status", 1), ("windowStartEpoch", -1)])
     await db[LIVE_QUIZ_ATTEMPTS].create_index([("quizId", 1), ("studentId", 1)], unique=True)
+    await db[LIVE_QUIZ_ATTEMPTS].create_index([("quizId", 1), ("isTestStudent", 1)])
     await db[LIVE_QUIZ_ATTEMPTS].create_index(
         [("quizId", 1), ("status", 1), ("score", -1), ("timeSeconds", 1)]
     )

@@ -75,6 +75,16 @@ _VERIFIED_TTL_SEC = 900.0  # 15 min
 _PAPER_CACHE: dict[str, tuple[str, dict[str, Any]]] = {}
 _JOIN_COUNT_CACHE: dict[str, tuple[float, int]] = {}
 _LEADERBOARD_CACHE: dict[tuple[str, bool], tuple[float, list[dict[str, Any]]]] = {}
+_SETTINGS_CACHE: dict[int, tuple[float, dict[str, Any]]] = {}
+_QUIZ_DOC_CACHE: dict[tuple[int, str], tuple[float, dict[str, Any]]] = {}
+_ACCOUNT_TOKEN_CACHE: dict[tuple[int, str, str], tuple[float, dict[str, Any]]] = {}
+
+
+def invalidate_attempt_caches(quiz_id: str) -> None:
+    """Clear only participant/leaderboard counters (keeps static paper & quiz doc hot)."""
+    _JOIN_COUNT_CACHE.pop(quiz_id, None)
+    _LEADERBOARD_CACHE.pop((quiz_id, False), None)
+    _LEADERBOARD_CACHE.pop((quiz_id, True), None)
 
 
 def invalidate_live_quiz_caches(quiz_id: Optional[str] = None) -> None:
@@ -84,11 +94,16 @@ def invalidate_live_quiz_caches(quiz_id: Optional[str] = None) -> None:
         _PAPER_CACHE.clear()
         _JOIN_COUNT_CACHE.clear()
         _LEADERBOARD_CACHE.clear()
+        _SETTINGS_CACHE.clear()
+        _QUIZ_DOC_CACHE.clear()
+        _ACCOUNT_TOKEN_CACHE.clear()
     else:
         _PAPER_CACHE.pop(quiz_id, None)
         _JOIN_COUNT_CACHE.pop(quiz_id, None)
         _LEADERBOARD_CACHE.pop((quiz_id, False), None)
         _LEADERBOARD_CACHE.pop((quiz_id, True), None)
+        for k in [k for k in _QUIZ_DOC_CACHE if k[1] == quiz_id]:
+            _QUIZ_DOC_CACHE.pop(k, None)
 
 
 def _now_ms() -> int:
@@ -163,13 +178,19 @@ def _quiz_applies_to_student_group(quiz: dict[str, Any], student_group: Any, is_
 
 
 async def _get_settings(db) -> dict[str, Any]:
+    now_mono = time.monotonic()
+    hit = _SETTINGS_CACHE.get(id(db))
+    if hit and hit[0] > now_mono:
+        return hit[1]
     doc = await db[LIVE_QUIZ_SETTINGS].find_one({"_id": "global"})
     if not doc:
-        return {
+        res = {
             "rolloutMode": "ump0000_only",
             "testStudentIds": ["UMP0000"],
             "defaultMaxParticipants": DEFAULT_MAX_PARTICIPANTS,
         }
+        _SETTINGS_CACHE[id(db)] = (now_mono + 1.5, res)
+        return res
     test_ids = [
         str(x).strip().upper()
         for x in (doc.get("testStudentIds") or ["UMP0000"])
@@ -182,12 +203,32 @@ async def _get_settings(db) -> dict[str, Any]:
         mode = "ump0000_only"
     max_p = int(doc.get("defaultMaxParticipants") or DEFAULT_MAX_PARTICIPANTS)
     max_p = max(1, min(MAX_ALLOWED_PARTICIPANTS, max_p))
-    return {
+    res = {
         "rolloutMode": mode,
         "testStudentIds": test_ids,
         "defaultMaxParticipants": max_p,
         "updatedAt": doc.get("updatedAt") or "",
     }
+    _SETTINGS_CACHE[id(db)] = (now_mono + 1.5, res)
+    return res
+
+
+async def _get_quiz_cached(db, quiz_id: str) -> Optional[dict[str, Any]]:
+    hdr = await db[LIVE_QUIZZES].find_one({"quizId": quiz_id}, {"_id": 0, "questions": 0})
+    if not hdr:
+        return None
+    ver = str(hdr.get("updatedAt") or "")
+    key = (id(db), quiz_id)
+    hit = _QUIZ_DOC_CACHE.get(key)
+    if hit and hit[0] == ver:
+        merged = dict(hdr)
+        merged["questions"] = hit[1]
+        return merged
+    full_doc = await db[LIVE_QUIZZES].find_one({"quizId": quiz_id}, {"_id": 0})
+    if not full_doc:
+        return None
+    _QUIZ_DOC_CACHE[key] = (str(full_doc.get("updatedAt") or ""), full_doc.get("questions") or [])
+    return full_doc
 
 
 def _is_test_student(student_id: str, account: dict[str, Any], cfg: dict[str, Any]) -> bool:
@@ -244,11 +285,42 @@ async def _authenticate_live_quiz_student(
             claims = jwt.decode(raw_tok, settings.jwt_secret, algorithms=["HS256"])
             if claims.get("scope") == "live_quiz_student":
                 sid = normalize_student_id(claims.get("sub") or "")
-                if sid:
-                    account = await db[STUDENT_ACCOUNTS].find_one({"studentId": sid})
-                    if account and _cred_stamp(sid, account) == claims.get("cst"):
+                cst = str(claims.get("cst") or "")
+                if sid and cst:
+                    acc_cache_key = (id(db), sid, cst)
+                    now_mono = time.monotonic()
+                    cached_acc = _ACCOUNT_TOKEN_CACHE.get(acc_cache_key)
+                    if cached_acc and cached_acc[0] > now_mono:
+                        account = cached_acc[1]
+                    else:
+                        account = await db[STUDENT_ACCOUNTS].find_one(
+                            {"studentId": sid},
+                            {
+                                "_id": 0,
+                                "studentId": 1,
+                                "studentName": 1,
+                                "passwordHash": 1,
+                                "password": 1,
+                                "group": 1,
+                                "batch": 1,
+                                "attempt": 1,
+                                "status": 1,
+                                "removedAt": 1,
+                                "accessEnabled": 1,
+                                "master": 1,
+                            },
+                        )
+                        if account and _cred_stamp(sid, account) == cst:
+                            if len(_ACCOUNT_TOKEN_CACHE) > 2048:
+                                _ACCOUNT_TOKEN_CACHE.clear()
+                            _ACCOUNT_TOKEN_CACHE[acc_cache_key] = (now_mono + 2.0, account)
+                        else:
+                            account = None
+                    if account:
                         _enforce_account_active(account)
                         return sid, account, raw_tok
+        except HTTPException:
+            raise
         except Exception:
             # Fall through to password check if provided
             pass
@@ -314,11 +386,14 @@ class QuizOptionModel(BaseModel):
 class QuizQuestionModel(BaseModel):
     model_config = ConfigDict(extra="ignore")
     id: Optional[str] = Field(default=None, max_length=32)
+    caseTitle: str = Field(default="", max_length=300)
+    caseStudy: str = Field(default="", max_length=15000)
     prompt: str = Field(min_length=1, max_length=6000)
     options: list[QuizOptionModel] = Field(min_length=2, max_length=6)
     correctOptionId: str = Field(default="", max_length=4)
     explanation: str = Field(default="", max_length=3000)
     marks: int = Field(default=1, ge=1, le=20)
+    timeSeconds: Optional[int] = Field(default=None, ge=0, le=1800)
 
 
 class ParsePdfJsonBody(BaseModel):
@@ -349,6 +424,7 @@ class CreateLiveQuizBody(BaseModel):
     windowStart: str = Field(min_length=8, max_length=48)
     windowEnd: Optional[str] = Field(default=None, max_length=48)
     durationMinutes: int = Field(default=30, ge=1, le=240)
+    questionTimeSeconds: int = Field(default=0, ge=0, le=1800)
     maxParticipants: int = Field(default=DEFAULT_MAX_PARTICIPANTS, ge=1, le=MAX_ALLOWED_PARTICIPANTS)
     visibility: Literal["follow_global", "ump0000_only", "all"] = "follow_global"
     status: Literal["draft", "published"] = "draft"
@@ -365,6 +441,7 @@ class PatchLiveQuizBody(BaseModel):
     windowStart: Optional[str] = Field(default=None, max_length=48)
     windowEnd: Optional[str] = Field(default=None, max_length=48)
     durationMinutes: Optional[int] = Field(default=None, ge=1, le=240)
+    questionTimeSeconds: Optional[int] = Field(default=None, ge=0, le=1800)
     maxParticipants: Optional[int] = Field(default=None, ge=1, le=MAX_ALLOWED_PARTICIPANTS)
     visibility: Optional[Literal["follow_global", "ump0000_only", "all"]] = None
     questions: Optional[list[QuizQuestionModel]] = Field(default=None, min_length=1, max_length=150)
@@ -433,16 +510,23 @@ def _sanitize_questions_for_save(
             )
         marks = max(1, min(20, int(q.marks or 1)))
         total_marks += marks
-        cleaned.append(
-            {
-                "id": f"Q{idx}",
-                "prompt": prompt,
-                "options": opts,
-                "correctOptionId": ans if ans in valid_opt_ids else "",
-                "explanation": (q.explanation or "").strip(),
-                "marks": marks,
-            }
-        )
+        case_study = (q.caseStudy or "").strip()
+        case_title = (q.caseTitle or "").strip()
+        if case_study and not case_title:
+            case_title = "Case Scenario"
+        q_doc: dict[str, Any] = {
+            "id": f"Q{idx}",
+            "caseTitle": case_title if case_study else "",
+            "caseStudy": case_study,
+            "prompt": prompt,
+            "options": opts,
+            "correctOptionId": ans if ans in valid_opt_ids else "",
+            "explanation": (q.explanation or "").strip(),
+            "marks": marks,
+        }
+        if q.timeSeconds is not None and int(q.timeSeconds) > 0:
+            q_doc["timeSeconds"] = min(1800, int(q.timeSeconds))
+        cleaned.append(q_doc)
     return cleaned, total_marks
 
 
@@ -473,6 +557,7 @@ def _sanitized_student_paper(quiz: dict[str, Any]) -> dict[str, Any]:
     cached = _PAPER_CACHE.get(qid)
     if cached and cached[0] == ver:
         return cached[1]
+    quiz_q_sec = max(0, int(quiz.get("questionTimeSeconds") or 0))
     paper = {
         "testId": qid,
         "quizId": qid,
@@ -484,12 +569,16 @@ def _sanitized_student_paper(quiz: dict[str, Any]) -> dict[str, Any]:
         "windowStartEpoch": int(quiz["windowStartEpoch"]),
         "windowEndEpoch": int(quiz["windowEndEpoch"]),
         "durationMinutes": int(quiz.get("durationMinutes") or 30),
+        "questionTimeSeconds": quiz_q_sec,
         "totalMarks": int(quiz.get("totalMarks") or len(quiz.get("questions") or [])),
         "questions": [
             {
                 "id": q["id"],
+                "caseTitle": q.get("caseTitle") or "",
+                "caseStudy": q.get("caseStudy") or "",
                 "prompt": q["prompt"],
                 "marks": int(q.get("marks") or 1),
+                "timeSeconds": int(q.get("timeSeconds") or quiz_q_sec or 0),
                 "options": [{"id": o["id"], "text": o["text"]} for o in (q.get("options") or [])],
             }
             for q in (quiz.get("questions") or [])
@@ -642,6 +731,7 @@ async def mentor_update_settings(body: PatchSettingsBody, _mentor=Depends(requir
         {"$set": merged},
         upsert=True,
     )
+    _SETTINGS_CACHE.clear()
     return {"ok": True, "settings": await _get_settings(db)}
 
 
@@ -843,7 +933,17 @@ async def mentor_create_quiz(body: CreateLiveQuizBody, mentor=Depends(require_me
     db = get_db()
     group = _normalize_group(body.group)
     start_ms = _parse_iso_to_epoch_ms(body.windowStart)
+    require_keys = body.status == "published"
+    questions, total_marks = _sanitize_questions_for_save(body.questions, require_keys=require_keys)
+
+    q_timer_sec = max(0, int(body.questionTimeSeconds or 0))
     dur_min = int(body.durationMinutes)
+    if q_timer_sec > 0 or any(int(q.get("timeSeconds") or 0) > 0 for q in questions):
+        total_q_sec = sum(int(q.get("timeSeconds") or q_timer_sec or 60) for q in questions)
+        min_needed_dur = max(1, (total_q_sec + 59) // 60)
+        if dur_min < min_needed_dur:
+            dur_min = min(240, min_needed_dur)
+
     end_ms = (
         _parse_iso_to_epoch_ms(body.windowEnd)
         if body.windowEnd and body.windowEnd.strip()
@@ -851,9 +951,6 @@ async def mentor_create_quiz(body: CreateLiveQuizBody, mentor=Depends(require_me
     )
     if end_ms <= start_ms:
         end_ms = start_ms + dur_min * 60_000
-
-    require_keys = body.status == "published"
-    questions, total_marks = _sanitize_questions_for_save(body.questions, require_keys=require_keys)
 
     now_iso = _now_iso()
     quiz_id = f"LQ-{datetime.fromtimestamp(start_ms / 1000, tz=IST).strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
@@ -868,6 +965,7 @@ async def mentor_create_quiz(body: CreateLiveQuizBody, mentor=Depends(require_me
         "windowStartEpoch": start_ms,
         "windowEndEpoch": end_ms,
         "durationMinutes": dur_min,
+        "questionTimeSeconds": q_timer_sec,
         "maxParticipants": int(body.maxParticipants or DEFAULT_MAX_PARTICIPANTS),
         "visibility": body.visibility,
         "status": body.status,
@@ -908,6 +1006,25 @@ async def mentor_patch_quiz(
     if body.visibility is not None:
         updates["visibility"] = body.visibility
 
+    eff_questions = existing.get("questions") or []
+    if body.questions is not None:
+        require_keys = existing.get("status") == "published"
+        questions, total_marks = _sanitize_questions_for_save(
+            body.questions, require_keys=require_keys
+        )
+        updates["questions"] = questions
+        updates["questionCount"] = len(questions)
+        updates["totalMarks"] = total_marks
+        eff_questions = questions
+
+    q_timer_sec = (
+        max(0, int(body.questionTimeSeconds))
+        if body.questionTimeSeconds is not None
+        else max(0, int(existing.get("questionTimeSeconds") or 0))
+    )
+    if body.questionTimeSeconds is not None:
+        updates["questionTimeSeconds"] = q_timer_sec
+
     start_ms = (
         _parse_iso_to_epoch_ms(body.windowStart)
         if body.windowStart is not None
@@ -918,9 +1035,20 @@ async def mentor_patch_quiz(
         if body.durationMinutes is not None
         else int(existing.get("durationMinutes") or 30)
     )
+    if q_timer_sec > 0 or any(int(q.get("timeSeconds") or 0) > 0 for q in eff_questions):
+        total_q_sec = sum(int(q.get("timeSeconds") or q_timer_sec or 60) for q in eff_questions)
+        min_needed_dur = max(1, (total_q_sec + 59) // 60)
+        if dur_min < min_needed_dur:
+            dur_min = min(240, min_needed_dur)
+
     if body.windowEnd is not None and body.windowEnd.strip():
         end_ms = _parse_iso_to_epoch_ms(body.windowEnd)
-    elif body.windowStart is not None or body.durationMinutes is not None:
+    elif (
+        body.windowStart is not None
+        or body.durationMinutes is not None
+        or body.questionTimeSeconds is not None
+        or body.questions is not None
+    ):
         end_ms = start_ms + dur_min * 60_000
     else:
         end_ms = int(existing["windowEndEpoch"])
@@ -932,15 +1060,6 @@ async def mentor_patch_quiz(
     updates["windowStartEpoch"] = start_ms
     updates["windowEndEpoch"] = end_ms
     updates["durationMinutes"] = dur_min
-
-    if body.questions is not None:
-        require_keys = existing.get("status") == "published"
-        questions, total_marks = _sanitize_questions_for_save(
-            body.questions, require_keys=require_keys
-        )
-        updates["questions"] = questions
-        updates["questionCount"] = len(questions)
-        updates["totalMarks"] = total_marks
 
     await db[LIVE_QUIZZES].update_one({"quizId": quizId}, {"$set": updates})
     invalidate_live_quiz_caches(quizId)
@@ -1242,6 +1361,7 @@ async def student_list_quizzes(
             "windowStartEpoch": int(q["windowStartEpoch"]),
             "windowEndEpoch": int(q["windowEndEpoch"]),
             "durationMinutes": int(q.get("durationMinutes") or 30),
+            "questionTimeSeconds": max(0, int(q.get("questionTimeSeconds") or 0)),
             "questionCount": int(q.get("questionCount") or 0),
             "totalMarks": int(q.get("totalMarks") or q.get("questionCount") or 0),
             "maxParticipants": int(q.get("maxParticipants") or DEFAULT_MAX_PARTICIPANTS),
@@ -1332,7 +1452,8 @@ async def _ensure_attempt_seat(
         existing = await db[LIVE_QUIZ_ATTEMPTS].find_one({"quizId": qid, "studentId": sid}, {"_id": 0})
         if existing:
             return existing
-    _JOIN_COUNT_CACHE.pop(qid, None)
+    if not is_tester:
+        _JOIN_COUNT_CACHE[qid] = (time.monotonic() + 2.0, int(current_real) + 1)
     return doc
 
 
@@ -1344,7 +1465,7 @@ async def student_join_lobby(request: Request, body: StudentQuizRequest):
     db = get_db()
     now_ms = _now_ms()
     cfg = await _get_settings(db)
-    quiz = await db[LIVE_QUIZZES].find_one({"quizId": body.testId}, {"_id": 0, "questions": 0})
+    quiz = await _get_quiz_cached(db, body.testId)
     if not quiz:
         raise HTTPException(status_code=404, detail="Live Quiz not found.")
 
@@ -1361,7 +1482,7 @@ async def student_join_lobby(request: Request, body: StudentQuizRequest):
 
     is_tester = _is_test_student(sid, account, cfg)
     att = await _ensure_attempt_seat(db, quiz, sid, account, is_tester, now_ms, mark_started=False)
-    join_cnt = await _cached_join_count(db, quiz["quizId"], force=True)
+    join_cnt = await _cached_join_count(db, quiz["quizId"], force=False)
 
     return {
         "ok": True,
@@ -1375,6 +1496,7 @@ async def student_join_lobby(request: Request, body: StudentQuizRequest):
         "windowStart": quiz["windowStart"],
         "windowEnd": quiz["windowEnd"],
         "durationMinutes": int(quiz.get("durationMinutes") or 30),
+        "questionTimeSeconds": max(0, int(quiz.get("questionTimeSeconds") or 0)),
     }
 
 
@@ -1386,7 +1508,7 @@ async def student_fetch_paper(request: Request, body: StudentQuizRequest):
     db = get_db()
     now_ms = _now_ms()
     cfg = await _get_settings(db)
-    quiz = await db[LIVE_QUIZZES].find_one({"quizId": body.testId}, {"_id": 0})
+    quiz = await _get_quiz_cached(db, body.testId)
     if not quiz:
         raise HTTPException(status_code=404, detail="Live Quiz not found.")
 
@@ -1420,7 +1542,7 @@ async def student_submit_quiz(request: Request, body: StudentSubmitRequest):
     db = get_db()
     now_ms = _now_ms()
     cfg = await _get_settings(db)
-    quiz = await db[LIVE_QUIZZES].find_one({"quizId": body.testId}, {"_id": 0})
+    quiz = await _get_quiz_cached(db, body.testId)
     if not quiz:
         raise HTTPException(status_code=404, detail="Live Quiz not found.")
 
@@ -1496,12 +1618,12 @@ async def student_submit_quiz(request: Request, body: StudentSubmitRequest):
             }
         },
     )
-    invalidate_live_quiz_caches(quiz["quizId"])
+    invalidate_attempt_caches(quiz["quizId"])
 
-    # Mirror into analytics / MCQ scores for real students (never pollute with UMP0000 dry runs)
+    # Mirror into analytics / MCQ scores for real students concurrently (never pollute with UMP0000 dry runs)
     if not is_tester:
-        try:
-            await db[ANALYTICS_TEST_HISTORY].update_one(
+        await asyncio.gather(
+            db[ANALYTICS_TEST_HISTORY].update_one(
                 {"studentId": sid, "testId": quiz["quizId"]},
                 {
                     "$set": {
@@ -1520,8 +1642,8 @@ async def student_submit_quiz(request: Request, body: StudentSubmitRequest):
                     }
                 },
                 upsert=True,
-            )
-            await db[STUDENT_MCQ_ATTEMPTS].update_one(
+            ),
+            db[STUDENT_MCQ_ATTEMPTS].update_one(
                 {"studentId": sid, "kind": "live-quiz", "attemptId": quiz["quizId"]},
                 {
                     "$set": {
@@ -1537,9 +1659,9 @@ async def student_submit_quiz(request: Request, body: StudentSubmitRequest):
                     }
                 },
                 upsert=True,
-            )
-        except Exception:
-            pass
+            ),
+            return_exceptions=True,
+        )
 
     return {
         "ok": True,
@@ -1562,7 +1684,7 @@ async def student_quiz_result(request: Request, body: StudentQuizRequest):
     )
     db = get_db()
     cfg = await _get_settings(db)
-    quiz = await db[LIVE_QUIZZES].find_one({"quizId": body.testId}, {"_id": 0, "questions": 0})
+    quiz = await _get_quiz_cached(db, body.testId)
     if not quiz:
         raise HTTPException(status_code=404, detail="Live Quiz not found.")
 
@@ -1622,7 +1744,7 @@ async def student_quiz_review(request: Request, body: StudentQuizRequest):
     )
     db = get_db()
     now_ms = _now_ms()
-    quiz = await db[LIVE_QUIZZES].find_one({"quizId": body.testId}, {"_id": 0})
+    quiz = await _get_quiz_cached(db, body.testId)
     if not quiz:
         raise HTTPException(status_code=404, detail="Live Quiz not found.")
 
@@ -1646,6 +1768,8 @@ async def student_quiz_review(request: Request, body: StudentQuizRequest):
         questions_out.append(
             {
                 "id": qid,
+                "caseTitle": q.get("caseTitle") or "",
+                "caseStudy": q.get("caseStudy") or "",
                 "prompt": q["prompt"],
                 "marks": int(q.get("marks") or 1),
                 "options": [{"id": o["id"], "text": o["text"]} for o in (q.get("options") or [])],
