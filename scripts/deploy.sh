@@ -66,36 +66,48 @@ revision_digest() {
 build_and_deploy() {
   local kind="$1" ctx="$2" tag="${REPO}:${1}-${TAG_SUFFIX}"
   local revision_suffix="${kind}-${TAG_SUFFIX}-${GITHUB_RUN_ID:-local}"
+  local built_locally=0
   echo "== building $kind from $ctx"
-  # The project uses a user-specified Cloud Build service account. The implicit
-  # config created by `gcloud builds submit --tag` does not set logging, so
-  # Cloud Build rejects it before the build starts. Use an explicit config with
-  # CLOUD_LOGGING_ONLY, which satisfies the service-account logging requirement
-  # without needing a logs bucket or broader bucket permissions.
-  python3 - "$ctx/cloudbuild.json" "$tag" <<'PY'
+  if command -v docker >/dev/null 2>&1 && gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet; then
+    echo "== building $kind via runner Docker + Artifact Registry push"
+    if DOCKER_BUILDKIT=1 docker build --progress=plain -t "$tag" "$ctx" && docker push "$tag"; then
+      built_locally=1
+    else
+      echo "== runner docker build/push failed — falling back to Cloud Build (with Cloud Logging)"
+    fi
+  fi
+
+  if [[ "$built_locally" == "0" ]]; then
+    # The project uses a user-specified Cloud Build service account. The implicit
+    # config created by `gcloud builds submit --tag` does not set logging, so
+    # Cloud Build rejects it before the build starts. Use an explicit config with
+    # CLOUD_LOGGING_ONLY, which satisfies the service-account logging requirement
+    # without needing a logs bucket or broader bucket permissions.
+    python3 - "$ctx/cloudbuild.json" "$tag" <<'PY'
 import json
 import sys
 from pathlib import Path
 
 config_path, image = sys.argv[1:]
 config = {
-    "steps": [{"name": "gcr.io/cloud-builders/docker", "args": ["build", "-t", image, "."]}],
+    "steps": [{"name": "gcr.io/cloud-builders/docker", "args": ["build", "--progress=plain", "-t", image, "."]}],
     "images": [image],
     "options": {"logging": "CLOUD_LOGGING_ONLY"},
 }
 Path(config_path).write_text(json.dumps(config, indent=2) + chr(10))
 PY
-  (
-    cd "$ctx"
-    gcloud builds submit --config=cloudbuild.json --project="$PROJECT" \
-      --region="$REGION" --timeout=30m --quiet \
-    || {
-      echo "== retrying $kind Cloud Build once after transient build failure"
-      sleep 5
-      gcloud builds submit --config=cloudbuild.json --project="$PROJECT" \
-        --region="$REGION" --timeout=30m --quiet
-    }
-  )
+    (
+      cd "$ctx"
+      gcloud beta builds submit --config=cloudbuild.json --project="$PROJECT" \
+        --region="$REGION" --timeout=30m --quiet \
+      || {
+        echo "== retrying $kind Cloud Build once after transient build failure"
+        sleep 5
+        gcloud beta builds submit --config=cloudbuild.json --project="$PROJECT" \
+          --region="$REGION" --timeout=30m --quiet
+      }
+    )
+  fi
   echo "== creating $kind revision without production traffic: $tag"
   # This is essential: without --no-traffic, a service update can immediately
   # move traffic to the new revision before the pre-deploy checks finish.
