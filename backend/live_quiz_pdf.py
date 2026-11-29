@@ -64,6 +64,99 @@ def _extract_json_dict(raw_content: str) -> Optional[dict[str, Any]]:
     return None
 
 
+def _normalize_pdf_glyphs(raw: str) -> str:
+    """Restore subset-font minus signs encoded as NUL bytes and normalize bullet glyphs."""
+    if not raw:
+        return ""
+    txt = raw.replace("\r\n", "\n").replace("\r", "\n")
+    txt = txt.replace("\u00a0", " ")
+    for b_ch in ("\uf0b7", "\uf0a7", "\u2022", "\u25cf", "\u25aa", "\u2023", "\u00b7"):
+        txt = txt.replace(b_ch, "•")
+    if "\x00" in txt:
+        # Subset fonts in coaching PDFs often encode Unicode minus '−' (U+2212) as '\x00'
+        txt = re.sub(r"(?<=\S)[ \t]*\x00[ \t]*(?=\S)", " − ", txt)
+        txt = re.sub(r"(?:^|(?<=[\(\[\s]))\x00(?=\d)", "−", txt)
+        txt = txt.replace("\x00", " ")
+    return txt
+
+
+_EDGE_Q_START_RE = re.compile(
+    r"^(?:(?:Q(?:uestion)?\.?|MCQ\.?|Ans(?:wer)?\.?|Sol(?:ution)?\.?)\s*(?:No\.?)?\s*[\.\-\–\—\:\#]?\s*\d{1,3}\b"
+    r"|(?:[MCPTI])\s*[\-\–\—\.]\s*\d{1,3}\b"
+    r"|\(\d{1,3}\)|\d{1,3}\s*[\.\)\:\-\–\—•\|]"
+    r"|\([ABCDabcd]\)|[ABCDabcd][\.\)]\s"
+    r"|(?:Answer\s*Key|Suggested\s*(?:Answers?|Explanations?)|Case\s*(?:Scenario|Study)|Solution|Answer|Explanation|Working|Particulars)\b)",
+    re.IGNORECASE,
+)
+_OPT_CELL_ONLY_RE = re.compile(
+    r"^(?:Option\s*|Ans(?:wer)?\s*[:\-]?\s*)?\(?[ABCDabcd]\)?$",
+    re.IGNORECASE,
+)
+_Q_CELL_ONLY_RE = re.compile(
+    r"^(?:(?:Q(?:uestion)?\.?|MCQ\.?)\s*(?:No\.?)?\s*[\.\-\–\—\:\#]?\s*|(?:[MCPTI])\s*[\-\–\—\.]\s*)?\d{1,3}$",
+    re.IGNORECASE,
+)
+
+
+def _strip_running_page_chrome(pages: list[str]) -> list[str]:
+    """Remove repeated running headers/footers and standalone edge page numbers across multi-page PDFs."""
+    if len(pages) < 2:
+        return pages
+
+    def _chrome_sig(line: str) -> str:
+        s = re.sub(r"\s+", " ", line.strip())
+        # Strip trailing/leading "| 2", "• 3", "- 4 -", "Page 2"
+        s = re.sub(r"(?:\s*[\|\•\-\–\—]\s*)?\b(?:page\s*)?\d{1,3}\s*$", "", s, flags=re.I).strip()
+        s = re.sub(r"^\d{1,3}\s*[\|\•\-\–\—]\s*", "", s).strip()
+        return s.lower()
+
+    sig_page_hits: dict[str, int] = {}
+    for pg in pages:
+        non_empty = [ln.strip() for ln in pg.splitlines() if ln.strip()]
+        edge_candidates = non_empty[:4] + (non_empty[-2:] if len(non_empty) > 4 else [])
+        seen_on_page: set[str] = set()
+        for ln in edge_candidates:
+            if _EDGE_Q_START_RE.match(ln):
+                continue
+            sig = _chrome_sig(ln)
+            if len(sig) >= 6 and re.search(r"[a-z]", sig):
+                seen_on_page.add(sig)
+        for sig in seen_on_page:
+            sig_page_hits[sig] = sig_page_hits.get(sig, 0) + 1
+
+    repeated_sigs = {sig for sig, cnt in sig_page_hits.items() if cnt >= 2}
+
+    cleaned_pages: list[str] = []
+    for pg in pages:
+        lines = pg.splitlines()
+        # Identify indices of first 5 and last 3 non-empty lines
+        non_empty_idx = [i for i, ln in enumerate(lines) if ln.strip()]
+        top_set = set(non_empty_idx[:5])
+        bot_set = set(non_empty_idx[-3:])
+        edge_set = top_set | bot_set
+
+        kept: list[str] = []
+        for idx_l, ln in enumerate(lines):
+            stripped = ln.strip()
+            if stripped and idx_l in edge_set:
+                if not _EDGE_Q_START_RE.match(stripped):
+                    sig = _chrome_sig(stripped)
+                    if sig in repeated_sigs:
+                        continue
+                # Bare 1-3 digit page number at page top/bottom (unless followed by an option cell "(B)")
+                if re.match(r"^\d{1,3}$", stripped):
+                    nxt_non_empty = ""
+                    for k in range(idx_l + 1, len(lines)):
+                        if lines[k].strip():
+                            nxt_non_empty = lines[k].strip()
+                            break
+                    if not _OPT_CELL_ONLY_RE.match(nxt_non_empty):
+                        continue
+            kept.append(ln)
+        cleaned_pages.append("\n".join(kept))
+    return cleaned_pages
+
+
 def extract_pdf_pages_text(pdf_bytes: bytes) -> tuple[list[str], list[str]]:
     """Extract per-page UTF-8 text from PDF bytes using PyMuPDF + pypdf (+ pikepdf repair fallback)."""
     warnings: list[str] = []
@@ -76,14 +169,14 @@ def extract_pdf_pages_text(pdf_bytes: bytes) -> tuple[list[str], list[str]]:
     def _strip_page_artifacts(page_txt: str) -> str:
         if not page_txt:
             return ""
-        txt = page_txt
+        txt = _normalize_pdf_glyphs(page_txt)
         # Strip standalone "Page X of Y" or zero-padded footer/header numbers (e.g. "01", "05") at page edges
         txt = re.sub(r"(?im)^\s*page\s*\d{1,3}(?:\s*(?:of|/)\s*\d{1,3})?\s*$", "", txt)
         txt = re.sub(r"^\s*0\d{1,2}\s*\n", "", txt)
         txt = re.sub(r"\n\s*0\d{1,2}\s*$", "", txt)
         # Unglue page numbers stuck onto trailing compact answer keys e.g. "12-C05" -> "12-C"
         txt = re.sub(
-            r"(?im)(\b\d{1,3}\s*[\-\–\—\.\)\:\=\|]\s*\(?[ABCDabcd]\)?)0?\d{1,2}([ \t]*)$",
+            r"(?im)(\b(?:[MCPTI]\s*[\-\.]\s*)?\d{1,3}\s*[\-\–\—\.\)\:\=\|•]\s*\(?[ABCDabcd]\)?)0?\d{1,2}([ \t]*)$",
             r"\1\2",
             txt,
         )
@@ -97,21 +190,33 @@ def extract_pdf_pages_text(pdf_bytes: bytes) -> tuple[list[str], list[str]]:
             for page in doc:
                 try:
                     base_txt = _strip_page_artifacts(page.get_text("text") or "")
-                    # Preserve multi-column / grid tables as explicit pipe-delimited rows when present
+                    # `page.get_text("text")` already extracts table cells in vertical reading order;
+                    # only synthesize paired tokens when a horizontal 2-row answer-key table has Q-IDs
+                    # across one row and option letters (A-D) across the row beneath it.
                     try:
                         tf = page.find_tables()
-                        table_lines: list[str] = []
+                        paired_key_lines: list[str] = []
                         for tbl in getattr(tf, "tables", []) or []:
-                            for row in tbl.extract() or []:
-                                cells = [
-                                    re.sub(r"\s+", " ", str(c or "")).strip()
-                                    for c in row
-                                    if c is not None and str(c).strip()
+                            rows = tbl.extract() or []
+                            for r_idx in range(len(rows) - 1):
+                                r_top = [
+                                    _normalize_pdf_glyphs(str(c or "")).strip()
+                                    for c in (rows[r_idx] or [])
                                 ]
-                                if len(cells) >= 2:
-                                    table_lines.append(" | ".join(cells))
-                        if table_lines:
-                            base_txt = base_txt + "\n" + "\n".join(table_lines)
+                                r_bot = [
+                                    _normalize_pdf_glyphs(str(c or "")).strip()
+                                    for c in (rows[r_idx + 1] or [])
+                                ]
+                                if len(r_top) >= 2 and len(r_top) == len(r_bot):
+                                    pairs = [
+                                        f"{q_c} | {a_c}"
+                                        for q_c, a_c in zip(r_top, r_bot)
+                                        if _Q_CELL_ONLY_RE.match(q_c) and _OPT_CELL_ONLY_RE.match(a_c)
+                                    ]
+                                    if len(pairs) >= 2:
+                                        paired_key_lines.extend(pairs)
+                        if paired_key_lines:
+                            base_txt = base_txt + "\n" + "\n".join(paired_key_lines)
                     except Exception:
                         pass
                     out.append(base_txt)
@@ -184,14 +289,18 @@ def extract_pdf_pages_text(pdf_bytes: bytes) -> tuple[list[str], list[str]]:
         except Exception:
             raise ValueError(f"Could not read PDF pages: {type(first_err).__name__}") from None
 
+    pages = _strip_running_page_chrome(pages)
     return pages, warnings
 
 
-def _clean_text(raw: str) -> str:
-    text = (raw or "").replace("\r\n", "\n").replace("\r", "\n")
-    text = text.replace("\u00a0", " ").replace("\uf0b7", "•")
-    # Collapse excessive blank lines while preserving paragraph structure
-    text = re.sub(r"[ \t]+", " ", text)
+def _clean_text(raw: str, preserve_column_gaps: bool = False) -> str:
+    text = _normalize_pdf_glyphs(raw or "")
+    # Collapse excessive blank lines while optionally preserving 2-space column gaps for 2x2 option grids
+    if preserve_column_gaps:
+        text = re.sub(r"\t+", "  ", text)
+        text = re.sub(r" {2,}", "  ", text)
+    else:
+        text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
@@ -211,76 +320,65 @@ def _normalize_letter(raw: Any) -> Optional[str]:
     return None
 
 
+_HAS_FOUR_OPTIONS_QUICK_RE = re.compile(
+    r"(?is)(?:^|\n|\s)(?:\([Aa]\)|\[[Aa]\]|[Aa][\.\)])\s*\S.+?"
+    r"(?:\([Bb]\)|\[[Bb]\]|[Bb][\.\)])\s*\S.+?"
+    r"(?:\([Cc]\)|\[[Cc]\]|[Cc][\.\)])\s*\S",
+)
+
+
 def _extract_answer_key_section(full_text: str) -> tuple[str, dict[int, dict[str, str]]]:
     """Split main question body from trailing Answer Key / Solutions section if present,
     and build {question_number: {'answer': 'B', 'explanation': '...'}}."""
     key_map: dict[int, dict[str, str]] = {}
     body_text = full_text
 
-    # Detect explicit trailing Answer Key / Answers / Solutions heading
+    # Detect explicit trailing Answer Key / Answers / Suggested Explanations / Solutions heading
     heading_re = re.compile(
-        r"(?im)^\s*(?:answer\s*key(?:\s*(?:&|and)\s*(?:solutions?|explanations?))?|answers?\s*(?:&|and)\s*(?:solutions?|explanations?)|answer\s*sheet|solutions?\s*(?:&|and)?\s*explanations?)\s*:?\s*$"
+        r"(?im)^\s*(?:"
+        r"answer\s*key(?:\s*(?:&|and|/)\s*(?:suggested\s*)?(?:solutions?|explanations?))?"
+        r"|suggested\s*(?:answers?|explanations?|solutions?)"
+        r"|answers?\s*(?:&|and|/)\s*(?:solutions?|explanations?)"
+        r"|answer\s*sheet"
+        r"|(?:detailed\s+)?solutions?\s*(?:&|and)?\s*explanations?"
+        r")\s*:?\s*$"
     )
     matches = list(heading_re.finditer(full_text))
     answer_section = ""
     if matches:
-        # Take the last major Answer Key heading that sits after at least one short question
-        split_match = matches[-1]
-        if split_match.start() > 25:
+        split_match = None
+        for hm in matches:
+            if hm.start() > 25 and not _HAS_FOUR_OPTIONS_QUICK_RE.search(full_text[hm.end() :]):
+                split_match = hm
+                break
+        if split_match is None and matches[-1].start() > 25:
+            split_match = matches[-1]
+        if split_match is not None:
             body_text = full_text[: split_match.start()].strip()
             answer_section = full_text[split_match.end() :].strip()
 
     scan_target = answer_section if answer_section else full_text
 
-    # Pattern 1: compact table entries like "1. (B)", "2) C", "Q3: (a)", "4 - D"
     if answer_section:
-        compact_re = re.compile(
-            r"(?i)(?:^|[\s,;|\n])(?:Q\.?\s*)?(\d{1,3})\s*(?:[\.\)\:\-\–\—]|ans(?:wer)?\s*[:\-]?)\s*\(?([ABCD])\)(?=$|[\s,;|.\n\-–—:])"
-        )
-        for m in compact_re.finditer(answer_section):
-            qnum = int(m.group(1))
-            ans = _normalize_letter(m.group(2))
-            if 1 <= qnum <= 200 and ans:
-                key_map.setdefault(qnum, {})["answer"] = ans
+        # Delegate to the full answer-key + bullet/vertical/series-code parser (without recursion on 4-opt MCQs)
+        sec_map, _ = parse_answer_key_with_order(answer_section, _skip_reprinted_mcqs=True)
+        for qnum, val in sec_map.items():
+            entry = key_map.setdefault(qnum, {})
+            if val.get("answer"):
+                entry["answer"] = val["answer"]
+            if val.get("explanation"):
+                entry["explanation"] = val["explanation"][:1200]
 
-        # Also match without parens: "1. B", "2. C", "Q.3 A"
-        line_blocks = re.split(
-            r"(?m)(?=^\s*(?:Q(?:uestion)?\.?\s*)?\d{1,3}\s*[\.\)\:\-])",
-            answer_section,
-        )
-        for blk in line_blocks:
-            blk = blk.strip()
-            if not blk:
-                continue
-            m = re.match(
-                r"(?is)^(?:Q(?:uestion)?\.?\s*)?(\d{1,3})\s*[\.\)\:\-]\s*(?:Ans(?:wer)?\s*[:\-]?\s*)?\(?([ABCD])\)?(?:\b|[\s\.\-\–\—\:])(.*)$",
-                blk,
-            )
-            if m:
-                qnum = int(m.group(1))
-                ans = _normalize_letter(m.group(2))
-                rest = (m.group(3) or "").strip()
-                # Clean leading option text echo or "Reason:" / "Explanation:"
-                rest = re.sub(
-                    r"(?is)^(?:[^\n]{0,80}?\b(?:explanation|reason|solution|hint)\s*[:\-]\s*)",
-                    "",
-                    rest,
-                ).strip()
-                rest = re.sub(r"^[\-\–\—\:\.\)]+\s*", "", rest).strip()
-                if 1 <= qnum <= 200 and ans:
-                    entry = key_map.setdefault(qnum, {})
-                    entry["answer"] = ans
-                    if rest and len(rest) >= 4:
-                        entry["explanation"] = rest[:1200]
-
-    # Also catch inline compact grid anywhere at bottom e.g. "1-A 2-B 3-C 4-D"
-    grid_re = re.compile(r"\b(\d{1,3})\s*[\-\:\=]\s*\(?([ABCD])\)\b", re.IGNORECASE)
+    # Also catch inline compact grid anywhere at bottom e.g. "1-A 2-B 3-C 4-D" or "M-1 (b) M-2 (a)"
+    grid_re = re.compile(
+        r"(?i)\b(?:[MCPTI]\s*[\-\.]\s*)?(\d{1,3})\s*(?:[\-\:\=•\|]\s*|\s+\()([ABCD])\)?\b"
+    )
     grid_hits = list(grid_re.finditer(scan_target))
     if len(grid_hits) >= 3:
         for m in grid_hits:
             qnum = int(m.group(1))
             ans = _normalize_letter(m.group(2))
-            if 1 <= qnum <= 200 and ans:
+            if 1 <= qnum <= 300 and ans:
                 key_map.setdefault(qnum, {}).setdefault("answer", ans)
 
     return body_text, key_map
@@ -290,7 +388,7 @@ _CASE_START_RE = re.compile(
     r"(?im)(?:^|\n)\s*("
     r"(?:Integrated\s+)?Case\s*(?:Scenario|Study)(?:\s*(?:No\.?)?\s*[\-\:\#]?\s*[IVXLCDM\d]+)?"
     r"|(?:Read|Based\s+on)\s+the\s+following\s+(?:integrated\s+)?(?:case\s*)?(?:scenario|study|passage|facts|information)\b"
-    r"|Directions?\s*(?:for\s*)?(?:Q(?:uestion)?s?\.?\s*(?:Nos?\.?)?\s*)?\d{1,3}\s*(?:to|[\-\–\—])\s*\d{1,3}\b"
+    r"|Directions?\s*(?:for\s*)?(?:(?:MCQ|Q(?:uestion)?|[MCPTI])s?\.?\s*(?:Nos?\.?)?\s*[\-\.]?\s*)?\d{1,3}\s*(?:to|[\-\–\—])\s*(?:[MCPTI]\s*[\-\.]\s*)?\d{1,3}\b"
     r")"
 )
 
@@ -300,15 +398,17 @@ _STANDALONE_DIVIDER_RE = re.compile(
 
 _CASE_Q_RANGE_RE = re.compile(
     r"(?i)(?:answer\s+(?:the\s+following\s+)?|for\s+|refer(?:ring)?\s+to\s+)?"
-    r"(?:MCQ\s*(?:Nos?\.?)?|Q(?:uestion)?s?\s*(?:Nos?\.?)?)\s*\.?\s*(\d{1,3})"
+    r"(?:(?:MCQs?|Q(?:uestion)?s?)\s*(?:Nos?\.?)?\s*[\.\-\:]?\s*)?"
+    r"(?:(?:[MCPTI]|Q|MCQ)\s*[\-\–\—\.]\s*)?(\d{1,3})"
     r"\s*(?:to|[\-\–\—]|through)\s*"
-    r"(?:Q(?:uestion)?s?\s*(?:Nos?\.?)?\s*\.?\s*)?(\d{1,3})\b"
+    r"(?:(?:MCQs?|Q(?:uestion)?s?)\s*(?:Nos?\.?)?\s*[\.\-\:]?\s*)?"
+    r"(?:(?:[MCPTI]|Q|MCQ)\s*[\-\–\—\.]\s*)?(\d{1,3})\b"
 )
 
 
 def _parse_case_block(raw_case_block: str, default_start_q: int) -> Optional[dict[str, Any]]:
     """Extract {'caseTitle', 'caseStudy', 'startQ', 'endQ'} from a Case Scenario text block."""
-    txt = (raw_case_block or "").strip()
+    txt = re.sub(r" {2,}", " ", (raw_case_block or "")).strip()
     if len(txt) < 25:
         return None
     lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
@@ -317,7 +417,7 @@ def _parse_case_block(raw_case_block: str, default_start_q: int) -> Optional[dic
 
     first_line = lines[0]
     title_m = re.match(
-        r"(?i)^((?:Integrated\s+)?Case\s*(?:Scenario|Study)(?:\s*(?:No\.?)?\s*[\-\:\#]?\s*[IVXLCDM\d]+)?)\s*[\:\-\–\—]?\s*(.*)$",
+        r"(?i)^((?:Integrated\s+)?Case\s*(?:Scenario|Study)(?:\s*(?:No\.?)?\s*[\-\:\#]?\s*[IVXLCDM\d]+)?)\s*[\:\-\–\—•]?\s*(.*)$",
         first_line,
     )
     if title_m:
@@ -348,20 +448,73 @@ def _parse_case_block(raw_case_block: str, default_start_q: int) -> Optional[dic
     }
 
 
+def _find_option_sequence(content: str) -> list[re.Match[str]]:
+    """Locate sequential options A..D, supporting vertical, 2x2 double-spaced, AND single-spaced inline grids."""
+    strict_pat = re.compile(
+        r"(?:^|\n|\s{2,})(?:\(([A-Da-d])\)\s*|\[([A-Da-d])\]\s*|([A-Da-d])[\.\)]\s+)",
+    )
+    strict_hits = list(strict_pat.finditer(content))
+    best_seq: list[re.Match[str]] = []
+    for idx, om in enumerate(strict_hits):
+        letter = (om.group(1) or om.group(2) or om.group(3) or "").upper()
+        if letter == "A":
+            seq = [om]
+            expected_next = ["B", "C", "D"]
+            for nxt in strict_hits[idx + 1 :]:
+                nl = (nxt.group(1) or nxt.group(2) or nxt.group(3) or "").upper()
+                if expected_next and nl == expected_next[0]:
+                    seq.append(nxt)
+                    expected_next.pop(0)
+            if len(seq) == 4:
+                return seq
+            if len(seq) >= 2 and len(seq) > len(best_seq):
+                best_seq = seq
+
+    # Fallback for 2x2 or 1x4 option rows where PDF text extraction collapsed inter-column gap to 1 space:
+    # Anchor on the LAST line-start "(a)" / "A." / "[A]" so parenthetical "(a)" inside prose stem isn't mistaken.
+    line_start_a = list(
+        re.finditer(r"(?:^|\n)\s*(?:\(([Aa])\)\s*|\[([Aa])\]\s*|([Aa])[\.\)]\s+)", content)
+    )
+    if line_start_a:
+        flex_pat = re.compile(
+            r"(?:^|\n|\s+)(?:\(([A-Da-d])\)\s*|\[([A-Da-d])\]\s*|([A-Da-d])[\.\)]\s+)",
+        )
+        for a_anchor in reversed(line_start_a):
+            sub_hits = list(flex_pat.finditer(content, a_anchor.start()))
+            if not sub_hits:
+                continue
+            seq_f: list[re.Match[str]] = []
+            expected_f = ["A", "B", "C", "D"]
+            for fh in sub_hits:
+                fl = (fh.group(1) or fh.group(2) or fh.group(3) or "").upper()
+                if expected_f and fl == expected_f[0]:
+                    seq_f.append(fh)
+                    expected_f.pop(0)
+            if len(seq_f) == 4 or len(seq_f) > len(best_seq):
+                return seq_f
+
+    return best_seq
+
+
 def parse_mcqs_from_text(
     raw_text: str,
     default_marks: int = 1,
 ) -> list[dict[str, Any]]:
-    """Deterministic regex parser for standard numbered MCQs + Answer Keys."""
-    cleaned = _clean_text(raw_text)
+    """Deterministic regex parser for standard numbered & coaching-series MCQs (1., Q1, M-1, MCQ-1) + Answer Keys."""
+    cleaned = _clean_text(raw_text, preserve_column_gaps=True)
     if not cleaned:
         return []
 
     body_text, key_map = _extract_answer_key_section(cleaned)
 
-    # Split into numbered question blocks: "1.", "Q1.", "Q. No. 1", "MCQ 1:", "(1)"
+    # Split into numbered question blocks: "1.", "Q1.", "Q-1", "Q. No. 1", "MCQ 1:", "M-1", "C-1", "P-1", "(1)"
     q_split_re = re.compile(
-        r"(?m)(?=^\s*(?:(?:Q(?:uestion)?\.?|MCQ\.?)\s*(?:No\.?)?\s*\.?\s*\d{1,3}\s*[\.\)\:\-]?|\(\d{1,3}\)|\d{1,3}\s*[\.\)])\s+\S)"
+        r"(?m)(?=^\s*(?:"
+        r"(?:Q(?:uestion)?\.?|MCQ\.?)\s*(?:No\.?)?\s*[\.\-\–\—\:\#]?\s*\d{1,3}\s*[\.\)\:\-\–\—•]?"
+        r"|(?:[MCPTI])\s*[\-\–\—\.]\s*\d{1,3}\s*[\.\)\:\-\–\—•]?"
+        r"|\(\d{1,3}\)"
+        r"|\d{1,3}\s*[\.\)]"
+        r")\s+\S)"
     )
     raw_blocks = q_split_re.split(body_text)
     questions: list[dict[str, Any]] = []
@@ -372,7 +525,12 @@ def parse_mcqs_from_text(
         if not block:
             continue
         header_m = re.match(
-            r"^\s*(?:(?:Q(?:uestion)?\.?|MCQ\.?)\s*(?:No\.?)?\s*\.?\s*(\d{1,3})\s*[\.\)\:\-]?|\((\d{1,3})\)|(\d{1,3})\s*[\.\)])\s+(.*)$",
+            r"^\s*(?:"
+            r"(?:Q(?:uestion)?\.?|MCQ\.?)\s*(?:No\.?)?\s*[\.\-\–\—\:\#]?\s*(\d{1,3})\s*[\.\)\:\-\–\—•]?"
+            r"|(?:[MCPTI])\s*[\-\–\—\.]\s*(\d{1,3})\s*[\.\)\:\-\–\—•]?"
+            r"|\((\d{1,3})\)"
+            r"|(\d{1,3})\s*[\.\)]"
+            r")\s+(.*)$",
             block,
             re.DOTALL | re.IGNORECASE,
         )
@@ -384,8 +542,10 @@ def parse_mcqs_from_text(
                 if parsed_case:
                     active_case = parsed_case
             continue
-        qnum = int(header_m.group(1) or header_m.group(2) or header_m.group(3))
-        content = header_m.group(4).strip()
+        qnum = int(
+            header_m.group(1) or header_m.group(2) or header_m.group(3) or header_m.group(4)
+        )
+        content = header_m.group(5).strip()
 
         # Extract inline Answer / Explanation at the bottom of the question block if present
         inline_ans: Optional[str] = None
@@ -397,11 +557,11 @@ def parse_mcqs_from_text(
             re.DOTALL,
         )
         if exp_m:
-            inline_exp = exp_m.group(1).strip()[:1200]
+            inline_exp = re.sub(r" {2,}", " ", exp_m.group(1)).strip()[:1200]
             content = content[: exp_m.start()].strip()
 
         ans_m = re.search(
-            r"(?im)(?:^|\n)\s*(?:correct\s*(?:answer|option)|ans(?:wer)?|key)\s*[:\-\=]?\s*\(?([ABCD])\)?(?:\b|[\s\.\)])(.*)$",
+            r"(?im)(?:^|\n)\s*(?:correct\s*(?:answer|option)|ans(?:wer)?|key)\s*[:\-\=•]?\s*\(?([ABCD])\)?(?:\b|[\s\.\)])(.*)$",
             content,
             re.DOTALL,
         )
@@ -410,12 +570,12 @@ def parse_mcqs_from_text(
             trailing = (ans_m.group(2) or "").strip()
             if trailing and not inline_exp:
                 trailing = re.sub(
-                    r"(?i)^[\-\–\—\:\.\)]*\s*(?:explanation|reason|solution)?\s*[:\-]?\s*",
+                    r"(?i)^[\-\–\—\:\.\)•]*\s*(?:explanation|reason|solution)?\s*[:\-]?\s*",
                     "",
                     trailing,
                 ).strip()
                 if len(trailing) >= 6:
-                    inline_exp = trailing[:1200]
+                    inline_exp = re.sub(r" {2,}", " ", trailing)[:1200]
             content = content[: ans_m.start()].strip()
 
         # Detect explicit marks in prompt, e.g. "(2 Marks)" or "[2 marks]"
@@ -426,31 +586,18 @@ def parse_mcqs_from_text(
             if 1 <= detected_marks <= 10:
                 marks = detected_marks
 
-        # Parse options A, B, C, D (supports line-start, multi-column inline, [A], and kerning-glued "(C)Text")
-        opt_pattern = re.compile(
-            r"(?:^|\n|\s{2,})(?:\(([A-Da-d])\)\s*|\[([A-Da-d])\]\s*|([A-Da-d])[\.\)]\s+)",
-        )
-        opt_matches = list(opt_pattern.finditer(content))
-        selected_matches = []
-        # Find a clean sequence starting with A
-        for idx, om in enumerate(opt_matches):
-            letter = (om.group(1) or om.group(2) or om.group(3) or "").upper()
-            if letter == "A":
-                seq = [om]
-                expected_next = ["B", "C", "D"]
-                for nxt in opt_matches[idx + 1 :]:
-                    nl = (nxt.group(1) or nxt.group(2) or nxt.group(3) or "").upper()
-                    if expected_next and nl == expected_next[0]:
-                        seq.append(nxt)
-                        expected_next.pop(0)
-                if len(seq) >= 2:
-                    selected_matches = seq
-                    break
+        selected_matches = _find_option_sequence(content)
+        if len(selected_matches) < 3:
+            # Only allow 2-option True/False style items; never treat "2. SECTION\nA. Subtopic\nB. Subtopic" as an MCQ
+            if len(selected_matches) == 2:
+                o1_preview = content[selected_matches[0].end() : selected_matches[1].start()].strip().lower()
+                o2_preview = content[selected_matches[1].end() : selected_matches[1].end() + 40].strip().lower()
+                if not (o1_preview in {"true", "false", "yes", "no"} and o2_preview.startswith(("true", "false", "yes", "no"))):
+                    continue
+            else:
+                continue
 
-        if len(selected_matches) < 2:
-            continue
-
-        prompt_text = content[: selected_matches[0].start()].strip()
+        prompt_text = re.sub(r" {2,}", " ", content[: selected_matches[0].start()]).strip()
         if not prompt_text:
             continue
 
@@ -493,7 +640,15 @@ def parse_mcqs_from_text(
             if opt_text.endswith("*") and not inline_ans:
                 inline_ans = letter
                 opt_text = opt_text[:-1].strip()
+            opt_text = re.sub(r" {2,}", " ", opt_text).strip()
             options.append({"id": letter, "text": opt_text})
+
+        # Reject false-positive chapter/summary headings where an "option" spans whole pages or solved blocks
+        if any(
+            len(o["text"]) > 900 or re.search(r"(?im)^\s*(?:Solution|Question\s+\d+\s*[—–\-:])", o["text"])
+            for o in options
+        ):
+            continue
 
         if clear_case_after_this:
             active_case = None
@@ -777,14 +932,17 @@ async def parse_scanned_pdf_with_vision(
 
 
 _KEY_STRIP_TOKEN_RE = re.compile(
-    r"(?i)(?:^|[\s,;|/])\s*(?:Q(?:uestion)?\s*(?:No\.?)?\s*\.?\s*|Ans(?:wer)?\s*\.?\s*)?"
-    r"(\d{1,3})\s*(?:[\.\)\:\-\–\—\=\|→>]+\s*|\s+)"
+    r"(?i)(?:^|[\s,;|/])\s*(?:"
+    r"(?:Q(?:uestion)?\s*(?:No\.?)?|Ans(?:wer)?|MCQ)\s*[\.\-\–\—\:\#]?\s*"
+    r"|(?:[MCPTI])\s*[\-\–\—\.]\s*"
+    r")?"
+    r"(\d{1,3})\s*(?:[\.\)\:\-\–\—\=\|•→>]+\s*|\s+)"
     r"(?:Option\s*)?(?:\(([ABCD])\)|([ABCD])(?=$|[\s,;|/.\-\–\—\:\)\]]|\d{1,2}\s*$|\d{1,2}\b))"
 )
 
 
 def _looks_like_key_strip(text: str) -> bool:
-    """Return True if text is just a compact answer-key list like ', 11-C, 12-C05' rather than prose."""
+    """Return True if text is just a compact answer-key list like ', 11-C, 12-C05' or 'M-1 (b) M-2 (a)'."""
     s = (text or "").strip()
     if not s:
         return True
@@ -793,7 +951,7 @@ def _looks_like_key_strip(text: str) -> bool:
         return False
     # Strip matched key tokens and punctuation; if very little prose remains, it's a key strip
     remainder = _KEY_STRIP_TOKEN_RE.sub("", s)
-    remainder = re.sub(r"[\s,;|/.\-\–\—\:\(\)\[\]\d]+", "", remainder)
+    remainder = re.sub(r"[\s,;|/.\-\–\—\:\(\)\[\]•\d]+", "", remainder)
     return len(remainder) < 12
 
 
@@ -809,7 +967,7 @@ def _is_better_explanation(candidate: str, current: str) -> bool:
 
 def _clean_explanation_tail(raw_tail: str, matched_opt_text: str = "") -> str:
     """Strip echoed option text and 'Reason:'/'Explanation:' prefixes from an answer block."""
-    rest = (raw_tail or "").strip()
+    rest = re.sub(r" {2,}", " ", (raw_tail or "")).strip()
     if not rest or _looks_like_key_strip(rest):
         return ""
 
@@ -817,7 +975,7 @@ def _clean_explanation_tail(raw_tail: str, matched_opt_text: str = "") -> str:
     if opt_clean:
         esc = re.escape(opt_clean)
         stripped = re.sub(
-            rf"(?is)^[\-\–\—\:\.\)\s]*{esc}(?=$|\s*[\-\–\—\:\.\n\|])[\-\–\—\:\.\)\s]*",
+            rf"(?is)^[\-\–\—\:\.\)•\s]*{esc}(?=$|\s*[\-\–\—\:\.\n\|•])[\-\–\—\:\.\)•\s]*",
             "",
             rest,
         ).strip()
@@ -828,7 +986,7 @@ def _clean_explanation_tail(raw_tail: str, matched_opt_text: str = "") -> str:
             compact_chars = re.sub(r"\s+", "", opt_clean)
             if 12 <= len(compact_chars) <= 260:
                 flex_pat = r"\s*".join(re.escape(ch) for ch in compact_chars)
-                m_flex = re.match(rf"(?is)^[\-\–\—\:\.\)\s]*{flex_pat}[\-\–\—\:\.\)\s]*(.*)$", rest)
+                m_flex = re.match(rf"(?is)^[\-\–\—\:\.\)•\s]*{flex_pat}[\-\–\—\:\.\)•\s]*(.*)$", rest)
                 if m_flex is not None:
                     after = (m_flex.group(1) or "").strip()
                     rest = after
@@ -838,15 +996,23 @@ def _clean_explanation_tail(raw_tail: str, matched_opt_text: str = "") -> str:
         "",
         rest,
     ).strip()
-    rest = re.sub(r"^[\-\–\—\:\.\)\|]+\s*", "", rest).strip()
+    rest = re.sub(r"^[\-\–\—\:\.\)\|•]+\s*", "", rest).strip()
     if not rest or _looks_like_key_strip(rest):
         return ""
     return rest[:1500] if len(rest) >= 3 else ""
 
 
+_SECTION_BANNER_STOP_RE = re.compile(
+    r"^(?:(?:SUGGESTED\s+|DETAILED\s+)?(?:EXPLANATIONS?|SOLUTIONS?|ANSWERS?|WORKING\s*NOTES?|HINTS?)"
+    r"|ANSWER\s*KEY|CASE\s*(?:SCENARIO|STUDY))\b",
+    re.IGNORECASE,
+)
+
+
 def parse_answer_key_with_order(
     raw_text: str,
     existing_questions: Optional[list[dict[str, Any]]] = None,
+    _skip_reprinted_mcqs: bool = False,
 ) -> tuple[dict[int, dict[str, str]], list[tuple[int, dict[str, str]]]]:
     """Extract ({question_number: {'answer': 'B', 'explanation': '...'}}, ordered_entries)
     from a dedicated Answer Key / Solutions PDF (or pasted answer text)."""
@@ -879,30 +1045,53 @@ def parse_answer_key_with_order(
             ordered_entries.append((qnum, {"answer": norm_ans, "explanation": clean_exp}))
 
     # Step 1: If the Answer PDF reprints full 4-option MCQs with inline/trailing keys
-    reprinted_mcqs = parse_mcqs_from_text(cleaned)
-    for idx, rq in enumerate(reprinted_mcqs, start=1):
-        qnum = int(rq.get("number") or idx)
-        _record_hit(qnum, rq.get("correctOptionId"), rq.get("explanation") or "", record_order=True)
+    if not _skip_reprinted_mcqs:
+        reprinted_mcqs = parse_mcqs_from_text(cleaned)
+        for idx, rq in enumerate(reprinted_mcqs, start=1):
+            qnum = int(rq.get("number") or idx)
+            _record_hit(qnum, rq.get("correctOptionId"), rq.get("explanation") or "", record_order=True)
 
     # Step 2: Detect and strip compact multi-key summary lines FIRST (e.g. "10-B, 11-C, 12-C05",
-    # "1. A, 2. B, 3. C", "1   A   2   B", or bare single-key lines "12-C05") so they never
-    # pollute explanations or swallow subsequent answers.
+    # "M-1 (b) M-2 (a)", "1. A, 2. B, 3. C", "1   A   2   B", or bare single-key lines "M-1 | (b)")
+    # so they never pollute explanations or swallow subsequent answers.
     prose_lines: list[str] = []
     bare_single_key_re = re.compile(
-        r"^\s*(?:Q(?:uestion)?\s*(?:No\.?)?\s*\.?\s*|Ans(?:wer)?\s*\.?\s*)?"
-        r"(\d{1,3})\s*(?:[\.\)\:\-\–\—\=\|→>]+\s*|\s+)"
+        r"^\s*(?:"
+        r"(?:Q(?:uestion)?\s*(?:No\.?)?|Ans(?:wer)?|MCQ)\s*[\.\-\–\—\:\#]?\s*"
+        r"|(?:[MCPTI])\s*[\-\–\—\.]\s*"
+        r")?"
+        r"(\d{1,3})\s*(?:[\.\)\:\-\–\—\=\|•→>]+\s*|\s+)"
         r"(?:Option\s*)?\(?([ABCDabcd])\)?(?:0?\d{1,2})?\s*$"
     )
     option_line_re = re.compile(r"^\s*(?:\([ABCDabcd]\)|[ABCDabcd][\.\)])\s+\S")
+    next_item_or_banner_re = re.compile(
+        r"^\s*(?:"
+        r"(?:Q(?:uestion)?\.?|Ans(?:wer)?\.?|Sol(?:ution)?\.?|MCQ\.?)\s*(?:No\.?)?\s*[\.\-\–\—\:\#]?\s*\(?\d{1,3}\)?\b"
+        r"|(?:[MCPTI])\s*[\-\–\—\.]\s*\d{1,3}\b"
+        r"|\(\d{1,3}\)"
+        r"|\d{1,3}\s*(?:[\.\)\:\-\–\—\=\|•]|\(?[ABCDabcd]\)?(?:\s|$))"
+        r"|(?:(?:SUGGESTED\s+|DETAILED\s+)?(?:EXPLANATIONS?|SOLUTIONS?|ANSWERS?)|ANSWER\s*KEY)\b"
+        r")",
+        re.IGNORECASE,
+    )
 
-    for ln in cleaned.splitlines():
+    raw_lines = cleaned.splitlines()
+    for idx_raw, ln in enumerate(raw_lines):
         if option_line_re.match(ln):
             prose_lines.append(ln)
             continue
         m_single = bare_single_key_re.match(ln)
         if m_single:
-            _record_hit(int(m_single.group(1)), m_single.group(2), "", record_order=True)
-            continue
+            # Peek at the next non-empty line: if prose explanation follows on the next line
+            # (e.g. "M-12 • (d)\nClosing stock = ..."), keep this header line for Step 4!
+            nxt_ne = ""
+            for k_idx in range(idx_raw + 1, len(raw_lines)):
+                if raw_lines[k_idx].strip():
+                    nxt_ne = raw_lines[k_idx].strip()
+                    break
+            if not nxt_ne or next_item_or_banner_re.match(nxt_ne):
+                _record_hit(int(m_single.group(1)), m_single.group(2), "", record_order=True)
+                continue
         pair_hits = list(_KEY_STRIP_TOKEN_RE.finditer(ln))
         if len(pair_hits) >= 2 and _looks_like_key_strip(ln):
             for pm in pair_hits:
@@ -913,21 +1102,26 @@ def parse_answer_key_with_order(
 
     prose_cleaned = "\n".join(prose_lines).strip()
 
-    # Step 3: Vertical PyMuPDF table cells where Q.No, Answer Letter, and Explanation sit on consecutive lines:
-    #   1
-    #   (A)
-    #   Explanation line...
+    # Step 3: Vertical PyMuPDF table cells where Q.No ("1", "Q. No. 11", "M-1"), Answer Letter ("(b)"),
+    # and optional Explanation sit on consecutive lines:
     vert_lines = prose_cleaned.splitlines()
     consumed_vert: set[int] = set()
     i_ln = 0
     while i_ln < len(vert_lines) - 1:
         ln_cur = vert_lines[i_ln].strip()
-        m_q = re.match(r"^(?:Q(?:uestion)?\.?\s*(?:No\.?)?\s*\.?\s*)?(\d{1,3})\s*[\.\)]?$", ln_cur, re.I)
+        m_q = re.match(
+            r"^(?:"
+            r"(?:Q(?:uestion)?\.?\s*(?:No\.?)?|MCQ\.?)\s*[\.\-\–\—\:\#]?\s*"
+            r"|(?:[MCPTI])\s*[\-\–\—\.]\s*"
+            r")?(\d{1,3})\s*[\.\)]?$",
+            ln_cur,
+            re.I,
+        )
         if m_q:
             qnum_v = int(m_q.group(1))
             ln_nxt = vert_lines[i_ln + 1].strip()
             m_a = re.match(
-                r"^(?:Option\s*|Ans(?:wer)?\s*[:\-]?\s*)?\(?([ABCDabcd])\)?(?:\s*[\-\:\.\|]\s*(.*))?$",
+                r"^(?:Option\s*|Ans(?:wer)?\s*[:\-]?\s*)?\(?([ABCDabcd])\)?(?:\s*[\-\:\.\|•]\s*(.*))?$",
                 ln_nxt,
                 re.I,
             )
@@ -944,9 +1138,14 @@ def parse_answer_key_with_order(
                     if not peek:
                         j_ln += 1
                         continue
-                    # Stop if next vertical question number or numbered block starts
-                    if re.match(
-                        r"^(?:(?:Q(?:uestion)?\.?|Ans(?:wer)?\.?|Sol(?:ution)?\.?|MCQ\.?)\s*(?:No\.?)?\s*\.?\s*\d{1,3}\b|\(\d{1,3}\)|\d{1,3}\s*(?:[\.\)\:\-\–\—\|]|$))",
+                    # Stop if section banner or next question number / series code starts
+                    if _SECTION_BANNER_STOP_RE.match(peek) or re.match(
+                        r"^(?:"
+                        r"(?:Q(?:uestion)?\.?|Ans(?:wer)?\.?|Sol(?:ution)?\.?|MCQ\.?)\s*(?:No\.?)?\s*[\.\-\–\—\:\#]?\s*\d{1,3}\b"
+                        r"|(?:[MCPTI])\s*[\-\–\—\.]\s*\d{1,3}\b"
+                        r"|\(\d{1,3}\)"
+                        r"|\d{1,3}\s*(?:[\.\)\:\-\–\—\|•]|$)"
+                        r")",
                         peek,
                         re.I,
                     ):
@@ -972,14 +1171,15 @@ def parse_answer_key_with_order(
     ).strip()
 
     # Step 4: Detailed numbered Answer / Solution blocks
-    # Supports: Q1, Q.1, Q. No. 1, Question No. 11, Ans 11, Answer to Q.11, Solution 11, MCQ 11,
-    # (11), 11., 11), 11 -, 11 |, 11(C), and space-separated "11   C   Explanation..."
+    # Supports: Q1, Q.1, Q-1, Q. No. 1, Question No. 11, Ans 11, Answer to Q.11, Solution 11, MCQ 11,
+    # M-1 • (b), C-1 - (a), P-1: (d), (11), 11., 11), 11 -, 11 |, 11(C), and "11   C   Explanation..."
     block_split_re = re.compile(
         r"(?m)(?=^[ \t]*(?:"
-        r"(?:Q(?:uestion)?\.?|Ans(?:wer)?\.?(?:\s*to\s*Q(?:uestion)?\.?)?|Sol(?:ution)?\.?|MCQ\.?)\s*(?:No\.?)?\s*\.?\s*\(?\d{1,3}\)?\b"
+        r"(?:Q(?:uestion)?\.?|Ans(?:wer)?\.?(?:\s*to\s*Q(?:uestion)?\.?)?|Sol(?:ution)?\.?|MCQ\.?)\s*(?:No\.?)?\s*[\.\-\–\—\:\#]?\s*\(?\d{1,3}\)?\b"
+        r"|(?:[MCPTI])\s*[\-\–\—\.]\s*\d{1,3}\b"
         r"|\(\d{1,3}\)[ \t]*\S"
-        r"|\d{1,3}[ \t]*(?:[\.\)\:\-\–\—\|]|\([ABCDabcd]\))"
-        r"|\d{1,3}[ \t]+(?:Option[ \t]*)?\(?[ABCDabcd]\)?(?=$|[ \t\.\,\;\:\-\–\—\|])"
+        r"|\d{1,3}[ \t]*(?:[\.\)\:\-\–\—\|•]|\([ABCDabcd]\))"
+        r"|\d{1,3}[ \t]+(?:Option[ \t]*)?\(?[ABCDabcd]\)?(?=$|[ \t\.\,\;\:\-\–\—\|•])"
         r"))"
     )
     blocks = block_split_re.split(remaining_prose) if remaining_prose else []
@@ -994,44 +1194,30 @@ def parse_answer_key_with_order(
             continue
         hdr_m = re.match(
             r"(?is)^(?:"
-            r"(?:Q(?:uestion)?\.?|Ans(?:wer)?\.?(?:\s*to\s*Q(?:uestion)?\.?)?|Sol(?:ution)?\.?|MCQ\.?)\s*(?:No\.?)?\s*\.?\s*\(?(\d{1,3})\)?[ \t]*[\.\)\:\-\–\—\|]?"
-            r"|\((\d{1,3})\)[ \t]*[\.\:\-\–\—\|]?"
-            r"|(\d{1,3})[ \t]*(?:[\.\)\:\-\–\—\|]+|[ \t]+|(?=\([ABCDabcd]\)))"
+            r"(?:Q(?:uestion)?\.?|Ans(?:wer)?\.?(?:\s*to\s*Q(?:uestion)?\.?)?|Sol(?:ution)?\.?|MCQ\.?)\s*(?:No\.?)?\s*[\.\-\–\—\:\#]?\s*\(?(\d{1,3})\)?[ \t]*[\.\)\:\-\–\—\|•]?"
+            r"|(?:[MCPTI])\s*[\-\–\—\.]\s*(\d{1,3})[ \t]*[\.\)\:\-\–\—\|•]?"
+            r"|\((\d{1,3})\)[ \t]*[\.\:\-\–\—\|•]?"
+            r"|(\d{1,3})[ \t]*(?:[\.\)\:\-\–\—\|•]+|[ \t]+|(?=\([ABCDabcd]\)))"
             r")(.*)$",
             blk,
         )
         if not hdr_m:
             continue
-        qnum = int(hdr_m.group(1) or hdr_m.group(2) or hdr_m.group(3))
+        qnum = int(hdr_m.group(1) or hdr_m.group(2) or hdr_m.group(3) or hdr_m.group(4))
         if not (1 <= qnum <= 300):
             continue
-        body = (hdr_m.group(4) or "").strip()
+        body = (hdr_m.group(5) or "").strip()
         is_full_q_block = bool(has_four_options_re.search(body))
 
         found_ans: Optional[str] = None
         found_exp = ""
 
-        # 4a. Explicit "Answer: (B)" / "Correct Option: C" / "Ans:(C)Release..." (kerning-tolerant!)
-        explicit_m = re.search(
-            r"(?is)\b(?:correct\s*(?:answer|option|choice)|ans(?:wer)?|key)\s*(?:is)?\s*[:\-\=\–\—]?\s*(?:option\s*)?(?:\(([ABCD])\)|([ABCD])(?=$|[\s\.\,\;\:\-\–\—\|\)]))(?:[\)\.\:\-\–\—\|]*)(.*)$",
-            body,
-        )
-        if explicit_m:
-            found_ans = _normalize_letter(explicit_m.group(1) or explicit_m.group(2))
-            trailing = explicit_m.group(3) or ""
-            q_ref = questions_by_num.get(qnum)
-            opt_txt = ""
-            if q_ref and found_ans:
-                for o in q_ref.get("options") or []:
-                    if o.get("id") == found_ans:
-                        opt_txt = o.get("text") or ""
-                        break
-            found_exp = _clean_explanation_tail(trailing, opt_txt)
-
-        # 4b. Immediate answer letter right after the question number (including kerning-glued "(C)Release...")
-        if not found_ans and not is_full_q_block:
+        # 4a. Immediate answer letter right after the question number (e.g. "M-6 • (d) Administrative...",
+        # "M-12 • (d)\nClosing stock...", or kerning-glued "(C)Release...") — checked FIRST so phrases like
+        # "Study Material key is (d)" near the end of an explanation don't truncate the paragraph!
+        if not is_full_q_block:
             direct_m = re.match(
-                r"(?is)^(?:is\s+|[:\-\=\–\—\|]+\s*)?(?:option\s*)?(?:\(([ABCD])\)|([ABCD])(?=$|[\s\.\,\;\:\-\–\—\|\)]|\d{1,2}\s*$))(?:[\)\.\:\-\–\—\|]*)(.*)$",
+                r"(?is)^(?:is\s+|[:\-\=\–\—\|•]+\s*)?(?:option\s*)?(?:\(([ABCD])\)|([ABCD])(?=$|[\s\.\,\;\:\-\–\—\|•\)]|\d{1,2}\s*$))(?:[\)\.\:\-\–\—\|•\s]*)(.*)$",
                 body,
             )
             if direct_m:
@@ -1039,6 +1225,24 @@ def parse_answer_key_with_order(
                 trailing = direct_m.group(3) or ""
                 if re.match(r"^0?\d{1,2}\s*$", trailing):
                     trailing = ""
+                q_ref = questions_by_num.get(qnum)
+                opt_txt = ""
+                if q_ref and found_ans:
+                    for o in q_ref.get("options") or []:
+                        if o.get("id") == found_ans:
+                            opt_txt = o.get("text") or ""
+                            break
+                found_exp = _clean_explanation_tail(trailing, opt_txt)
+
+        # 4b. Explicit "Answer: (B)" / "Correct Option: C" / "Ans:(C)Release..." (when answer sits after reprinted stem/text)
+        if not found_ans:
+            explicit_m = re.search(
+                r"(?is)\b(?:correct\s*(?:answer|option|choice)|ans(?:wer)?|key)\s*(?:is)?\s*[:\-\=\–\—•]?\s*(?:option\s*)?(?:\(([ABCD])\)|([ABCD])(?=$|[\s\.\,\;\:\-\–\—\|•\)]))(?:[\)\.\:\-\–\—\|•]*)(.*)$",
+                body,
+            )
+            if explicit_m:
+                found_ans = _normalize_letter(explicit_m.group(1) or explicit_m.group(2))
+                trailing = explicit_m.group(3) or ""
                 q_ref = questions_by_num.get(qnum)
                 opt_txt = ""
                 if q_ref and found_ans:
@@ -1449,6 +1653,393 @@ async def apply_answer_key_pdf_to_questions(
     }
 
 
+def _format_inr_amount(val: float, decimals: int = 0) -> str:
+    """Format a positive number using Indian comma grouping (e.g. 1,31,700 or 23,437.50)."""
+    if decimals > 0:
+        s = f"{val:.{decimals}f}"
+        int_part, dec_part = s.split(".")
+    else:
+        int_part = str(int(round(val)))
+        dec_part = ""
+    if len(int_part) > 3:
+        last3 = int_part[-3:]
+        rem = int_part[:-3]
+        groups: list[str] = []
+        while len(rem) > 2:
+            groups.insert(0, rem[-2:])
+            rem = rem[:-2]
+        if rem:
+            groups.insert(0, rem)
+        formatted = ",".join(groups) + "," + last3
+    else:
+        formatted = int_part
+    return f"{formatted}.{dec_part}" if dec_part else formatted
+
+
+def _smart_round_distractor(raw_val: float, ref_val: float, decimals: int) -> float:
+    if decimals > 0:
+        return round(raw_val, decimals)
+    if ref_val >= 100_000 and int(round(ref_val)) % 1000 == 0:
+        return float(int(round(raw_val / 1000.0)) * 1000)
+    if ref_val >= 10_000 and int(round(ref_val)) % 500 == 0:
+        return float(int(round(raw_val / 500.0)) * 500)
+    if ref_val >= 1_000 and int(round(ref_val)) % 100 == 0:
+        return float(int(round(raw_val / 100.0)) * 100)
+    if ref_val >= 100 and int(round(ref_val)) % 10 == 0:
+        return float(int(round(raw_val / 10.0)) * 10)
+    return float(max(1, int(round(raw_val))))
+
+
+_SOLVED_SECTION_TAIL_RE = re.compile(
+    r"(?m)^[ \t]*(?:"
+    r"\d{1,2}\.\s+[A-Z][A-Z0-9\s,/&\-\(\)•:]{4,}$"
+    r"|(?:Review\s+of\s+NRV|Disclosures|Quick\s+Revision|Important\s+notes|PREPARED\s+FOR\b).*$"
+    r")"
+)
+
+
+def _build_four_options_from_solution(
+    qnum: int,
+    idx: int,
+    title: str,
+    stem: str,
+    solution: str,
+) -> tuple[list[dict[str, str]], str]:
+    """Deterministically build 4 realistic ICAI options (A-D) and return (options, correctOptionId)
+    from a solved practical/conceptual question's stem + Solution working."""
+    target_slot = (qnum + idx) % 4
+    correct_letter = VALID_LETTERS[target_slot]
+
+    # Case 1a: Two named product closing stocks at end of solution (e.g. "Closing stock MP1 \n 800 × ₹32.43 \n ₹25,944")
+    mp_hits = list(
+        re.finditer(
+            r"(?im)Closing\s+(?:stock\s+)?([A-Z]{1,4}\d)\b(?:[ \t]*\n[^\n]*?[×*÷/][^\n]*)?[ \t]*\n[ \t]*(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?)\b"
+            r"|Closing\s+(?:stock\s+)?([A-Z]{1,4}\d)\b[ \t:=\-–—•]*(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?)\b",
+            solution,
+        )
+    )
+    if len(mp_hits) >= 2 and (len(solution.strip()) - mp_hits[-1].end()) <= 25:
+        m_prev, m_last = mp_hits[-2], mp_hits[-1]
+        p1 = m_prev.group(1) or m_prev.group(3)
+        s1 = m_prev.group(2) or m_prev.group(4)
+        p2 = m_last.group(1) or m_last.group(3)
+        s2 = m_last.group(2) or m_last.group(4)
+        raw1, raw2 = float(s1.replace(",", "")), float(s2.replace(",", ""))
+        dec1 = len(s1.split(".")[1]) if "." in s1 else 0
+        dec2 = len(s2.split(".")[1]) if "." in s2 else 0
+        correct_txt = f"{p1}: ₹{_format_inr_amount(raw1, dec1)}; {p2}: ₹{_format_inr_amount(raw2, dec2)}"
+        distractors = [
+            f"{p1}: ₹{_format_inr_amount(_smart_round_distractor(raw1 * 1.10, raw1, dec1), dec1)}; {p2}: ₹{_format_inr_amount(_smart_round_distractor(raw2 * 1.10, raw2, dec2), dec2)}",
+            f"{p1}: ₹{_format_inr_amount(_smart_round_distractor(raw1 * 0.90, raw1, dec1), dec1)}; {p2}: ₹{_format_inr_amount(_smart_round_distractor(raw2 * 1.15, raw2, dec2), dec2)}",
+            f"{p1}: ₹{_format_inr_amount(raw1, dec1)}; {p2}: ₹{_format_inr_amount(_smart_round_distractor(raw2 * 1.22, raw2, dec2), dec2)}",
+        ]
+        ordered_txts = list(distractors)
+        ordered_txts.insert(target_slot, correct_txt)
+        return ([{"id": VALID_LETTERS[i], "text": ordered_txts[i]} for i in range(4)], correct_letter)
+
+    # Case 1b: Two numbered situations (i) ... ₹X and (ii) ... ₹Y
+    sit_i = re.search(
+        r"(?is)\(i\)[^\(\n]*(?:\n[^\(\n]*){0,2}?(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?)", solution
+    )
+    sit_ii = re.search(
+        r"(?is)\(ii\)[^\(\n]*(?:\n[^\(\n]*){0,2}?(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?)", solution
+    )
+    if sit_i and sit_ii and "(i)" in stem.lower() and "(ii)" in stem.lower():
+        part_split = re.split(r"(?i)(?=\(ii\))", solution, maxsplit=1)
+        r_i_all = re.findall(r"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?)", part_split[0], flags=re.I)
+        r_ii_all = (
+            re.findall(r"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?)", part_split[1], flags=re.I)
+            if len(part_split) > 1
+            else []
+        )
+        if r_i_all and r_ii_all:
+            v1 = float(r_i_all[-1].replace(",", ""))
+            v2 = float(r_ii_all[-1].replace(",", ""))
+            correct_txt = f"(i) ₹{_format_inr_amount(v1)} and (ii) ₹{_format_inr_amount(v2)}"
+            distractors = [
+                f"(i) ₹{_format_inr_amount(v1)} and (ii) ₹{_format_inr_amount(_smart_round_distractor(v2 * 1.08, v2, 0))}",
+                f"(i) ₹{_format_inr_amount(_smart_round_distractor(v1 * 1.12, v1, 0))} and (ii) ₹{_format_inr_amount(v2)}",
+                f"(i) ₹{_format_inr_amount(_smart_round_distractor(v1 * 0.92, v1, 0))} and (ii) ₹{_format_inr_amount(_smart_round_distractor(v2 * 0.92, v2, 0))}",
+            ]
+            ordered_txts = list(distractors)
+            ordered_txts.insert(target_slot, correct_txt)
+            return ([{"id": VALID_LETTERS[i], "text": ordered_txts[i]} for i in range(4)], correct_letter)
+
+    # Case 2: Authoritative final ₹ / Rs. figure in Solution (e.g. "₹2,80,000", "Rs. 1.80 lakh", "₹23,437.50")
+    money_re = re.compile(
+        r"(?:₹|Rs\.?|INR)\s*([\d,]+(?:\.\d+)?)(?:\s*(lakh|lakhs|crore|crores))?",
+        re.IGNORECASE,
+    )
+    sol_money = list(money_re.finditer(solution))
+    if sol_money:
+        final_m = sol_money[-1]
+        num_str = final_m.group(1)
+        unit_raw = (final_m.group(2) or "").strip().lower()
+        unit_suffix = f" {unit_raw}" if unit_raw else ""
+        decimals = len(num_str.split(".")[1]) if "." in num_str else 0
+        val = float(num_str.replace(",", ""))
+        if val > 0:
+            correct_txt = f"₹{_format_inr_amount(val, decimals)}{unit_suffix}"
+            seen_vals: list[float] = [val]
+            distractor_txts: list[str] = []
+
+            # Prefer intermediate numbers from the same solution/stem that share scale & unit
+            pool_matches = list(money_re.finditer(solution)) + list(money_re.finditer(stem))
+            for pm in reversed(pool_matches):
+                p_unit = (pm.group(2) or "").strip().lower()
+                if bool(p_unit) != bool(unit_raw):
+                    continue
+                pv = float(pm.group(1).replace(",", ""))
+                if pv <= 0 or any(abs(pv - sv) <= max(0.005, abs(val) * 0.015) for sv in seen_vals):
+                    continue
+                if 0.35 * val <= pv <= 2.75 * val:
+                    p_dec = len(pm.group(1).split(".")[1]) if "." in pm.group(1) else decimals
+                    seen_vals.append(pv)
+                    distractor_txts.append(f"₹{_format_inr_amount(pv, p_dec)}{unit_suffix}")
+                    if len(distractor_txts) >= 3:
+                        break
+
+            # Also check bare table numbers on lines near the end of Solution (e.g. "Total / 88 / 84 / 76")
+            if len(distractor_txts) < 3:
+                for bare_m in reversed(list(re.finditer(r"(?m)^\s*([\d,]+(?:\.\d+)?)\s*$", solution))):
+                    bv = float(bare_m.group(1).replace(",", ""))
+                    if bv <= 0 or any(abs(bv - sv) <= max(0.005, abs(val) * 0.015) for sv in seen_vals):
+                        continue
+                    if 0.45 * val <= bv <= 2.25 * val:
+                        b_dec = len(bare_m.group(1).split(".")[1]) if "." in bare_m.group(1) else decimals
+                        seen_vals.append(bv)
+                        distractor_txts.append(f"₹{_format_inr_amount(bv, b_dec)}{unit_suffix}")
+                        if len(distractor_txts) >= 3:
+                            break
+
+            for mult in (1.10, 0.90, 1.20, 0.85, 1.25, 0.75):
+                if len(distractor_txts) >= 3:
+                    break
+                cand = _smart_round_distractor(val * mult, val, decimals)
+                if cand <= 0 or any(abs(cand - sv) <= max(0.005, abs(val) * 0.01) for sv in seen_vals):
+                    cand = round(val * mult + (1 if mult > 1 else -1) * (0.1 if decimals else 5), decimals)
+                if cand > 0 and all(abs(cand - sv) > 1e-6 for sv in seen_vals):
+                    seen_vals.append(cand)
+                    distractor_txts.append(f"₹{_format_inr_amount(cand, decimals)}{unit_suffix}")
+
+            ordered_txts = distractor_txts[:3]
+            ordered_txts.insert(target_slot, correct_txt)
+            return ([{"id": VALID_LETTERS[i], "text": ordered_txts[i]} for i in range(4)], correct_letter)
+
+    # Case 3: Conceptual / Accounting policy conclusion (no ₹ amount in solution)
+    sol_clean_lines = [
+        ln.strip()
+        for ln in solution.splitlines()
+        if ln.strip() and not re.match(r"(?i)^exam\s*point\b", ln.strip())
+    ]
+    sol_prose = re.sub(r"\s+", " ", " ".join(sol_clean_lines)).strip()
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", sol_prose) if len(s.strip()) >= 18]
+
+    chosen = ""
+    for sent in sentences:
+        if re.search(
+            r"\b(?:inventory\s+under\s+AS\s*2|lower\s+of\s+(?:historical\s+)?cost\s+and\s+NRV|not\s+correct|should\s+be\s+valued|recognised\s+as\s+an\s+expense)\b",
+            sent,
+            re.I,
+        ):
+            chosen = sent
+            break
+    if not chosen:
+        chosen = sentences[0] if sentences else sol_prose[:140]
+    if len(chosen) > 155:
+        chosen = chosen[:152].rsplit(" ", 1)[0].rstrip(",;:") + "."
+
+    low_ctx = (title + " " + stem + " " + sol_prose).lower()
+    if "scrap" in low_ctx or "empty bottle" in low_ctx or "other income" in low_ctx:
+        distractors = [
+            "They are not assets; sale proceeds should be credited directly to Other Income only when realised.",
+            "They are intangible items outside AS 2 and must be carried at nominal value of ₹1.",
+            "They are treated as property, plant and equipment under AS 10 and depreciated over useful life.",
+        ]
+    elif "export" in low_ctx or "realisable value" in low_ctx or "policy" in low_ctx:
+        distractors = [
+            "The valuation policy is valid under AS 2 since firm export contracts exist at the Balance Sheet date.",
+            "Finished goods should be valued at net realisable value excluding export cash incentives.",
+            "Finished goods should always be valued strictly at historical cost without comparing NRV.",
+        ]
+    else:
+        distractors = [
+            "Recognise the entire amount directly in Reserves and Surplus without routing through Profit and Loss.",
+            "Value strictly at estimated selling price without deducting completion or selling costs.",
+            "Defer recognition completely until physical cash realisation in the subsequent accounting period.",
+        ]
+
+    ordered_txts = distractors[:3]
+    ordered_txts.insert(target_slot, chosen)
+    return ([{"id": VALID_LETTERS[i], "text": ordered_txts[i]} for i in range(4)], correct_letter)
+
+
+def convert_solved_questions_from_text(
+    raw_text: str,
+    default_marks: int = 1,
+) -> list[dict[str, Any]]:
+    """Deterministically convert Topic-Wise Summary / Solved Practical Question blocks
+    (`Question N — Title ... Solution ...`) into 4-option Live Quiz MCQs with answers & workings."""
+    cleaned = _clean_text(raw_text)
+    if not cleaned:
+        return []
+
+    q_block_re = re.compile(
+        r"(?m)(?=^[ \t]*(?:Practical\s+)?(?:Question|Illustration|Problem|Example)\s+\d{1,3}\b(?:\s*[\—\–\-\:\.•]\s*|\s*\n))"
+    )
+    raw_blocks = q_block_re.split(cleaned)
+    if len(raw_blocks) < 2:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for raw_blk in raw_blocks[1:]:
+        blk = _SOLVED_SECTION_TAIL_RE.split(raw_blk.strip(), maxsplit=1)[0].strip()
+        hdr_m = re.match(
+            r"^(?:Practical\s+)?(?:Question|Illustration|Problem|Example)\s+(\d{1,3})\b(?:\s*[\—\–\-\:\.•]\s*([^\n]*))?\s*\n(.+)$",
+            blk,
+            re.DOTALL | re.IGNORECASE,
+        )
+        if not hdr_m:
+            continue
+        qnum = int(hdr_m.group(1))
+        q_title = (hdr_m.group(2) or "").strip()
+        rest = hdr_m.group(3).strip()
+
+        sol_split = re.split(
+            r"(?im)^[ \t]*(?:Solution|Suggested\s+Answer|Answer)\s*:?[ \t]*\n",
+            rest,
+            maxsplit=1,
+        )
+        if len(sol_split) < 2:
+            continue
+        stem_raw, sol_raw = sol_split[0].strip(), sol_split[1].strip()
+        if len(stem_raw) < 15 or len(sol_raw) < 5:
+            continue
+
+        stem_single = re.sub(r"\s+", " ", stem_raw).strip()
+        case_title = ""
+        case_study = ""
+        prompt_text = stem_single
+
+        # For long multi-fact integrated problems (>= 310 chars), surface the scenario cleanly in caseStudy
+        if len(stem_single) >= 310:
+            sents = [s.strip() for s in re.split(r"(?<=[.?!])\s+", stem_single) if s.strip()]
+            if len(sents) >= 3:
+                case_title = f"Case Scenario — {q_title}"[:200] if q_title else f"Case Scenario (Q.{qnum})"
+                case_study = " ".join(sents[:-1])[:12000]
+                prompt_text = sents[-1]
+
+        options, correct_ltr = _build_four_options_from_solution(
+            qnum=qnum,
+            idx=len(out) + 1,
+            title=q_title,
+            stem=stem_single,
+            solution=sol_raw,
+        )
+        explanation_clean = re.sub(r"\n{2,}", "\n", sol_raw).strip()[:1200]
+        marks = max(1, int(default_marks or 1))
+
+        out.append(
+            {
+                "id": f"Q{len(out) + 1}",
+                "number": qnum,
+                "caseTitle": case_title,
+                "caseStudy": case_study,
+                "prompt": prompt_text,
+                "options": options,
+                "correctOptionId": correct_ltr,
+                "explanation": explanation_clean,
+                "marks": marks,
+            }
+        )
+
+    return out
+
+
+async def convert_solved_questions_with_ai(
+    solved_questions: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Optionally polish 4-option distractors for solved topic-wise questions via Groq when GROQ_API_KEY is set,
+    preserving exact question count, numbers, prompts, caseStudies, and explanations."""
+    api_key = (os.environ.get("GROQ_API_KEY") or "").strip()
+    if not api_key or not solved_questions:
+        return solved_questions
+    try:
+        import httpx
+    except Exception:
+        return solved_questions
+
+    system_prompt = (
+        "You convert CA Intermediate solved practical/conceptual questions into crisp 4-option ICAI MCQs (A, B, C, D). "
+        "For each item given, keep the exact factual answer from its Solution as the correct option and craft 3 plausible "
+        "ICAI accounting trap distractors. Return strict JSON ONLY: "
+        "{\"items\": [{\"index\": 1, \"options\": [{\"id\":\"A\",\"text\":\"...\"},{\"id\":\"B\",\"text\":\"...\"},"
+        "{\"id\":\"C\",\"text\":\"...\"},{\"id\":\"D\",\"text\":\"...\"}], \"correctOptionId\": \"B\"}]}"
+    )
+
+    updated = [dict(q) for q in solved_questions]
+    async with httpx.AsyncClient(timeout=40.0) as client:
+        for b_start in range(0, len(updated), 8):
+            batch = updated[b_start : b_start + 8]
+            lines = []
+            for offset, q in enumerate(batch):
+                g_idx = b_start + offset + 1
+                ctx = (f"{q.get('caseStudy')} " if q.get("caseStudy") else "") + str(q.get("prompt") or "")
+                lines.append(
+                    f"Item {g_idx} (Q.{q.get('number')}): {ctx[:340]}\n"
+                    f"Official Solution: {str(q.get('explanation') or '')[:360]}"
+                )
+            user_msg = "\n\n".join(lines)
+            for model in GROQ_PARSE_MODELS:
+                try:
+                    resp = await client.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        json={
+                            "model": model,
+                            "temperature": 0.1,
+                            "max_tokens": 2000,
+                            "response_format": {"type": "json_object"},
+                            "messages": [
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": user_msg},
+                            ],
+                        },
+                    )
+                    if resp.status_code != 200:
+                        continue
+                    msg = (resp.json().get("choices") or [{}])[0].get("message") or {}
+                    parsed = _extract_json_dict((msg.get("content") or "").strip())
+                    items = parsed.get("items") if isinstance(parsed, dict) else None
+                    if isinstance(items, list) and items:
+                        for it in items:
+                            if not isinstance(it, dict):
+                                continue
+                            idx_val = it.get("index")
+                            ans_ltr = _normalize_letter(it.get("correctOptionId"))
+                            raw_opts = it.get("options")
+                            if (
+                                isinstance(idx_val, int)
+                                and 1 <= idx_val <= len(updated)
+                                and ans_ltr in VALID_LETTERS
+                                and isinstance(raw_opts, list)
+                                and len(raw_opts) == 4
+                            ):
+                                norm_opts = []
+                                for o_i, ro in enumerate(raw_opts):
+                                    if isinstance(ro, dict) and str(ro.get("text") or "").strip():
+                                        norm_opts.append(
+                                            {"id": VALID_LETTERS[o_i], "text": _clean_text(str(ro["text"]))}
+                                        )
+                                if len(norm_opts) == 4:
+                                    updated[idx_val - 1]["options"] = norm_opts
+                                    updated[idx_val - 1]["correctOptionId"] = ans_ltr
+                        break
+                except Exception as exc:
+                    logger.warning("[live-quiz-pdf] Solved-Q AI polish %s skipped: %s", model, type(exc).__name__)
+    return updated
+
+
 async def extract_daily_mcqs(
     *,
     pdf_bytes: Optional[bytes] = None,
@@ -1515,7 +2106,8 @@ async def extract_daily_mcqs(
             ],
         }
 
-    regex_questions = parse_mcqs_from_text(cleaned, default_marks=default_marks)
+    # Pass combined_text so 2-column option spacing is preserved during option boundary detection
+    regex_questions = parse_mcqs_from_text(combined_text, default_marks=default_marks)
     ai_questions = await parse_mcqs_with_ai(cleaned, default_marks=default_marks)
 
     method = "deterministic"
@@ -1553,6 +2145,41 @@ async def extract_daily_mcqs(
                         rq["caseTitle"] = aq.get("caseTitle") or "Case Scenario"
             final_questions = regex_questions
             method = "deterministic+ai"
+
+    # Fallback A: Topic-Wise Summary / Solved Practical Questions PDF (e.g. "Question 6 — ... Solution ...")
+    if not final_questions:
+        solved_mcqs = convert_solved_questions_from_text(combined_text, default_marks=default_marks)
+        if solved_mcqs:
+            had_ai_key = bool((os.environ.get("GROQ_API_KEY") or "").strip())
+            if had_ai_key:
+                solved_mcqs = await convert_solved_questions_with_ai(solved_mcqs)
+            final_questions = solved_mcqs
+            method = "solved_questions+ai" if had_ai_key else "solved_questions_mcq"
+            warnings.append(
+                f"Auto-converted {len(solved_mcqs)} solved topic-wise question(s) from this Summary/Notes PDF into 4-option Live Quiz MCQs with official answers & solutions — review options below before publishing."
+            )
+
+    # Fallback B: Detect if Mentor uploaded a Separate Answer Key / Suggested Solutions PDF into Step 1A
+    if not final_questions:
+        ans_only_map, _ = parse_answer_key_with_order(cleaned, _skip_reprinted_mcqs=True)
+        if len(ans_only_map) >= 2:
+            return {
+                "ok": False,
+                "detectedAsAnswerKeyPdf": True,
+                "detectedAnswerCount": len(ans_only_map),
+                "pageCount": page_count,
+                "answerPageCount": 0,
+                "matchedAnswerCount": 0,
+                "extractionMethod": "answer_key_detected",
+                "questionCount": 0,
+                "missingAnswerKeyCount": 0,
+                "missingAnswerCount": 0,
+                "questions": [],
+                "warnings": warnings + [
+                    f"This file contains {len(ans_only_map)} Answer Key / Suggested Solution entries (no question stems). "
+                    "Placed in Step 1B — now upload your Questions PDF in Step 1A to pair them automatically!"
+                ],
+            }
 
     answer_page_count = 0
     matched_answer_count = 0

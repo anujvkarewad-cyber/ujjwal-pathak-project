@@ -633,6 +633,7 @@ async def _sorted_submitted_rows(
 async def live_quiz_pdf_health():
     """Verify PyMuPDF + pypdf are installed and extract both 1-PDF and 2-PDF (Questions + separate Answer PDF) in-memory."""
     from live_quiz_pdf import (
+        convert_solved_questions_from_text,
         extract_pdf_pages_text,
         parse_answer_key_from_text,
         parse_mcqs_from_text,
@@ -642,6 +643,7 @@ async def live_quiz_pdf_health():
     has_pypdf = False
     extracted_count = 0
     separate_pdf_ok = False
+    coaching_series_ok = False
     try:
         import pymupdf
         import pypdf  # noqa: F401
@@ -680,6 +682,23 @@ async def live_quiz_pdf_health():
             and ans_map.get(1, {}).get("answer") == "C"
             and "sa 240" in (ans_map.get(1, {}).get("explanation") or "").lower()
         )
+
+        # Coaching Series (M-1 + 2x2 options + '•' bullet + NUL minus) & Topic-Wise Solved Q self-test
+        m_qs = parse_mcqs_from_text(
+            "M-1 Under AS 2, NRV equals:\n(a) Cost (b) SP less completion & selling cost\n(c) Replacement cost (d) Invoice price"
+        )
+        m_ans = parse_answer_key_from_text("ANSWER KEY\nM-1\n(b)\nSUGGESTED EXPLANATIONS\nM-1 • (b)\nNRV = 750 \x00 310 = 440.")
+        solved_qs = convert_solved_questions_from_text(
+            "Question 6 — Cost of finished goods\nClosing stock is 2,000 kg at ₹140 per kg. Calculate closing stock.\nSolution\nClosing stock = ₹2,80,000"
+        )
+        coaching_series_ok = bool(
+            len(m_qs) == 1
+            and len(m_qs[0].get("options") or []) == 4
+            and m_ans.get(1, {}).get("answer") == "B"
+            and "750 − 310" in (m_ans.get(1, {}).get("explanation") or "")
+            and len(solved_qs) == 1
+            and solved_qs[0].get("correctOptionId") in {"A", "B", "C", "D"}
+        )
     except Exception as exc:
         return {
             "ok": False,
@@ -687,15 +706,19 @@ async def live_quiz_pdf_health():
             "pypdf": has_pypdf,
             "extractedQuestions": extracted_count,
             "separatePdfSelfTestOk": separate_pdf_ok,
+            "coachingSeriesSelfTestOk": coaching_series_ok,
             "error": type(exc).__name__,
         }
 
     return {
-        "ok": bool(has_pymupdf and has_pypdf and extracted_count == 1 and separate_pdf_ok),
+        "ok": bool(
+            has_pymupdf and has_pypdf and extracted_count == 1 and separate_pdf_ok and coaching_series_ok
+        ),
         "pymupdf": has_pymupdf,
         "pypdf": has_pypdf,
         "extractedQuestions": extracted_count,
         "separatePdfSelfTestOk": separate_pdf_ok,
+        "coachingSeriesSelfTestOk": coaching_series_ok,
     }
 
 

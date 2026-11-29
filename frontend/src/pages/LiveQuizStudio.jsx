@@ -233,6 +233,19 @@ export default function LiveQuizStudio() {
         defaultMarks,
         answerFile: queuedAnswer || null,
       });
+
+      // If Mentor selected an Answer Key / Solutions PDF (e.g. "AS 2 mcq ans.pdf") in Step 1A first,
+      // auto-route it into Step 1B so the next Step 1A Questions PDF pairs with it automatically!
+      if (res?.detectedAsAnswerKeyPdf) {
+        setPendingAnswerFile(file);
+        setAnswerFileName(file.name);
+        showCalmNotice(
+          'success',
+          `Detected Answer Key / Suggested Solutions PDF (${res?.detectedAnswerCount || ''} answers in "${file.name}") — automatically queued in Step 1B! Now upload your Questions PDF in Step 1A.`
+        );
+        return;
+      }
+
       setSourceFileName(file.name);
       if (queuedAnswer) {
         setAnswerFileName(queuedAnswer.name);
@@ -257,7 +270,12 @@ export default function LiveQuizStudio() {
         method: res?.extractionMethod || 'deterministic',
       });
       if (extracted.length > 0) {
-        if (missingCnt === extracted.length && !queuedAnswer) {
+        if (String(res?.extractionMethod || '').startsWith('solved_questions')) {
+          showCalmNotice(
+            'success',
+            `Auto-converted ${extracted.length} solved topic-wise question(s) from "${file.name}" into 4-option Live Quiz MCQs with answers & workings! Review below before publishing.`
+          );
+        } else if (missingCnt === extracted.length && !queuedAnswer) {
           showCalmNotice(
             'success',
             `Extracted ${extracted.length} MCQ(s) from "${file.name}". Now upload your separate Answer Key / Solutions PDF in Step 1B!`
@@ -1073,10 +1091,10 @@ export default function LiveQuizStudio() {
                       Step 1A · Questions PDF
                     </span>
                     <h4 className="text-sm font-bold text-slate-900 mt-1">
-                      MCQ Questions Paper PDF
+                      MCQ Paper or Topic-Wise Questions PDF
                     </h4>
                     <p className="text-xs text-slate-600 mt-0.5">
-                      Extracts all numbered questions & options (A/B/C/D).
+                      Supports standard & coaching MCQs (1., Q1, M-1, Case Scenarios) plus Topic-Wise Solved Question PDFs.
                     </p>
                   </div>
                   {sourceFileName && (
