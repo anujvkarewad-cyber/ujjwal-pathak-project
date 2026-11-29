@@ -121,7 +121,7 @@ def _by_sid_from_sheet(rows: list) -> dict:
             return str(row[idx]).strip() if 0 <= idx < len(row) else ""
 
         sid = cell(i_sid).upper()
-        if not sid.startswith("UMP") or sid in ("UMP0000", "UMP9999"):
+        if not sid.startswith("UMP") or sid == "UMP0000" or "(master)" in cell(i_name).lower():
             continue
         out[sid] = {
             "studentName": cell(i_name),

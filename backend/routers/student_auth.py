@@ -35,6 +35,9 @@ ALLOWED_STUDENT_BATCHES = (
     "After Result Batch 1",
     "After Result Batch 2",
     "After Result Batch 1 with Classes",
+    "After Result Batch 1 With Classes",
+    "Last 25 days planner batch",
+    "Super 30",
 )
 
 
@@ -743,9 +746,9 @@ STUDENTS_SHEET_ID = os.environ.get(
 BATCH_DRIFT_TTL_SEC = 90
 _drift_cache: dict = {"at": None, "payload": None}
 
-# Master/test accounts are not students; their sheet row does not exist on
-# purpose and their batch is intentionally "ALL".
-BATCH_DRIFT_SKIP_IDS = {"UMP0000", "UMP9999"}
+# Master/test accounts are not students; UMP0000 is the mentor preview ID, and
+# any legacy row explicitly labelled "(Master)" is also skipped.
+BATCH_DRIFT_SKIP_IDS = {"UMP0000"}
 
 
 def batch_drift_rows(sheet_rows: list, accounts: list) -> dict:
@@ -774,16 +777,22 @@ def batch_drift_rows(sheet_rows: list, accounts: list) -> dict:
     seen: set = set()
     for row in sheet_rows[1:]:
         sid = str(row[id_col] if len(row) > id_col else "").strip().upper()
-        if not re.fullmatch(r"UMP\d{4,}", sid) or sid in BATCH_DRIFT_SKIP_IDS:
+        row_name = str(_sheet_row_name(row, header) or "")
+        account = by_sid.get(sid)
+        if (
+            not re.fullmatch(r"UMP\d{4,}", sid)
+            or sid in BATCH_DRIFT_SKIP_IDS
+            or "(master)" in row_name.lower()
+            or bool(account and account.get("master"))
+        ):
             continue
         seen.add(sid)
         sheet_batch = str(row[batch_col] if len(row) > batch_col else "").strip()
-        account = by_sid.get(sid)
         if account is None:
             if sheet_batch:
                 needs_import.append({
                     "studentId": sid,
-                    "studentName": str(_sheet_row_name(row, header) or ""),
+                    "studentName": row_name,
                     "sheetBatch": sheet_batch,
                 })
             continue
@@ -1244,6 +1253,59 @@ async def run_account_reset(request: Request, force: bool = False):
     if not settings.dev_auth_bypass:
         await require_mentor(request)
     return await reset_accounts(force=force)
+
+
+@router.get("/ump9999-status")
+async def ump9999_reset_status():
+    """Public non-sensitive health check for UMP9999 account reset readiness."""
+    from account_reset import MARKER_KEY_UMP9999, UMP9999_STUDENT_ID, ump9999_marker_doc
+
+    db = get_db()
+    doc = await db[STUDENT_ACCOUNTS].find_one(
+        {"studentId": UMP9999_STUDENT_ID},
+        {
+            "_id": 0,
+            "studentId": 1,
+            "accessEnabled": 1,
+            "removedAt": 1,
+            "status": 1,
+            "master": 1,
+            "passwordHash": 1,
+            "passwordChanged": 1,
+            "forcePasswordChange": 1,
+            "attempt": 1,
+            "batch": 1,
+        },
+    )
+    marker = await ump9999_marker_doc()
+    access_ok = bool(
+        doc
+        and doc.get("accessEnabled") is not False
+        and not doc.get("removedAt")
+        and str(doc.get("status") or "").lower() != "removed"
+        and _attempt_access_allowed(str(doc.get("attempt") or ""), str(doc.get("batch") or ""))
+    )
+    return {
+        "studentId": UMP9999_STUDENT_ID,
+        "key": MARKER_KEY_UMP9999,
+        "exists": bool(doc),
+        "accessEnabled": access_ok,
+        "master": bool(doc and doc.get("master")),
+        "hasPasswordHash": bool(doc and doc.get("passwordHash")),
+        "forcePasswordChange": bool(doc and doc.get("forcePasswordChange")),
+        "resetApplied": bool(marker),
+        "loginSelfTestOk": bool(marker and marker.get("loginSelfTestOk")),
+    }
+
+
+@router.post("/reset-ump9999")
+async def trigger_ump9999_reset(request: Request, force: bool = True):
+    """Mentor-only manual trigger for UMP9999 complete account reset."""
+    from account_reset import reset_ump9999_complete
+
+    if not settings.dev_auth_bypass:
+        await require_mentor(request)
+    return await reset_ump9999_complete(force=force)
 
 
 class SaveWhatsAppBody(BaseModel):

@@ -61,7 +61,7 @@ async def roster():
         def cell(i):
             return str(row[i] or "").strip() if i is not None and i < len(row) else ""
         sid = cell(si).upper()
-        if not re.fullmatch(r"UMP\d{4,}", sid) or sid in {"UMP0000", "UMP9999"}:
+        if not re.fullmatch(r"UMP\d{4,}", sid) or sid == "UMP0000" or "(master)" in cell(ni).lower():
             continue
         if sid in seen:
             raise HTTPException(503, "Duplicate Student IDs in authoritative roster. Resolve before proceeding.")

@@ -231,10 +231,10 @@ def coverage_of(sheet_rows: list, accounts: list) -> dict:
     pending: list = []
     for row in sheet_rows[1:]:
         sid = str(row[id_col] if len(row) > id_col else "").strip().upper()
-        if not sid.startswith("UMP") or sid in ("UMP0000", "UMP9999"):
-            continue  # master logins are not students and carry no sheet row
+        if not sid.startswith("UMP") or sid == "UMP0000":
+            continue  # UMP0000 is the mentor preview login
         account = by_sid.get(sid)
-        if account is None or account.get("removedAt"):
+        if account is None or account.get("removedAt") or account.get("master"):
             continue
         value = str(row[pwd_col] if len(row) > pwd_col else "").strip()
         hashed = str(account.get("passwordHash") or "")

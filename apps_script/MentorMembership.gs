@@ -12,8 +12,8 @@ function mentorChangeMembership_(payload) {
   const batch = String(payload.batch || '').trim();
   const group = String(payload.group || '').trim();
   const op = String(payload.operationId || '');
-  const allowedBatches = ['Before Result Batch 1', 'Before Result Batch 2', 'After Result Batch 1', 'After Result Batch 2'];
-  if (!/^UMP\d{4,}$/.test(sid) || ['UMP0000', 'UMP9999'].indexOf(sid) >= 0 || allowedBatches.indexOf(batch) < 0 || ['Group 1', 'Group 2', 'Both'].indexOf(group) < 0 || !/^[a-zA-Z0-9:-]{10,100}$/.test(op)) return { success: false, code: 'invalid_request' };
+  const allowedBatches = ['Before Result Batch 1', 'Before Result Batch 2', 'After Result Batch 1', 'After Result Batch 2', 'After Result Batch 1 with Classes', 'After Result Batch 1 With Classes', 'Last 25 days planner batch', 'Super 30'];
+  if (!/^UMP\d{4,}$/.test(sid) || ['UMP0000'].indexOf(sid) >= 0 || allowedBatches.indexOf(batch) < 0 || ['Group 1', 'Group 2', 'Both'].indexOf(group) < 0 || !/^[a-zA-Z0-9:-]{10,100}$/.test(op)) return { success: false, code: 'invalid_request' };
   const expectedBatch = String(payload.expectedBatch || '').trim();
   const expectedGroup = String(payload.expectedGroup || '').trim();
   if (!expectedBatch || !expectedGroup) return { success: false, code: 'expected_membership_required' };
