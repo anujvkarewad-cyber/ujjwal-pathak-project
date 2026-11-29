@@ -106,6 +106,19 @@ PY
   echo "== ready revision $DEPLOYED_REVISION (no production traffic)"
 }
 
+build_frontend_bundle() {
+  local dest="$1"
+  echo "== building frontend bundle locally from committed tree"
+  git -C "$ROOT" diff --quiet HEAD -- frontend || die "uncommitted changes in frontend/ — refusing to deploy"
+  if [[ ! -d "$ROOT/frontend/node_modules" ]]; then
+    ( cd "$ROOT/frontend" && npm ci --no-audit --no-fund )
+  fi
+  ( cd "$ROOT/frontend" && rm -rf build && CI=false GENERATE_SOURCEMAP=false npm run build )
+  mkdir -p "$dest"
+  cp -a "$ROOT/frontend/build/." "$dest/"
+  rm -rf "$ROOT/frontend/build"
+}
+
 if [[ "$WHAT" == "both" ]]; then
   BASE_REVISION="$(gcloud run services describe "$SERVICE" --region="$REGION" --project="$PROJECT" --format='value(status.latestReadyRevisionName)')"
   [[ -n "$BASE_REVISION" ]] || die "Cloud Run has no ready revision to use as base"
@@ -114,20 +127,15 @@ if [[ "$WHAT" == "both" ]]; then
   BASE="$(revision_digest "$BASE_REVISION")"
   echo "== combined frontend+backend base revision $BASE_REVISION repo $BASE_REPO digest $BASE"
   CTX="$(mktemp -d)"
-  mkdir -p "$CTX/fe_src" "$CTX/be_src"
-  git -C "$ROOT" archive HEAD frontend | tar -x -C "$CTX/fe_src" --strip-components=1
+  mkdir -p "$CTX/fe_build" "$CTX/be_src"
+  build_frontend_bundle "$CTX/fe_build"
   git -C "$ROOT" archive HEAD backend | tar -x -C "$CTX/be_src" --strip-components=1
   rm -rf "$CTX/be_src/tests"
   cat > "$CTX/Dockerfile" <<EOF
-FROM node:20-bookworm-slim AS fe
-WORKDIR /fe
-COPY fe_src/ .
-RUN npm ci --no-audit --no-fund && CI=false GENERATE_SOURCEMAP=false npx craco build
-
 FROM ${BASE_REPO}@$BASE
 USER root
 RUN rm -rf /app/frontend/build /app/backend/routers /app/pool && rm -f /app/backend/*.py
-COPY --from=fe /fe/build /app/frontend/build
+COPY fe_build/ /app/frontend/build
 COPY be_src/ /app/backend/
 RUN chown -R appuser:appuser /app/frontend /app/backend && chmod -R u+rwX,go+rX /app/frontend /app/backend
 USER appuser
@@ -142,18 +150,13 @@ elif [[ "$WHAT" == "frontend" ]]; then
   BASE="$(revision_digest "$BASE_REVISION")"
   echo "== current base revision $BASE_REVISION repo $BASE_REPO digest $BASE"
   CTX="$(mktemp -d)"
-  # only committed code ships; the SPA source lives in frontend/
-  git -C "$ROOT" archive HEAD frontend | tar -x -C "$CTX" --strip-components=1
+  mkdir -p "$CTX/fe_build"
+  build_frontend_bundle "$CTX/fe_build"
   cat > "$CTX/Dockerfile" <<EOF
-FROM node:20-bookworm-slim AS fe
-WORKDIR /fe
-COPY . .
-RUN npm ci --no-audit --no-fund && CI=false GENERATE_SOURCEMAP=false npx craco build
-
 FROM ${BASE_REPO}@$BASE
 USER root
 RUN rm -rf /app/frontend/build
-COPY --from=fe /fe/build /app/frontend/build
+COPY fe_build/ /app/frontend/build
 RUN chown -R appuser:appuser /app/frontend && chmod -R u+rwX,go+rX /app/frontend
 USER appuser
 EOF
