@@ -87,12 +87,12 @@ Path(config_path).write_text(json.dumps(config, indent=2) + chr(10))
 PY
   (
     cd "$ctx"
-    gcloud beta builds submit --config=cloudbuild.json --project="$PROJECT" \
+    gcloud builds submit --config=cloudbuild.json --project="$PROJECT" \
       --region="$REGION" --timeout=30m --quiet \
     || {
       echo "== retrying $kind Cloud Build once after transient build failure"
       sleep 5
-      gcloud beta builds submit --config=cloudbuild.json --project="$PROJECT" \
+      gcloud builds submit --config=cloudbuild.json --project="$PROJECT" \
         --region="$REGION" --timeout=30m --quiet
     }
   )

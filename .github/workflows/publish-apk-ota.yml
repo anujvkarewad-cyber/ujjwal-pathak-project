@@ -1,0 +1,62 @@
+name: Publish APK Live OTA
+
+on:
+  workflow_dispatch:
+    inputs:
+      message:
+        description: "OTA release note"
+        required: false
+        default: "Chapter Solved Questions (Home + Tracker)"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: publish-apk-ota
+  cancel-in-progress: false
+
+jobs:
+  publish-apk-ota:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout mentor repo
+        uses: actions/checkout@v4
+        with:
+          path: mentor-repo
+          fetch-depth: 1
+
+      - name: Checkout student-dashboard-frontend and apply recovery patch
+        run: |
+          git clone --depth 1 https://github.com/anujvkarewad-cyber/student-dashboard-frontend.git student-repo
+          cd student-repo
+          if git apply --check "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-dashboard-recovery.patch" 2>/dev/null; then
+            git apply "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-dashboard-recovery.patch"
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Verify tests, TypeScript & OTA fingerprint, then publish EAS Update
+        working-directory: student-repo/mobile
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          UPM_OTA_ENABLED: "1"
+          UPM_OTA_CHANNEL: "production"
+          EAS_PROJECT_ID: "fc2cb9eb-e3f0-40b2-9a74-7c996902602c"
+          EXPO_PUBLIC_API_BASE_URL: "https://student-dashboard-566076646952.asia-south1.run.app"
+          EXPO_PUBLIC_BACKEND_MODE: "live"
+          EXPO_PUBLIC_ALLOW_MODE_SWITCH: "false"
+        run: |
+          if [ -z "${EXPO_TOKEN:-}" ]; then
+            echo "::error title=Missing EXPO_TOKEN::Add EXPO_TOKEN in ujjwal-pathak-project Settings -> Secrets and variables -> Actions, then click Re-run jobs."
+            exit 1
+          fi
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm test
+          npm run typecheck
+          node tools/ota-preflight.cjs --publish
+          npx --yes eas-cli@25.2.0 env:exec production "eas update --channel production --platform android --environment production --message '${{ inputs.message || 'Chapter Solved Questions (Home + Tracker)' }}' --non-interactive"
+          echo "::notice title=APK Live OTA Published::Successfully published OTA to Expo channel production (runtimeVersion 7be1710a01174bc61c7f6e6e6243247b0b905d68)."
