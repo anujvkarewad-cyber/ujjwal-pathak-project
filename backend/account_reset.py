@@ -42,7 +42,25 @@ from datetime import datetime, timezone
 from typing import Iterable, Mapping, Optional
 
 from auth import hash_password
-from db import MIGRATIONS, STUDENT_ACCOUNTS, get_db
+from db import (
+    ANALYTICS_CONSENTS,
+    ANALYTICS_FOLLOWUPS,
+    ANALYTICS_SUMMARIES,
+    ANALYTICS_TEST_HISTORY,
+    ANALYTICS_TRENDS,
+    ANSWER_SHEET_FILES,
+    DASHBOARD_STUDENTS,
+    DEVICE_TOKENS,
+    MIGRATIONS,
+    STUDENT_ACCESS_EVENTS,
+    STUDENT_ACCOUNTS,
+    STUDENT_MCQ_ATTEMPTS,
+    STUDENT_MESSAGES,
+    STUDENT_OFFICIAL_DAILY_SETS,
+    STUDENT_SOLVED_SHEETS,
+    STUDENT_TARGET_PROGRESS,
+    get_db,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +69,35 @@ RESET_STUDENT_IDS: tuple[str, ...] = ("UMP0043", "UMP0081", "UMP0088", "UMP0090"
 
 # Idempotency marker key (bump the suffix only for a genuinely new reset).
 MARKER_KEY = "account_reset_2026_10_four_accounts"
+
+# Complete one-shot account reset for UMP9999 (reassigned from old Admin Master
+# test slot to real enrolled student in the Students sheet).
+UMP9999_STUDENT_ID = "UMP9999"
+MARKER_KEY_UMP9999 = "account_reset_2026_11_29_ump9999_complete"
+
+_UMP9999_STUDENT_COLLECTIONS: tuple[str, ...] = (
+    DASHBOARD_STUDENTS,
+    STUDENT_SOLVED_SHEETS,
+    STUDENT_MCQ_ATTEMPTS,
+    STUDENT_OFFICIAL_DAILY_SETS,
+    STUDENT_TARGET_PROGRESS,
+    ANALYTICS_CONSENTS,
+    ANALYTICS_SUMMARIES,
+    ANALYTICS_TRENDS,
+    ANALYTICS_FOLLOWUPS,
+    ANALYTICS_TEST_HISTORY,
+    ANSWER_SHEET_FILES,
+    STUDENT_MESSAGES,
+    STUDENT_ACCESS_EVENTS,
+    DEVICE_TOKENS,
+    "student_leave",
+    "student_absent",
+)
+_UMP9999_ID_KEYED_COLLECTIONS: tuple[str, ...] = (
+    "mentor_workspace_membership_locks",
+    "workspace_session_limits",
+    "login_failures",
+)
 
 # Fields the reset is allowed to write. Anything else on the document is
 # preserved exactly as-is.
@@ -228,13 +275,189 @@ async def reset_accounts(
     }
 
 
+async def ump9999_marker_doc() -> Optional[dict]:
+    db = get_db()
+    return await db[MIGRATIONS].find_one({"key": MARKER_KEY_UMP9999})
+
+
+async def reset_ump9999_complete(
+    force: bool = False,
+    sheet_rows: Optional[list] = None,
+) -> dict:
+    """Completely reset UMP9999 to its clean Students-sheet profile & password.
+
+    Wipes leftover Admin (Master) / test records across every student collection,
+    clears login rate-limit lockouts, replaces the student_accounts document with
+    the live Students-sheet row (reading the Sheet password at runtime so no
+    secret is ever committed to Git), forces password change on first sign-in,
+    and records an idempotency marker in ``migrations``.
+    """
+    import login_failures
+    import password_sheet_sync
+    from routers import dashboard_access
+    from routers.student_auth import (
+        IST,
+        _check_credentials,
+        _missing_account_sheet_cell,
+        _missing_account_sheet_columns,
+        _sheet_students_rows,
+        normalize_student_id,
+    )
+
+    db = get_db()
+    existing_marker = await ump9999_marker_doc()
+    if existing_marker is not None and not force:
+        logger.info("[account-reset-ump9999] marker %s present — nothing to do", MARKER_KEY_UMP9999)
+        return {
+            "ok": True,
+            "applied": False,
+            "skipped": True,
+            "reason": "already_applied",
+            "key": MARKER_KEY_UMP9999,
+            "studentId": UMP9999_STUDENT_ID,
+            "appliedAt": existing_marker.get("appliedAt"),
+            "loginSelfTestOk": bool(existing_marker.get("loginSelfTestOk")),
+        }
+
+    rows = sheet_rows if sheet_rows is not None else await _sheet_students_rows()
+    if not rows:
+        logger.warning("[account-reset-ump9999] Students sheet returned no rows — will retry next boot")
+        return {
+            "ok": True,
+            "applied": False,
+            "skipped": True,
+            "reason": "sheet_empty",
+            "key": MARKER_KEY_UMP9999,
+            "studentId": UMP9999_STUDENT_ID,
+        }
+
+    cols = _missing_account_sheet_columns(rows[0])
+    target_row = None
+    for row in rows[1:]:
+        sid = normalize_student_id(_missing_account_sheet_cell(row, cols.get("studentId")))
+        if sid == UMP9999_STUDENT_ID:
+            target_row = row
+            break
+
+    if target_row is None:
+        logger.warning("[account-reset-ump9999] %s not found in Students sheet — will retry next boot", UMP9999_STUDENT_ID)
+        return {
+            "ok": True,
+            "applied": False,
+            "skipped": True,
+            "reason": "sheet_row_not_found",
+            "key": MARKER_KEY_UMP9999,
+            "studentId": UMP9999_STUDENT_ID,
+        }
+
+    def read_cell(key: str) -> str:
+        return _missing_account_sheet_cell(target_row, cols.get(key))
+
+    sheet_password = read_cell("password")
+    markers = tuple(prefix.upper() for prefix in password_sheet_sync.MARKER_PREFIXES)
+    if not sheet_password or sheet_password.upper().startswith(markers):
+        logger.warning("[account-reset-ump9999] %s password cell blank or marker — will retry next boot", UMP9999_STUDENT_ID)
+        return {
+            "ok": True,
+            "applied": False,
+            "skipped": True,
+            "reason": "sheet_password_unavailable",
+            "key": MARKER_KEY_UMP9999,
+            "studentId": UMP9999_STUDENT_ID,
+        }
+
+    wiped_counts: dict[str, int] = {}
+    for col_name in _UMP9999_STUDENT_COLLECTIONS:
+        res = await db[col_name].delete_many({"studentId": UMP9999_STUDENT_ID})
+        if getattr(res, "deleted_count", 0):
+            wiped_counts[col_name] = int(res.deleted_count)
+    for col_name in _UMP9999_ID_KEYED_COLLECTIONS:
+        res = await db[col_name].delete_many({"_id": UMP9999_STUDENT_ID})
+        if getattr(res, "deleted_count", 0):
+            wiped_counts[col_name] = int(res.deleted_count)
+    dashboard_access._VERIFIED.clear()
+
+    now = _now()
+    phone = read_cell("phone")
+    attempt_raw = read_cell("attempt") or "Jan 2027"
+    if attempt_raw.startswith("2027-01"):
+        attempt_raw = "Jan 2027"
+    clean_account = {
+        "studentId": UMP9999_STUDENT_ID,
+        "studentName": read_cell("studentName") or UMP9999_STUDENT_ID,
+        "email": read_cell("email"),
+        "caLevel": read_cell("caLevel") or "CA Intermediate",
+        "group": read_cell("group") or "Group 2",
+        "attempt": attempt_raw,
+        "batch": read_cell("batch") or "Last 25 days planner batch",
+        "phone": phone,
+        "whatsapp": phone,
+        "address": read_cell("address"),
+        "joinedOn": read_cell("joinedOn") or datetime.now(IST).date().isoformat(),
+        "accessEnabled": True,
+        "master": False,
+        "passwordHash": hash_password(sheet_password),
+        "passwordChanged": False,
+        "forcePasswordChange": True,
+        "sheetPasswordResyncPending": False,
+        "passwordResetAt": now,
+        "passwordResetBy": MARKER_KEY_UMP9999,
+        "createdAt": now,
+        "updatedAt": now,
+    }
+    await db[STUDENT_ACCOUNTS].replace_one(
+        {"studentId": UMP9999_STUDENT_ID},
+        clean_account,
+        upsert=True,
+    )
+
+    self_test = await _check_credentials(UMP9999_STUDENT_ID, sheet_password)
+    login_ok = bool(self_test.get("success"))
+
+    marker = {
+        "key": MARKER_KEY_UMP9999,
+        "appliedAt": now,
+        "studentId": UMP9999_STUDENT_ID,
+        "forced": bool(force),
+        "wipedCollections": wiped_counts,
+        "loginSelfTestOk": login_ok,
+        "note": (
+            "Complete reset of UMP9999 from legacy Admin (Master) slot to clean "
+            "enrolled student profile and Students-sheet password."
+        ),
+    }
+    await db[MIGRATIONS].update_one({"key": MARKER_KEY_UMP9999}, {"$set": marker}, upsert=True)
+    logger.info(
+        "[account-reset-ump9999] %s reset complete (loginSelfTestOk=%s, wiped=%s)",
+        UMP9999_STUDENT_ID,
+        login_ok,
+        wiped_counts,
+    )
+    return {
+        "ok": True,
+        "applied": True,
+        "skipped": False,
+        "key": MARKER_KEY_UMP9999,
+        "studentId": UMP9999_STUDENT_ID,
+        "appliedAt": now,
+        "wipedCollections": wiped_counts,
+        "loginSelfTestOk": login_ok,
+    }
+
+
 async def run_account_reset_on_boot() -> Optional[dict]:
     """Startup hook. Never raises — a failed reset must not take the API down."""
+    force = _truthy(os.environ.get(_FORCE_ENV, ""))
+    four_summary = None
     try:
-        return await reset_accounts(force=_truthy(os.environ.get(_FORCE_ENV, "")))
+        four_summary = await reset_accounts(force=force)
     except Exception:  # pragma: no cover - defensive
         logger.exception("[account-reset] failed")
-        return None
+    try:
+        await reset_ump9999_complete(force=force)
+    except Exception:  # pragma: no cover - defensive
+        logger.exception("[account-reset-ump9999] failed")
+    return four_summary
 
 
 async def _main() -> None:  # pragma: no cover - manual operator tool

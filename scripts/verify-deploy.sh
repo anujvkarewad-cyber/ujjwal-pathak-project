@@ -92,9 +92,16 @@ if [[ -z "$spec" ]]; then
 else
   for path in /api/mentor-workspace/send /api/mentor-workspace/review /api/notes-inbox \
               /api/notes-inbox/skip /api/notes-inbox/unskip /api/messages/send /api/messages/reply \
-              /api/student-targets/all-progress /api/student-dashboard/solved-question-chapters; do
+              /api/student-targets/all-progress /api/student-dashboard/solved-question-chapters \
+              /api/student-auth/ump9999-status; do
     if printf '%s' "$spec" | grep -q "\"$path\""; then ok "route $path deployed"; else bad "route $path NOT deployed"; fi
   done
+  ump9999_status=$(curl -fsS --max-time 30 "$URL/api/student-auth/ump9999-status" 2>/dev/null) || ump9999_status=""
+  if [[ -n "$ump9999_status" ]] && printf '%s' "$ump9999_status" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("exists") and d.get("accessEnabled") and not d.get("master") and d.get("hasPasswordHash") and d.get("resetApplied") and d.get("loginSelfTestOk") else 1)'; then
+    ok "UMP9999 complete reset verified live: $ump9999_status"
+  else
+    bad "UMP9999 complete reset check failed: ${ump9999_status:-no response}"
+  fi
   if printf '%s' "$spec" | python3 -c 'import json,sys; schema=json.load(sys.stdin)["components"]["schemas"]["TestCreate"]; required=schema.get("required", []); sys.exit(0 if "chapters" in required and "title" not in required else 1)'; then
     ok "TestCreate requires chapters and allows an optional title"
   else
