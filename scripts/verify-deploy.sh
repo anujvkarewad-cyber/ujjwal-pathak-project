@@ -81,7 +81,9 @@ else
                 "This chapter selection filters the MCQ question bank for" \
                 "sq-chapter-locked-cohort" \
                 "After Result Batch 1 With Classes" \
-                "Last 25 days planner batch"; do
+                "Last 25 days planner batch" \
+                "live-quiz-studio" \
+                "UMP0000 Live Test Gate Active"; do
     if [[ "$js" == *"$marker"* ]]; then ok "bundle includes '$marker'"; else bad "bundle is missing '$marker' — stale frontend is still serving"; fi
   done
   # 2f. advisory only: the old batch-wide pill must not come back
@@ -96,7 +98,8 @@ else
   for path in /api/mentor-workspace/send /api/mentor-workspace/review /api/notes-inbox \
               /api/notes-inbox/skip /api/notes-inbox/unskip /api/messages/send /api/messages/reply \
               /api/student-targets/all-progress /api/student-dashboard/solved-question-chapters \
-              /api/student-auth/ump9999-status; do
+              /api/student-auth/ump9999-status /api/live-quiz/mentor/quizzes \
+              /api/live-quiz/mentor/parse-pdf /api/live-quiz/student/list; do
     if printf '%s' "$spec" | grep -q "\"$path\""; then ok "route $path deployed"; else bad "route $path NOT deployed"; fi
   done
   ump9999_status=$(curl -fsS --max-time 30 "$URL/api/student-auth/ump9999-status" 2>/dev/null) || ump9999_status=""
@@ -130,7 +133,7 @@ else
 fi
 
 # 4. SPA deep links must serve the app (not a 404) — students/profiles open by URL
-for path in "/" "/students" "/students/UMP0011" "/batches" "/target-plans" "/messages" "/notes-inbox"; do
+for path in "/" "/students" "/students/UMP0011" "/batches" "/target-plans" "/messages" "/notes-inbox" "/daily-live-quiz"; do
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$URL$path")
   if [[ "$code" == "200" ]]; then ok "page $path ($code)"; else bad "page $path returned $code"; fi
 done

@@ -29,6 +29,7 @@ const TABS = [
 ];
 // Only tools without a scoped workspace tab belong in this secondary directory.
 const EXISTING_TOOLS = [
+  ['/daily-live-quiz', 'Daily Live Quiz'],
   ['/solved-questions', 'Solved questions & sheets'],
   ['/mcq-scores', 'MCQ scores'], ['/notes-inbox', 'Notes inbox'], ['/workbooks', 'Audit & SM workbooks'],
   ['/daily-targets', 'Daily targets'], ['/target-plans', 'Target plans'], ['/reports', 'Reports'],

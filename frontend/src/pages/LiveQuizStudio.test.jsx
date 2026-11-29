@@ -1,0 +1,159 @@
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import LiveQuizStudio from './LiveQuizStudio';
+import {
+  createMentorLiveQuiz,
+  listMentorLiveQuizzes,
+  parseLiveQuizPdf,
+  resetTestStudentAttempt,
+  updateLiveQuizSettings,
+} from '@/api/liveQuiz';
+
+jest.mock('@/api/liveQuiz', () => ({
+  listMentorLiveQuizzes: jest.fn(),
+  parseLiveQuizPdf: jest.fn(),
+  createMentorLiveQuiz: jest.fn(),
+  patchMentorLiveQuiz: jest.fn(),
+  publishMentorLiveQuiz: jest.fn(),
+  resetTestStudentAttempt: jest.fn(),
+  updateLiveQuizSettings: jest.fn(),
+  getMentorLiveQuiz: jest.fn(),
+  getMentorLiveQuizResults: jest.fn(),
+  deleteMentorLiveQuiz: jest.fn(),
+}));
+
+const flush = async () => {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 0));
+  });
+};
+
+describe('LiveQuizStudio', () => {
+  let container;
+  let root;
+
+  beforeEach(() => {
+    global.IS_REACT_ACT_ENVIRONMENT = true;
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+    jest.clearAllMocks();
+    listMentorLiveQuizzes.mockResolvedValue({
+      ok: true,
+      settings: {
+        rolloutMode: 'ump0000_only',
+        testStudentIds: ['UMP0000'],
+        defaultMaxParticipants: 300,
+      },
+      quizzes: [
+        {
+          quizId: 'LQ-20261128-AAA111',
+          title: 'Daily MCQ — Audit SA 200',
+          group: 'Group 1',
+          subject: 'Audit',
+          windowStart: '2026-11-28T20:00:00+05:30',
+          windowEnd: '2026-11-28T20:30:00+05:30',
+          durationMinutes: 30,
+          questionCount: 10,
+          totalMarks: 10,
+          maxParticipants: 300,
+          joinedCount: 0,
+          submittedCount: 0,
+          ump0000Attempted: true,
+          status: 'published',
+          phase: 'upcoming',
+        },
+      ],
+    });
+  });
+
+  afterEach(async () => {
+    await act(async () => root.unmount());
+    container.remove();
+  });
+
+  test('renders UMP0000 Live Test Gate, 300 seat badge, and Reset UMP0000 control', async () => {
+    await act(async () => {
+      root.render(<LiveQuizStudio />);
+    });
+    await flush();
+
+    expect(container.textContent).toContain('UMP0000 Live Test Gate Active');
+    expect(container.textContent).toContain('Up to 300 Concurrent Seats');
+    expect(container.textContent).toContain('Daily MCQ — Audit SA 200');
+    expect(container.textContent).toContain('Group 1');
+
+    const resetBtn = [...container.querySelectorAll('button')].find((b) =>
+      b.textContent.includes('Reset UMP0000')
+    );
+    expect(resetBtn).toBeTruthy();
+
+    resetTestStudentAttempt.mockResolvedValueOnce({ ok: true, deletedCount: 1 });
+    await act(async () => {
+      resetBtn.click();
+    });
+    await flush();
+    expect(resetTestStudentAttempt).toHaveBeenCalledWith('LQ-20261128-AAA111', 'UMP0000');
+  });
+
+  test('uploads a Daily MCQ PDF, displays extracted questions, and publishes group-wise quiz', async () => {
+    parseLiveQuizPdf.mockResolvedValueOnce({
+      ok: true,
+      pageCount: 2,
+      questionCount: 1,
+      missingAnswerCount: 0,
+      questions: [
+        {
+          id: 'Q1',
+          prompt: 'Which standard deals with Audit Documentation?',
+          options: [
+            { id: 'A', text: 'SA 200' },
+            { id: 'B', text: 'SA 230' },
+            { id: 'C', text: 'SA 240' },
+            { id: 'D', text: 'SA 315' },
+          ],
+          correctOptionId: 'B',
+          explanation: 'SA 230 governs Audit Documentation.',
+          marks: 1,
+        },
+      ],
+    });
+    createMentorLiveQuiz.mockResolvedValueOnce({ ok: true, quiz: { quizId: 'LQ-NEW' } });
+
+    await act(async () => {
+      root.render(<LiveQuizStudio />);
+    });
+    await flush();
+
+    const composerTab = container.querySelector('[data-testid="new-live-quiz-tab"]');
+    await act(async () => {
+      composerTab.click();
+    });
+
+    const fileInput = container.querySelector('input[type="file"]');
+    const fakePdf = new File(['%PDF-1.4'], 'Audit-SA230-Daily.pdf', { type: 'application/pdf' });
+    await act(async () => {
+      Object.defineProperty(fileInput, 'files', { value: [fakePdf] });
+      fileInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+
+    expect(parseLiveQuizPdf).toHaveBeenCalled();
+    expect(container.textContent).toContain('All answer keys matched');
+    expect(container.querySelector('textarea').value).toContain('Audit Documentation');
+
+    const publishBtn = container.querySelector('[data-testid="publish-live-quiz-btn"]');
+    await act(async () => {
+      publishBtn.click();
+    });
+    await flush();
+
+    expect(createMentorLiveQuiz).toHaveBeenCalledWith(
+      expect.objectContaining({
+        group: 'Group 1',
+        maxParticipants: 300,
+        status: 'published',
+      })
+    );
+  });
+});

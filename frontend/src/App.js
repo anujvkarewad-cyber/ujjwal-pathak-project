@@ -23,6 +23,7 @@ import Leaderboard from "@/pages/Leaderboard";
 import Announcements from "@/pages/Announcements";
 import Notes from "@/pages/Notes";
 import NotesInbox from "@/pages/NotesInbox";
+import LiveQuizStudio from "@/pages/LiveQuizStudio";
 import Reports from "@/pages/Reports";
 import Tests from "@/pages/Tests";
 import Workbooks from "@/pages/Workbooks";
@@ -99,6 +100,7 @@ function App() {
           <Route path="/announcements" element={<Announcements />} />
           <Route path="/notes" element={<Notes />} />
           <Route path="/notes-inbox" element={<NotesInbox />} />
+          <Route path="/daily-live-quiz" element={<LiveQuizStudio />} />
           <Route path="/reports" element={<Reports />} />
           <Route path="/tests" element={<Tests />} />
           <Route path="/workbooks" element={<Workbooks />} />

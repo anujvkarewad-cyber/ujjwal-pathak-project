@@ -153,6 +153,8 @@ app.include_router(notes_inbox.router)
 app.include_router(target_plans.router)
 app.include_router(student_target_progress.router)
 app.include_router(smart_targets.router)
+from routers import live_quiz
+app.include_router(live_quiz.router)
 
 
 # Workbook-only surface; receipt routes and their private test-account gate stay unchanged.

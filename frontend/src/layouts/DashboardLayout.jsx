@@ -16,6 +16,7 @@ const TITLES = {
   '/announcements': { title: 'Announcements', subtitle: 'Broadcast updates to your students' },
   '/notes': { title: 'Notes', subtitle: 'Mentor notes for students' },
   '/notes-inbox': { title: 'Notes Inbox', subtitle: 'Publish waiting Drive PDFs to batches & groups' },
+  '/daily-live-quiz': { title: 'Daily Live Quiz', subtitle: 'Upload Daily MCQ PDFs, review answer keys, and run group-wise live quizzes' },
   '/reports': { title: 'Reports', subtitle: 'Detailed batch & student reports' },
   '/tests': { title: 'Tests', subtitle: 'Student test submissions and self-evaluation marks' },
   '/workbooks': { title: 'Audit & SM workbooks', subtitle: 'Mentor-reviewed source mapping and practice answer keys' },
