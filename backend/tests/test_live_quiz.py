@@ -943,3 +943,213 @@ def test_case_study_extraction_and_per_question_timer_end_to_end(client, mentor_
     assert "Apex Exports Ltd." in paper["questions"][1]["caseStudy"]
     assert paper["questions"][2]["caseStudy"] == ""
 
+
+def test_as_astra_coaching_series_mcqs_and_suggested_answers_pdf(client, mentor_headers):
+    import pymupdf
+
+    with pymupdf.open() as q_doc:
+        qp1 = q_doc.new_page()
+        qp1.insert_text(
+            (45, 55),
+            "AS- ASTRA | AS MCQ PRACTICE SERIES\n"
+            "2\n"
+            "M-1 Under AS 2, fixed production overheads are allocated based on:\n"
+            "(a) Actual production (b) Normal capacity\n"
+            "(c) Sales volume (d) Maximum plant capacity\n\n"
+            "M-2 Which statement regarding administrative overheads is INCORRECT under AS 2?\n"
+            "(a) Necessary storage costs are included (b) Variable production overheads use actual use\n"
+            "(c) Directly attributable purchase costs are included (d) Administrative overheads are always included\n\n"
+            "Case Scenario: Read the following facts and answer M-3 to M-4:\n"
+            "Zenith Traders purchased 20,000 kg of material at Rs. 155 per kg plus recoverable GST of Rs. 3,00,000 "
+            "and direct transit freight of Rs. 5,00,000. Normal transit loss is 3%. Actual receipt was 19,000 kg "
+            "and 17,600 kg was consumed.\n\n"
+            "M-3 Total cost of purchase of material is:\n"
+            "(a) Rs. 36,00,000 (b) Rs. 39,00,000\n"
+            "(c) Rs. 31,00,000 (d) Rs. 34,00,000\n",
+        )
+        qp2 = q_doc.new_page()
+        qp2.insert_text(
+            (45, 55),
+            "AS- ASTRA | AS MCQ PRACTICE SERIES\n"
+            "3\n"
+            "M-4 Value of closing stock of raw material is:\n"
+            "(a) Rs. 2,17,000 (b) Rs. 2,52,000\n"
+            "(c) Rs. 2,65,200 (d) Rs. 2,59,700\n\n"
+            "Standalone MCQs\n"
+            "M-5 A partly finished unit costs Rs. 530; completion cost is Rs. 310; selling price is Rs. 750 with 8% brokerage. Value is:\n"
+            "(a) Rs. 530 (b) Rs. 380\n"
+            "(c) Rs. 440 (d) Rs. 750\n",
+        )
+        q_pdf = q_doc.tobytes()
+
+    with pymupdf.open() as a_doc:
+        ap1 = a_doc.new_page()
+        ap1.insert_text(
+            (45, 55),
+            "AS- ASTRA • ADVANCED ACCOUNTING\nAS 2 | VALUATION OF INVENTORIES\nSUGGESTED ANSWERS",
+        )
+        ap2 = a_doc.new_page()
+        ap2.insert_text(
+            (45, 55),
+            "AS- ASTRA | AS MCQ PRACTICE SERIES\n"
+            "2\n"
+            "ANSWER KEY\n"
+            "M-1\n(b)\nM-2\n(d)\nM-3\n(a)\nM-4\n(d)\nM-5\n(b)\n"
+            "SUGGESTED EXPLANATIONS\n"
+            "M-1 • (b) Fixed production overheads allocated on normal capacity are part of conversion cost.\n"
+            "M-2 • (d) Administrative overheads are included only when they bring inventory to present location. "
+            "The Study Material key is (d), the clearly wrong statement.\n"
+            "M-3 • (a) Purchase price net of recoverable GST is Rs. 31,00,000 plus transit Rs. 5,00,000 = Rs. 36,00,000.\n",
+        )
+        ap3 = a_doc.new_page()
+        ap3.insert_text(
+            (45, 55),
+            "AS- ASTRA | AS MCQ PRACTICE SERIES\n"
+            "3\n"
+            "M-4 • (d)\n"
+            "Closing stock = 19,000 kg - 17,600 kg = 1,400 kg valued at normal rate = Rs. 2,59,700.\n"
+            "M-5 • (b) NRV = 750 - 310 - 60 = Rs. 380, lower than cost Rs. 530.\n",
+        )
+        a_pdf = a_doc.tobytes()
+
+    # Also verify NUL-byte minus restoration directly on raw answer text
+    from live_quiz_pdf import parse_answer_key_from_text
+
+    nul_map = parse_answer_key_from_text("M-5 • (b) NRV = 750 \x00 310 \x00 60 = ₹380")
+    assert nul_map[5]["answer"] == "B"
+    assert "750 − 310 − 60 = ₹380" in nul_map[5]["explanation"]
+
+    res = client.post(
+        "/api/live-quiz/mentor/parse-pdf",
+        headers=mentor_headers,
+        files={
+            "file": ("AS_2_mcq.pdf", q_pdf, "application/pdf"),
+            "answerFile": ("AS_2_mcq_ans.pdf", a_pdf, "application/pdf"),
+        },
+    )
+    assert res.status_code == 200, res.text
+    payload = res.json()
+    assert payload["ok"] is True
+    assert payload["questionCount"] == 5
+    assert payload["matchedAnswerCount"] == 5
+    assert payload["missingAnswerCount"] == 0
+
+    qs = payload["questions"]
+    assert [q["correctOptionId"] for q in qs] == ["B", "D", "A", "D", "B"]
+    assert all(len(q["options"]) == 4 for q in qs)
+    # M-2 full paragraph preserved (not truncated at "Study Material key is (d)")
+    assert qs[1]["explanation"].startswith("Administrative overheads are included only")
+    # M-3 & M-4 inherit Case Scenario, while M-5 after Standalone MCQs does not
+    assert "Zenith Traders" in qs[2]["caseStudy"]
+    assert "Zenith Traders" in qs[3]["caseStudy"]
+    assert qs[4]["caseStudy"] == ""
+    # M-4 newline-after-(d) explanation captured cleanly without running header pollution
+    assert "2,59,700" in qs[3]["explanation"]
+    assert "AS MCQ PRACTICE SERIES" not in qs[3]["explanation"]
+
+
+def test_topic_wise_summary_solved_questions_pdf_conversion_and_answer_only_detection(client, mentor_headers):
+    import pymupdf
+
+    with pymupdf.open() as sum_doc:
+        sp1 = sum_doc.new_page()
+        sp1.insert_text(
+            (45, 55),
+            "CA INTER SUPER 75\n"
+            "AS 2 | VALUATION OF INVENTORIES\n"
+            "COMPREHENSIVE SUMMARY - NOTES BY N | 2\n"
+            "Question 19 - Empty bottles: asset or scrap?\n"
+            "Night Ltd. sells beverages in bars, collects empty bottles left behind, keeps detailed records "
+            "and sells them via tender. Decide whether year-end bottles are inventory under AS 2 or scrap.\n"
+            "Solution\n"
+            "The bottles are assets controlled by the entity. Since they are held for sale and subject to "
+            "detailed controlled recording, they are inventory under AS 2, not merely scrap.\n"
+            "2. COMPONENTS OF COST\n"
+            "A. Cost of purchase — stock-in-trade\n"
+            "Invoice price less trade discount plus non-refundable taxes.\n"
+            "B. Cost of conversion — finished goods\n"
+            "Direct labour plus variable and fixed production overheads.\n"
+            "Question 10 - Joint cost allocation after by-product and scrap\n"
+            "Vijoy Ltd. produces MP1 and MP2. Outputs: MP1 6,250 units (closing stock 800); MP2 5,000 units "
+            "(closing stock 200). Net joint cost to allocate in 2:1 sales value ratio is Rs. 3,04,000. "
+            "Calculate closing stock of MP1 and MP2.",
+        )
+        sp2 = sum_doc.new_page()
+        sp2.insert_text(
+            (45, 55),
+            "CA INTER SUPER 75\n"
+            "AS 2 | VALUATION OF INVENTORIES\n"
+            "COMPREHENSIVE SUMMARY - NOTES BY N | 3\n"
+            "Solution\n"
+            "MP1 cost per unit\n"
+            "Rs. 2,02,667 / 6,250\n"
+            "Rs. 32.43\n"
+            "MP2 cost per unit\n"
+            "Rs. 1,01,333 / 5,000\n"
+            "Rs. 20.27\n"
+            "Closing stock MP1\n"
+            "800 * Rs. 32.43\n"
+            "Rs. 25,944\n"
+            "Closing stock MP2\n"
+            "200 * Rs. 20.27\n"
+            "Rs. 4,054\n"
+            "Question 14 - Two NRV situations\n"
+            "Raw material X: 500 units costing Rs. 220 (replacement Rs. 150).\n"
+            "Finished goods Y: 1,200 units costing Rs. 330.\n"
+            "Calculate closing stock when (i) NRV of Y is Rs. 400 and (ii) NRV is Rs. 300.\n"
+            "Solution\n"
+            "(i) NRV Y = Rs. 400\n"
+            "Rs. 5,06,000\n"
+            "(ii) NRV Y = Rs. 300\n"
+            "Rs. 4,35,000\n"
+            "7. COST FORMULAS AND RETAIL METHOD\n"
+            "FIFO and weighted average are permitted.",
+        )
+        sum_pdf = sum_doc.tobytes()
+
+    sum_res = client.post(
+        "/api/live-quiz/mentor/parse-pdf",
+        headers=mentor_headers,
+        files={"file": ("AS2_Summary_Super75.pdf", sum_pdf, "application/pdf")},
+    )
+    assert sum_res.status_code == 200, sum_res.text
+    s_data = sum_res.json()
+    assert s_data["ok"] is True
+    assert s_data["extractionMethod"].startswith("solved_questions")
+    assert s_data["questionCount"] == 3
+    assert s_data["missingAnswerCount"] == 0
+    s_qs = s_data["questions"]
+    assert [q["number"] for q in s_qs] == [19, 10, 14]
+    assert all(len(q["options"]) == 4 and q["correctOptionId"] in {"A", "B", "C", "D"} for q in s_qs)
+
+    q10_ans_txt = next(o["text"] for o in s_qs[1]["options"] if o["id"] == s_qs[1]["correctOptionId"])
+    assert q10_ans_txt == "MP1: ₹25,944; MP2: ₹4,054"
+    q14_ans_txt = next(o["text"] for o in s_qs[2]["options"] if o["id"] == s_qs[2]["correctOptionId"])
+    assert q14_ans_txt == "(i) ₹5,06,000 and (ii) ₹4,35,000"
+
+    # Also verify Step 1A auto-detects an Answer-Key-only PDF so Mentor Studio queues it into Step 1B
+    with pymupdf.open() as ans_only_doc:
+        ap = ans_only_doc.new_page()
+        ap.insert_text(
+            (45, 55),
+            "SUGGESTED ANSWERS\nANSWER KEY\nM-1\n(b)\nM-2\n(a)\nM-3\n(c)\n"
+            "SUGGESTED EXPLANATIONS\nM-1 • (b) Normal capacity.\nM-2 • (a) Retain at cost.\nM-3 • (c) Primary packing.",
+        )
+        ans_only_pdf = ans_only_doc.tobytes()
+
+    ans_step1a = client.post(
+        "/api/live-quiz/mentor/parse-pdf",
+        headers=mentor_headers,
+        files={"file": ("AS_2_mcq_ans.pdf", ans_only_pdf, "application/pdf")},
+    )
+    assert ans_step1a.status_code == 200
+    a_data = ans_step1a.json()
+    assert a_data["ok"] is False
+    assert a_data["detectedAsAnswerKeyPdf"] is True
+    assert a_data["detectedAnswerCount"] == 3
+
+    health = client.get("/api/live-quiz/pdf-health").json()
+    assert health["ok"] is True
+    assert health["coachingSeriesSelfTestOk"] is True
+
+

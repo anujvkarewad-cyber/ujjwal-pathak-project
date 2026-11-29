@@ -310,4 +310,73 @@ describe('LiveQuizStudio', () => {
       })
     );
   });
+
+  it('auto-queues an Answer Key PDF uploaded into Step 1A and pairs it with the next Questions PDF', async () => {
+    parseLiveQuizPdf
+      .mockResolvedValueOnce({
+        ok: false,
+        detectedAsAnswerKeyPdf: true,
+        detectedAnswerCount: 17,
+        questionCount: 0,
+        questions: [],
+        warnings: [],
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        extractionMethod: 'solved_questions_mcq',
+        pageCount: 9,
+        questionCount: 1,
+        matchedAnswerCount: 1,
+        missingAnswerCount: 0,
+        questions: [
+          {
+            id: 'Q1',
+            number: 6,
+            prompt: 'Calculate closing stock value for 2,000 kg at ₹140 per kg.',
+            options: [
+              { id: 'A', text: '₹2,80,000' },
+              { id: 'B', text: '₹3,08,000' },
+              { id: 'C', text: '₹2,52,000' },
+              { id: 'D', text: '₹3,36,000' },
+            ],
+            correctOptionId: 'A',
+            explanation: 'Closing stock: 2,000 × ₹140 = ₹2,80,000',
+            marks: 1,
+          },
+        ],
+      });
+
+    await act(async () => {
+      root.render(<LiveQuizStudio />);
+    });
+    await flush();
+
+    const composerTab = container.querySelector('[data-testid="new-live-quiz-tab"]');
+    await act(async () => {
+      composerTab.click();
+    });
+
+    const qInput = container.querySelector('[data-testid="upload-daily-mcq-pdf-label"] input[type="file"]');
+    const ansPdfFirst = new File(['%PDF-1.4'], 'AS 2 mcq ans.pdf', { type: 'application/pdf' });
+    await act(async () => {
+      Object.defineProperty(qInput, 'files', { value: [ansPdfFirst], configurable: true });
+      qInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+
+    expect(container.textContent).toContain('automatically queued in Step 1B');
+
+    const qPdfSecond = new File(['%PDF-1.4'], 'AS 2 Summary Questions.pdf', { type: 'application/pdf' });
+    await act(async () => {
+      Object.defineProperty(qInput, 'files', { value: [qPdfSecond], configurable: true });
+      qInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+
+    expect(parseLiveQuizPdf).toHaveBeenLastCalledWith(
+      qPdfSecond,
+      expect.objectContaining({ answerFile: ansPdfFirst })
+    );
+    expect(container.textContent).toContain('Auto-converted 1 solved topic-wise question');
+  });
 });
