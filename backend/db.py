@@ -38,6 +38,9 @@ DASHBOARD_SHARED = "dashboard_shared"
 DASHBOARD_STUDENTS = "dashboard_students"
 STUDENT_SOLVED_SHEETS = "student_solved_sheets"
 SOLVED_QUESTION_CHAPTERS = "solved_question_chapters"
+LIVE_QUIZZES = "live_quizzes"
+LIVE_QUIZ_ATTEMPTS = "live_quiz_attempts"
+LIVE_QUIZ_SETTINGS = "live_quiz_settings"
 KNOWLEDGE_CHUNKS = "knowledge_chunks"
 MIGRATIONS = "migrations"
 DEVICE_TOKENS = "device_tokens"
@@ -100,6 +103,12 @@ async def reset_db():
         invalidate_student_bank()
     except Exception:
         pass
+    try:
+        from routers.live_quiz import invalidate_live_quiz_caches
+
+        invalidate_live_quiz_caches()
+    except Exception:
+        pass
 
 
 async def ensure_indexes():
@@ -129,6 +138,12 @@ async def ensure_indexes():
     await db[STUDENT_SOLVED_SHEETS].create_index("date")
     await db[SOLVED_QUESTION_CHAPTERS].create_index("chapterId", unique=True)
     await db[SOLVED_QUESTION_CHAPTERS].create_index([("subject", 1), ("createdAt", -1)])
+    await db[LIVE_QUIZZES].create_index("quizId", unique=True)
+    await db[LIVE_QUIZZES].create_index([("status", 1), ("windowStartEpoch", -1)])
+    await db[LIVE_QUIZ_ATTEMPTS].create_index([("quizId", 1), ("studentId", 1)], unique=True)
+    await db[LIVE_QUIZ_ATTEMPTS].create_index(
+        [("quizId", 1), ("status", 1), ("score", -1), ("timeSeconds", 1)]
+    )
     await db[MIGRATIONS].create_index("key", unique=True)
     await db[ANSWER_SHEET_FILES].create_index("fileId", unique=True)
     await db[ANSWER_SHEET_FILES].create_index([("studentId", 1), ("testId", 1)])

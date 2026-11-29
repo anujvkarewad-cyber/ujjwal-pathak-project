@@ -23,6 +23,7 @@ import {
   Inbox,
   CalendarRange,
   PowerOff,
+  Zap,
 } from "lucide-react";
 import { cn } from "@/utils/format";
 
@@ -57,6 +58,12 @@ const NAV = [
     label: "Notes Inbox",
     icon: Inbox,
     testid: "nav-notes-inbox",
+  },
+  {
+    to: "/daily-live-quiz",
+    label: "Daily Live Quiz",
+    icon: Zap,
+    testid: "nav-daily-live-quiz",
   },
   {
     to: "/sheet-sources",

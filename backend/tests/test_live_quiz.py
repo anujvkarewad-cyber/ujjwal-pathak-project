@@ -1,0 +1,549 @@
+"""End-to-end tests for Daily Live Quiz:
+- Single-PDF MCQ + Answer Key extraction (`pypdf` real PDF + multipart upload)
+- Default `ump0000_only` rollout gate vs `all` student rollout
+- Group targeting (`Group 1`, `Group 2`, `Both Groups`, `exclusiveGroup`)
+- ICAI grading (no negative marking) + fastest-time tie-breaker
+- 2-stage anti-leak solutions (locked during window, unlocked after `windowEnd`)
+- `UMP0000` test-attempt reset & leaderboard isolation from real students
+- 300-concurrent-student room capacity & zero-503 concurrent auth/paper/submit
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from db import LIVE_QUIZZES, STUDENT_ACCOUNTS, get_db
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _build_text_pdf(lines: list[str]) -> bytes:
+    """Create a valid single-page PDF with selectable text readable by pypdf."""
+    escaped_ops = ["BT", "/F1 11 Tf", "40 770 Td", "14 TL"]
+    for line in lines:
+        safe = line.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        escaped_ops.append(f"({safe}) Tj T*")
+    escaped_ops.append("ET")
+    stream_bytes = "\n".join(escaped_ops).encode("latin-1")
+
+    objs: list[bytes] = []
+    objs.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    objs.append(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    objs.append(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+    )
+    objs.append(
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n"
+    )
+    objs.append(
+        f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("latin-1")
+        + stream_bytes
+        + b"\nendstream\nendobj\n"
+    )
+
+    out = io.BytesIO()
+    out.write(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for obj in objs:
+        offsets.append(out.tell())
+        out.write(obj)
+    xref_pos = out.tell()
+    out.write(f"xref\n0 {len(objs) + 1}\n".encode("latin-1"))
+    out.write(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        out.write(f"{off:010d} 00000 n \n".encode("latin-1"))
+    out.write(
+        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "latin-1"
+        )
+    )
+    return out.getvalue()
+
+
+async def _seed_students():
+    db = get_db()
+    await db[STUDENT_ACCOUNTS].insert_many(
+        [
+            {
+                "studentId": "UMP0000",
+                "studentName": "Mentor Test Student",
+                "password": "ump0000-pass",
+                "batch": "Batch 1",
+                "group": "Group 2",
+                "attempt": "Jan 27",
+                "master": True,
+                "accessEnabled": True,
+            },
+            {
+                "studentId": "UMP1001",
+                "studentName": "Aarav Sharma",
+                "password": "pass-1001",
+                "batch": "Batch 1",
+                "group": "Group 1",
+                "attempt": "Jan 27",
+                "accessEnabled": True,
+            },
+            {
+                "studentId": "UMP1002",
+                "studentName": "Diya Kulkarni",
+                "password": "pass-1002",
+                "batch": "Batch 1",
+                "group": "Group 1",
+                "attempt": "Jan 27",
+                "accessEnabled": True,
+            },
+            {
+                "studentId": "UMP2001",
+                "studentName": "Rohan Joshi",
+                "password": "pass-2001",
+                "batch": "Batch 2",
+                "group": "Group 2",
+                "attempt": "Jan 27",
+                "accessEnabled": True,
+            },
+            {
+                "studentId": "UMP3001",
+                "studentName": "Sneha Patil",
+                "password": "pass-3001",
+                "batch": "Batch 1",
+                "group": "Both Groups",
+                "attempt": "Jan 27",
+                "accessEnabled": True,
+            },
+        ]
+    )
+
+
+def test_parse_daily_mcq_pdf_with_answer_key_and_explanations(client, mentor_headers):
+    pdf_bytes = _build_text_pdf(
+        [
+            "CA INTER DAILY MCQ TEST - AUDITING & ASSURANCE",
+            "1. Under SA 200, what level of assurance does an auditor obtain?",
+            "(A) Absolute assurance",
+            "(B) Reasonable assurance",
+            "(C) Moderate assurance",
+            "(D) Guarantee against fraud",
+            "2. Casual vacancy in the office of a non-government company auditor (other than resignation) is filled by:",
+            "(A) Shareholders at EGM within 3 months",
+            "(B) Central Government within 30 days",
+            "(C) Board of Directors within 30 days",
+            "(D) Audit Committee within 60 days",
+            "3. Reporting on fraud to the Central Government under Section 143(12) is triggered when fraud involves at least:",
+            "(A) Rs. 1 Crore",
+            "(B) Rs. 50 Lakhs",
+            "(C) Rs. 5 Crore",
+            "(D) Rs. 10 Lakhs",
+            "ANSWER KEY & SOLUTIONS",
+            "1. (B) - SA 200 requires the auditor to obtain reasonable assurance, not absolute assurance.",
+            "2. (C) - Under Section 139(8)(i), casual vacancy other than resignation is filled by the Board within 30 days.",
+            "3. (A) - Rule 13 prescribes Rs. 1 Crore or more for reporting to the Central Government in Form ADT-4.",
+        ]
+    )
+
+    res = client.post(
+        "/api/live-quiz/mentor/parse-pdf",
+        headers=mentor_headers,
+        files={"file": ("daily-audit-mcq.pdf", pdf_bytes, "application/pdf")},
+        data={"defaultMarks": "2"},
+    )
+    assert res.status_code == 200, res.text
+    payload = res.json()
+    assert payload["ok"] is True
+    assert payload["questionCount"] == 3
+    assert payload["missingAnswerCount"] == 0
+    q1, q2, q3 = payload["questions"]
+    assert q1["correctOptionId"] == "B"
+    assert q1["marks"] == 2
+    assert "reasonable assurance" in q1["explanation"].lower()
+    assert q2["correctOptionId"] == "C"
+    assert q3["correctOptionId"] == "A"
+
+
+def test_ump0000_rollout_gate_and_group_targeting(client, mentor_headers):
+    _run(_seed_students())
+    now = datetime.now(IST)
+    start_iso = (now - timedelta(minutes=2)).isoformat(timespec="seconds")
+    end_iso = (now + timedelta(minutes=28)).isoformat(timespec="seconds")
+
+    create_res = client.post(
+        "/api/live-quiz/mentor/quizzes",
+        headers=mentor_headers,
+        json={
+            "title": "Daily Live Quiz - Accounting AS 2",
+            "group": "Group 1",
+            "exclusiveGroup": False,
+            "subject": "Advanced Accounting",
+            "windowStart": start_iso,
+            "windowEnd": end_iso,
+            "durationMinutes": 30,
+            "maxParticipants": 300,
+            "status": "published",
+            "questions": [
+                {
+                    "prompt": "Inventories under AS 2 are valued at:",
+                    "options": [
+                        {"id": "A", "text": "Cost only"},
+                        {"id": "B", "text": "NRV only"},
+                        {"id": "C", "text": "Lower of Cost and NRV"},
+                        {"id": "D", "text": "Higher of Cost and NRV"},
+                    ],
+                    "correctOptionId": "C",
+                    "explanation": "AS 2 mandates valuation at lower of cost and net realisable value.",
+                    "marks": 1,
+                }
+            ],
+        },
+    )
+    assert create_res.status_code == 200, create_res.text
+    quiz_id = create_res.json()["quiz"]["quizId"]
+
+    # 1. Default rolloutMode is ump0000_only -> UMP0000 sees it even though UMP0000's profile says Group 2!
+    ump0_list = client.post(
+        "/api/live-quiz/student/list",
+        json={"studentId": "UMP0000", "password": "ump0000-pass"},
+    )
+    assert ump0_list.status_code == 200
+    assert ump0_list.json()["enabled"] is True
+    assert ump0_list.json()["activeQuiz"]["quizId"] == quiz_id
+
+    # 2. Real Group 1 student UMP1001 gets enabled=False (stays on Coming Soon) while rolloutMode == ump0000_only
+    g1_gated = client.post(
+        "/api/live-quiz/student/list",
+        json={"studentId": "UMP1001", "password": "pass-1001"},
+    )
+    assert g1_gated.status_code == 200
+    assert g1_gated.json()["enabled"] is False
+    assert g1_gated.json()["quizzes"] == []
+
+    # 3. Mentor flips rolloutMode -> "all"
+    flip = client.patch(
+        "/api/live-quiz/mentor/settings",
+        headers=mentor_headers,
+        json={"rolloutMode": "all"},
+    )
+    assert flip.status_code == 200
+    assert flip.json()["settings"]["rolloutMode"] == "all"
+
+    # Now Group 1 (UMP1001) and Both Groups (UMP3001) see the Group 1 quiz, while Group 2 (UMP2001) does not!
+    g1_open = client.post(
+        "/api/live-quiz/student/list",
+        json={"studentId": "UMP1001", "password": "pass-1001"},
+    ).json()
+    assert g1_open["enabled"] is True
+    assert [q["quizId"] for q in g1_open["quizzes"]] == [quiz_id]
+
+    both_open = client.post(
+        "/api/live-quiz/student/list",
+        json={"studentId": "UMP3001", "password": "pass-3001"},
+    ).json()
+    assert [q["quizId"] for q in both_open["quizzes"]] == [quiz_id]
+
+    g2_open = client.post(
+        "/api/live-quiz/student/list",
+        json={"studentId": "UMP2001", "password": "pass-2001"},
+    ).json()
+    assert g2_open["enabled"] is True
+    assert g2_open["quizzes"] == []
+
+
+def test_icai_grading_tiebreak_antileak_and_ump0000_reset(client, mentor_headers):
+    _run(_seed_students())
+    client.patch(
+        "/api/live-quiz/mentor/settings",
+        headers=mentor_headers,
+        json={"rolloutMode": "all"},
+    )
+
+    now = datetime.now(IST)
+    start_iso = (now - timedelta(minutes=3)).isoformat(timespec="seconds")
+    end_iso = (now + timedelta(minutes=27)).isoformat(timespec="seconds")
+
+    create_res = client.post(
+        "/api/live-quiz/mentor/quizzes",
+        headers=mentor_headers,
+        json={
+            "title": "ICAI Pattern Tie-Break & Anti-Leak Quiz",
+            "group": "Group 1",
+            "subject": "Corporate & Other Laws",
+            "windowStart": start_iso,
+            "windowEnd": end_iso,
+            "durationMinutes": 30,
+            "status": "published",
+            "questions": [
+                {
+                    "prompt": "Minimum members in a Public Company:",
+                    "options": [
+                        {"id": "A", "text": "2"},
+                        {"id": "B", "text": "7"},
+                        {"id": "C", "text": "15"},
+                        {"id": "D", "text": "50"},
+                    ],
+                    "correctOptionId": "B",
+                    "explanation": "Section 3(1)(a) requires at least 7 members for a public company.",
+                    "marks": 2,
+                },
+                {
+                    "prompt": "Maximum directors without special resolution:",
+                    "options": [
+                        {"id": "A", "text": "10"},
+                        {"id": "B", "text": "12"},
+                        {"id": "C", "text": "15"},
+                        {"id": "D", "text": "20"},
+                    ],
+                    "correctOptionId": "C",
+                    "explanation": "Section 149(1) allows up to 15 directors without special resolution.",
+                    "marks": 2,
+                },
+            ],
+        },
+    )
+    quiz_id = create_res.json()["quiz"]["quizId"]
+
+    # Paper NEVER leaks correctOptionId or explanation
+    paper_res = client.post(
+        "/api/live-quiz/student/paper",
+        json={"studentId": "UMP1001", "password": "pass-1001", "testId": quiz_id},
+    )
+    assert paper_res.status_code == 200
+    paper = paper_res.json()
+    for q in paper["questions"]:
+        assert "correctOptionId" not in q
+        assert "explanation" not in q
+
+    # UMP0000 submits perfect 4/4 first — should NOT appear on real students' leaderboard!
+    s_ump0 = client.post(
+        "/api/live-quiz/student/submit",
+        json={
+            "studentId": "UMP0000",
+            "password": "ump0000-pass",
+            "testId": quiz_id,
+            "answers": {"Q1": "B", "Q2": "C"},
+        },
+    )
+    assert s_ump0.status_code == 200
+    assert s_ump0.json()["score"] == 4
+
+    # UMP1001 gets Q1 right (+2) and Q2 wrong (0, NO negative marking!) -> score = 2
+    s_1001 = client.post(
+        "/api/live-quiz/student/submit",
+        json={
+            "studentId": "UMP1001",
+            "password": "pass-1001",
+            "testId": quiz_id,
+            "answers": {"Q1": "B", "Q2": "A"},
+        },
+    )
+    assert s_1001.status_code == 200
+    assert s_1001.json()["score"] == 2
+    assert s_1001.json()["wrongCount"] == 1
+
+    # UMP1002 also gets score = 2, and we give UMP1002 a faster timeSeconds to verify tie-breaker
+    s_1002 = client.post(
+        "/api/live-quiz/student/submit",
+        json={
+            "studentId": "UMP1002",
+            "password": "pass-1002",
+            "testId": quiz_id,
+            "answers": {"Q1": "D", "Q2": "C"},
+        },
+    )
+    assert s_1002.status_code == 200
+    assert s_1002.json()["score"] == 2
+
+    async def _adjust_times():
+        db = get_db()
+        await db["live_quiz_attempts"].update_one(
+            {"quizId": quiz_id, "studentId": "UMP1001"}, {"$set": {"timeSeconds": 240}}
+        )
+        await db["live_quiz_attempts"].update_one(
+            {"quizId": quiz_id, "studentId": "UMP1002"}, {"$set": {"timeSeconds": 115}}
+        )
+
+    _run(_adjust_times())
+    from routers.live_quiz import invalidate_live_quiz_caches
+
+    invalidate_live_quiz_caches(quiz_id)
+
+    # Real student leaderboard excludes UMP0000 and ranks UMP1002 (#1, 115s) ahead of UMP1001 (#2, 240s)
+    lb_real = client.post(
+        "/api/live-quiz/student/result",
+        json={"studentId": "UMP1001", "password": "pass-1001", "testId": quiz_id},
+    ).json()
+    assert [r["studentId"] for r in lb_real["rows"]] == ["UMP1002", "UMP1001"]
+    assert lb_real["rank"] == 2
+    assert lb_real["participants"] == 2
+
+    # Stage 1 Review (window still active): isCorrect is shown, correctOptionId & explanation are withheld!
+    rev_locked = client.post(
+        "/api/live-quiz/student/review",
+        json={"studentId": "UMP1001", "password": "pass-1001", "testId": quiz_id},
+    ).json()
+    assert rev_locked["unlocked"] is False
+    assert rev_locked["questions"][0]["isCorrect"] is True
+    assert rev_locked["questions"][0]["correctOptionId"] is None
+    assert rev_locked["questions"][1]["isCorrect"] is False
+    assert rev_locked["questions"][1]["correctOptionId"] is None
+    assert rev_locked["questions"][1]["explanation"] is None
+
+    # Move quiz window into the past -> Stage 2 Review unlocks full solutions!
+    async def _expire_window():
+        db = get_db()
+        past_start = int((datetime.now(IST) - timedelta(minutes=45)).timestamp() * 1000)
+        past_end = int((datetime.now(IST) - timedelta(minutes=10)).timestamp() * 1000)
+        await db[LIVE_QUIZZES].update_one(
+            {"quizId": quiz_id},
+            {"$set": {"windowStartEpoch": past_start, "windowEndEpoch": past_end}},
+        )
+
+    _run(_expire_window())
+    rev_unlocked = client.post(
+        "/api/live-quiz/student/review",
+        json={"studentId": "UMP1001", "password": "pass-1001", "testId": quiz_id},
+    ).json()
+    assert rev_unlocked["unlocked"] is True
+    assert rev_unlocked["questions"][1]["correctOptionId"] == "C"
+    assert "Section 149(1)" in rev_unlocked["questions"][1]["explanation"]
+
+    # Reset UMP0000's attempt so mentor can dry-run again cleanly
+    reset_res = client.post(
+        f"/api/live-quiz/mentor/quizzes/{quiz_id}/reset-test-student?studentId=UMP0000",
+        headers=mentor_headers,
+    )
+    assert reset_res.status_code == 200
+    assert reset_res.json()["deletedCount"] == 1
+
+
+def test_300_concurrent_students_capacity_and_zero_503(client, mentor_headers):
+    """Simulate 301 Group 1 students + UMP0000 hitting the Live Quiz room concurrently."""
+
+    async def _seed_301_group1_plus_master():
+        db = get_db()
+        docs = [
+            {
+                "studentId": "UMP0000",
+                "studentName": "Master Tester",
+                "password": "pw-0",
+                "batch": "Batch 1",
+                "group": "Group 1",
+                "attempt": "Jan 27",
+                "master": True,
+                "accessEnabled": True,
+            }
+        ]
+        for i in range(1, 302):
+            sid = f"UMP{1000 + i:04d}"
+            docs.append(
+                {
+                    "studentId": sid,
+                    "studentName": f"Student {i}",
+                    "password": f"pw-{i}",
+                    "batch": "Batch 1",
+                    "group": "Group 1",
+                    "attempt": "Jan 27",
+                    "accessEnabled": True,
+                }
+            )
+        await db[STUDENT_ACCOUNTS].insert_many(docs)
+
+    _run(_seed_301_group1_plus_master())
+    client.patch(
+        "/api/live-quiz/mentor/settings",
+        headers=mentor_headers,
+        json={"rolloutMode": "all"},
+    )
+
+    now = datetime.now(IST)
+    create_res = client.post(
+        "/api/live-quiz/mentor/quizzes",
+        headers=mentor_headers,
+        json={
+            "title": "300-Seat Concurrent Stress Quiz",
+            "group": "Group 1",
+            "subject": "Taxation",
+            "windowStart": (now - timedelta(minutes=1)).isoformat(timespec="seconds"),
+            "windowEnd": (now + timedelta(minutes=29)).isoformat(timespec="seconds"),
+            "durationMinutes": 30,
+            "maxParticipants": 300,
+            "status": "published",
+            "questions": [
+                {
+                    "prompt": "Basic exemption limit under default regime (Sec 115BAC):",
+                    "options": [
+                        {"id": "A", "text": "Rs. 2,50,000"},
+                        {"id": "B", "text": "Rs. 3,00,000"},
+                        {"id": "C", "text": "Rs. 5,00,000"},
+                        {"id": "D", "text": "Rs. 7,00,000"},
+                    ],
+                    "correctOptionId": "B",
+                    "marks": 1,
+                }
+            ],
+        },
+    )
+    quiz_id = create_res.json()["quiz"]["quizId"]
+
+    import httpx
+    from server import app
+
+    async def _burst_300_students():
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            # Fire 300 simultaneous paper fetches (cold auth -> semaphore + token -> paper cache)
+            tasks = [
+                ac.post(
+                    "/api/live-quiz/student/paper",
+                    json={
+                        "studentId": f"UMP{1000 + i:04d}",
+                        "password": f"pw-{i}",
+                        "testId": quiz_id,
+                    },
+                )
+                for i in range(1, 301)
+            ]
+            responses = await asyncio.gather(*tasks)
+            statuses = [r.status_code for r in responses]
+            assert all(code == 200 for code in statuses), f"Unexpected statuses: {set(statuses)}"
+
+            # 301st real student is cleanly rejected with 409 Room Full (300/300)
+            r301 = await ac.post(
+                "/api/live-quiz/student/paper",
+                json={
+                    "studentId": "UMP1301",
+                    "password": "pw-301",
+                    "testId": quiz_id,
+                },
+            )
+            assert r301.status_code == 409
+            assert "300/300" in r301.json()["detail"]
+
+            # UMP0000 (test account) can STILL enter and test even when 300/300 real seats are taken!
+            r_ump0 = await ac.post(
+                "/api/live-quiz/student/paper",
+                json={"studentId": "UMP0000", "password": "pw-0", "testId": quiz_id},
+            )
+            assert r_ump0.status_code == 200
+
+            # Concurrent submit across all 300 joined students using their issued liveQuizToken
+            submit_tasks = [
+                ac.post(
+                    "/api/live-quiz/student/submit",
+                    json={
+                        "liveQuizToken": responses[idx].json()["liveQuizToken"],
+                        "testId": quiz_id,
+                        "answers": {"Q1": "B" if idx % 2 == 0 else "A"},
+                    },
+                )
+                for idx in range(300)
+            ]
+            sub_res = await asyncio.gather(*submit_tasks)
+            assert all(r.status_code == 200 for r in sub_res)
+
+    _run(_burst_300_students())
