@@ -31,13 +31,13 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/anujvkarewad-cyber/student-dashboard-frontend.git student-repo
           cd student-repo
-          for p in "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-dashboard-recovery.patch" \
-                   "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-live-quiz.patch"; do
-            if [ -s "$p" ] && git apply --check "$p" 2>/dev/null; then
-              git apply "$p"
-              echo "Applied $(basename "$p")"
-            fi
-          done
+          if [ -s "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-dashboard-recovery.patch" ] && \
+             git apply --check "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-dashboard-recovery.patch" 2>/dev/null; then
+            git apply "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-dashboard-recovery.patch"
+            echo "Applied student-dashboard-recovery.patch"
+          fi
+          git apply "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-live-quiz.patch"
+          echo "Applied student-live-quiz.patch"
 
       - uses: actions/setup-node@v4
         with:

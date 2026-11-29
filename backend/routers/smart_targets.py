@@ -14,7 +14,7 @@ from pymongo.errors import DuplicateKeyError
 
 from auth import require_mentor
 from db import get_db, STUDENT_ACCOUNTS
-from routers.daily_targets import _audience_matches
+from routers.daily_targets import _audience_matches, _prefer_exact_group
 from routers.student_auth import authenticate_student, normalize_student_id, _sheet_students_rows, STUDENTS_SHEET_ROW_LIMIT
 from routers.student_attempts import _validate_existing_student_login
 from routers.revision_schedule import PLAN as REVISIONS, _public, _today, _now, record_written_mark
@@ -199,7 +199,9 @@ async def dashboard(body: Login):
     access_error = ''
     try:
         membership = _membership(await _authoritative_students(), sid)
-        assigned = [p for p in plans if _audience_matches(membership, p)]
+        assigned = _prefer_exact_group(
+            membership, [p for p in plans if _audience_matches(membership, p)]
+        )
     except HTTPException as exc:
         assigned = []
         access_error = str(exc.detail)

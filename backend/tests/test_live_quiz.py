@@ -837,4 +837,109 @@ def test_300_concurrent_students_capacity_and_zero_503(client, mentor_headers):
             sub_res = await asyncio.gather(*submit_tasks)
             assert all(r.status_code == 200 for r in sub_res)
 
+            # Concurrent leaderboard result reads across all 300 students
+            result_tasks = [
+                ac.post(
+                    "/api/live-quiz/student/result",
+                    json={
+                        "liveQuizToken": responses[idx].json()["liveQuizToken"],
+                        "testId": quiz_id,
+                    },
+                )
+                for idx in range(300)
+            ]
+            res_reads = await asyncio.gather(*result_tasks)
+            assert all(r.status_code == 200 for r in res_reads)
+            assert res_reads[0].json()["participants"] == 300
+
     _run(_burst_300_students())
+
+
+def test_case_study_extraction_and_per_question_timer_end_to_end(client, mentor_headers):
+    """Verify ICAI Case Scenario extraction (preamble + mid-paper range) and per-question timer."""
+    _run(_seed_students())
+
+    raw_paper = """
+    Case Scenario 1:
+    Read the following case scenario and answer Question Nos. 1 to 2:
+    Apex Exports Ltd., an Indian resident company, realized USD 2,50,000 from export of software
+    and wishes to retain foreign currency in an EEFC account with an Authorized Dealer Category-I bank.
+
+    1. Under FEMA, 1999, an EEFC account can be maintained only in the form of:
+    (A) Term deposit earning fixed interest
+    (B) Non-interest bearing current account
+    (C) Recurring deposit account
+    (D) Savings account with 4% interest
+
+    2. Who regulates capital account transactions under Section 6 of FEMA, 1999?
+    (A) SEBI exclusively
+    (B) Reserve Bank of India in consultation with Central Government
+    (C) Ministry of Corporate Affairs
+    (D) Directorate General of Foreign Trade
+    Standalone MCQs
+    3. Audit documentation is governed by which Standard on Auditing?
+    (A) SA 200
+    (B) SA 230
+    (C) SA 240
+    (D) SA 315
+
+    ANSWER KEY
+    1. (B) - EEFC accounts are non-interest bearing current accounts.
+    2. (B) - RBI in consultation with the Central Government.
+    3. (B) - SA 230 deals with Audit Documentation.
+    """
+
+    parsed = client.post(
+        "/api/live-quiz/mentor/parse-pdf",
+        headers=mentor_headers,
+        json={"fileName": "case-study-mcq.pdf", "rawText": raw_paper, "defaultMarks": 2},
+    )
+    assert parsed.status_code == 200
+    qs = parsed.json()["questions"]
+    assert len(qs) == 3
+    assert "Apex Exports Ltd." in qs[0]["caseStudy"]
+    assert "Apex Exports Ltd." in qs[1]["caseStudy"]
+    # Option D of Q2 must NOT contain 'Standalone MCQs'
+    assert "Standalone" not in qs[1]["options"][3]["text"]
+    # Q3 is a standalone MCQ after 'Standalone MCQs' -> empty caseStudy
+    assert qs[2]["caseStudy"] == ""
+
+    now = datetime.now(IST)
+    create_res = client.post(
+        "/api/live-quiz/mentor/quizzes",
+        headers=mentor_headers,
+        json={
+            "title": "FEMA Case Study + 120s Per-Question Timer",
+            "group": "Group 1",
+            "subject": "Law",
+            "windowStart": (now - timedelta(minutes=1)).isoformat(timespec="seconds"),
+            "durationMinutes": 2,  # 3 questions * 120s = 6 min -> auto-upscales to 6 min!
+            "questionTimeSeconds": 120,
+            "status": "published",
+            "questions": qs,
+        },
+    )
+    assert create_res.status_code == 200
+    created_quiz = create_res.json()["quiz"]
+    assert created_quiz["questionTimeSeconds"] == 120
+    assert created_quiz["durationMinutes"] == 6
+    quiz_id = created_quiz["quizId"]
+
+    # UMP0000 sees questionTimeSeconds in /student/list, /student/join, and caseStudy + timeSeconds in /student/paper
+    lst = client.post(
+        "/api/live-quiz/student/list",
+        json={"studentId": "UMP0000", "password": "ump0000-pass"},
+    ).json()
+    assert lst["enabled"] is True
+    assert lst["activeQuiz"]["questionTimeSeconds"] == 120
+
+    paper = client.post(
+        "/api/live-quiz/student/paper",
+        json={"studentId": "UMP0000", "password": "ump0000-pass", "testId": quiz_id},
+    ).json()
+    assert paper["questionTimeSeconds"] == 120
+    assert paper["questions"][0]["timeSeconds"] == 120
+    assert "Apex Exports Ltd." in paper["questions"][0]["caseStudy"]
+    assert "Apex Exports Ltd." in paper["questions"][1]["caseStudy"]
+    assert paper["questions"][2]["caseStudy"] == ""
+

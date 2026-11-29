@@ -236,4 +236,78 @@ describe('LiveQuizStudio', () => {
     expect(parseLiveQuizAnswerPdf).toHaveBeenCalled();
     expect(container.textContent).toContain('All answer keys matched');
   });
+
+  it('preserves extracted Case Study passages and sends selected Per-Question Timer', async () => {
+    parseLiveQuizPdf.mockResolvedValueOnce({
+      ok: true,
+      pageCount: 2,
+      questionCount: 1,
+      missingAnswerCount: 0,
+      questions: [
+        {
+          id: 'Q1',
+          caseTitle: 'Case Scenario 1',
+          caseStudy: 'Apex Ltd. realized USD 2,50,000 from export of services.',
+          prompt: 'Which account can be opened without interest?',
+          options: [
+            { id: 'A', text: 'RFC Account' },
+            { id: 'B', text: 'EEFC Account' },
+            { id: 'C', text: 'NRE Account' },
+            { id: 'D', text: 'SNRR Account' },
+          ],
+          correctOptionId: 'B',
+          explanation: 'EEFC account is non-interest bearing.',
+          marks: 2,
+        },
+      ],
+    });
+    createMentorLiveQuiz.mockResolvedValueOnce({ ok: true, quiz: { quizId: 'LQ-CASE' } });
+
+    await act(async () => {
+      root.render(<LiveQuizStudio />);
+    });
+    await flush();
+
+    const composerTab = container.querySelector('[data-testid="new-live-quiz-tab"]');
+    await act(async () => {
+      composerTab.click();
+    });
+
+    const qInput = container.querySelector('[data-testid="upload-daily-mcq-pdf-label"] input[type="file"]');
+    const qFile = new File(['%PDF-1.4'], 'FEMA_Case_Scenario.pdf', { type: 'application/pdf' });
+    await act(async () => {
+      Object.defineProperty(qInput, 'files', { value: [qFile] });
+      qInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+
+    expect(container.textContent).toContain('Case Scenario 1');
+    // Prompt remains the first textarea in DOM order
+    expect(container.querySelector('textarea').value).toContain('Which account can be opened');
+
+    const timerSelect = container.querySelector('[data-testid="question-timer-select"]');
+    await act(async () => {
+      timerSelect.value = '120';
+      timerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    const publishBtn = container.querySelector('[data-testid="publish-live-quiz-btn"]');
+    await act(async () => {
+      publishBtn.click();
+    });
+    await flush();
+
+    expect(createMentorLiveQuiz).toHaveBeenCalledWith(
+      expect.objectContaining({
+        questionTimeSeconds: 120,
+        questions: [
+          expect.objectContaining({
+            caseTitle: 'Case Scenario 1',
+            caseStudy: 'Apex Ltd. realized USD 2,50,000 from export of services.',
+            correctOptionId: 'B',
+          }),
+        ],
+      })
+    );
+  });
 });

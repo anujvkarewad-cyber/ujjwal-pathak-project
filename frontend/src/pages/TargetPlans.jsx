@@ -489,6 +489,16 @@ export default function TargetPlans() {
 
   /* ── Published plans: derived shapes ── */
   const planBatch = (plan) => plan.batch || 'Unassigned';
+  const normalizeGroupLabel = (raw) => {
+    const t = String(raw || '').trim();
+    const low = t.toLowerCase();
+    if (!t || low === 'all' || low === 'all groups') return 'All Groups';
+    if (low === 'both' || low === 'both groups' || low === 'combined') return 'Both Groups';
+    if (/\b(1|i)\b/.test(low) && /\b(2|ii)\b/.test(low)) return 'Both Groups';
+    if (/\b(2|ii)\b/.test(low) || low === 'g2' || low === 'group2') return 'Group 2';
+    if (/\b(1|i)\b/.test(low) || low === 'g1' || low === 'group1') return 'Group 1';
+    return t;
+  };
 
   const pubBatches = useMemo(() => {
     const seen = new Set();
@@ -505,18 +515,19 @@ export default function TargetPlans() {
   );
 
   const pubGroups = useMemo(() => {
-    const seen = new Set();
+    const seen = new Set(['Group 1', 'Group 2', 'Both Groups']);
     for (const value of options.groups || []) {
-      if (value && value !== ALL) seen.add(value);
+      if (value && value !== ALL) seen.add(normalizeGroupLabel(value));
     }
     for (const plan of plansInBatch) {
-      if (plan.group) seen.add(plan.group);
+      if (plan.group) seen.add(normalizeGroupLabel(plan.group));
     }
-    return [...seen].sort();
+    const orderRank = { 'Group 1': 1, 'Group 2': 2, 'Both Groups': 3, 'All Groups': 4 };
+    return [...seen].sort((a, b) => (orderRank[a] || 9) - (orderRank[b] || 9) || a.localeCompare(b));
   }, [options.groups, plansInBatch]);
 
   const plansInGroup = useMemo(
-    () => plansInBatch.filter((p) => (p.group || '') === pubGroup),
+    () => plansInBatch.filter((p) => normalizeGroupLabel(p.group) === pubGroup),
     [plansInBatch, pubGroup],
   );
 
@@ -1063,7 +1074,7 @@ export default function TargetPlans() {
           <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
             {pubBatches.map((bName) => {
               const batchPlans = plans.filter((p) => planBatch(p) === bName);
-              const groupNames = new Set(batchPlans.map((p) => p.group).filter(Boolean));
+              const groupNames = new Set(batchPlans.map((p) => normalizeGroupLabel(p.group)).filter(Boolean));
               const students = batchPlans.reduce((total, p) => total + (p.studentCount || 0), 0);
               return (
                 <button
@@ -1085,7 +1096,7 @@ export default function TargetPlans() {
                   {groupNames.size > 0 ? (
                     <div className="mt-2.5 flex flex-wrap gap-1.5">
                       {[...groupNames].sort().map((g) => {
-                        const count = batchPlans.filter((p) => p.group === g).length;
+                        const count = batchPlans.filter((p) => normalizeGroupLabel(p.group) === g).length;
                         return (
                           <span key={g} className="rounded-md bg-slate-100 px-2 py-0.5 text-[10.5px] font-bold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                             {g} <span className="text-slate-400">{count}</span>
@@ -1113,7 +1124,7 @@ export default function TargetPlans() {
         {pubStep === 'groups' && (
           <div className="grid gap-3 sm:grid-cols-3">
             {pubGroups.map((gName) => {
-              const list = plansInBatch.filter((p) => (p.group || '') === gName);
+              const list = plansInBatch.filter((p) => normalizeGroupLabel(p.group) === gName);
               const students = list.reduce((total, p) => total + (p.studentCount || 0), 0);
               const activeCount = list.filter((p) => p.status === 'active').length;
               const cancelledCount = list.filter((p) => p.status !== 'active').length;

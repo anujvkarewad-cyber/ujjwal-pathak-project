@@ -31,6 +31,8 @@ from db import STUDENT_ACCOUNTS, STUDENT_TARGET_PROGRESS, get_db
 from routers.daily_targets import (
     TARGETS,
     _audience_matches,
+    _group_key,
+    _prefer_exact_group,
     from_live_plan,
     live_plan_ids,
     plan_order,
@@ -345,12 +347,22 @@ async def build_timeline(record: dict, student: dict, from_day: int = 0,
          "planDay": {"$gte": first, "$lte": MAX_DAYS if include_locked else max(current, first)}},
         {"_id": 0},
     ).to_list(5000)
+    live_plans = await db["target_plans"].find(
+        {"status": {"$ne": "cancelled"}},
+        {"_id": 0, "id": 1, "batch": 1, "group": 1, "attempt": 1},
+    ).to_list(500)
+    matching_plans = [p for p in live_plans if _audience_matches(student, p)]
+    sg = _group_key(student.get("group"))
+    exact_group_plan_exists = sg in {"g1", "g2", "both"} and any(
+        _group_key(p.get("group")) == sg for p in matching_plans
+    )
     live = await live_plan_ids(db)
     # Two bugs met here: a cancelled plan keeps its target rows active, and the
     # same task could arrive from more than one row - the day then listed six
     # tasks with two "Revision (full day)" lines. Keep the newest live plan only,
     # and never repeat a task id.
     rows = [row for row in rows if from_live_plan(row, live) and _audience_matches(student, row)]
+    rows = _prefer_exact_group(student, rows, exact_group_exists=exact_group_plan_exists)
 
     # One plan per day: the newest live plan that carries that day. Older plans
     # never add their tasks on top (that is how a day showed six tasks, two of
