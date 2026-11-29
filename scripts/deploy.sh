@@ -149,7 +149,9 @@ USER root
 RUN rm -rf /app/frontend/build /app/backend/routers /app/pool && rm -f /app/backend/*.py
 COPY fe_build/ /app/frontend/build
 COPY be_src/ /app/backend/
-RUN chown -R appuser:appuser /app/frontend /app/backend && chmod -R u+rwX,go+rX /app/frontend /app/backend
+RUN pip install --no-cache-dir --only-binary=:all: -r /app/backend/requirements.txt \
+ && chown -R appuser:appuser /app/frontend /app/backend \
+ && chmod -R u+rwX,go+rX /app/frontend /app/backend
 USER appuser
 EOF
   build_and_deploy both "$CTX"
@@ -190,7 +192,9 @@ FROM ${BASE_REPO}@$BASE
 USER root
 RUN rm -rf /app/backend/routers /app/pool && rm -f /app/backend/*.py
 COPY be_src/ /app/backend/
-RUN chown -R appuser:appuser /app/backend && chmod -R u+rwX,go+rX /app/backend
+RUN pip install --no-cache-dir --only-binary=:all: -r /app/backend/requirements.txt \
+ && chown -R appuser:appuser /app/backend \
+ && chmod -R u+rwX,go+rX /app/backend
 USER appuser
 EOF
   build_and_deploy backend "$CTX"

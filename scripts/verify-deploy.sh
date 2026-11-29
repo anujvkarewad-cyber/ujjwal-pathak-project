@@ -98,10 +98,17 @@ else
   for path in /api/mentor-workspace/send /api/mentor-workspace/review /api/notes-inbox \
               /api/notes-inbox/skip /api/notes-inbox/unskip /api/messages/send /api/messages/reply \
               /api/student-targets/all-progress /api/student-dashboard/solved-question-chapters \
-              /api/student-auth/ump9999-status /api/live-quiz/mentor/quizzes \
-              /api/live-quiz/mentor/parse-pdf /api/live-quiz/student/list; do
+              /api/student-auth/ump9999-status /api/live-quiz/pdf-health \
+              /api/live-quiz/mentor/quizzes /api/live-quiz/mentor/parse-pdf \
+              /api/live-quiz/student/list; do
     if printf '%s' "$spec" | grep -q "\"$path\""; then ok "route $path deployed"; else bad "route $path NOT deployed"; fi
   done
+  lq_pdf_health=$(curl -fsS --max-time 30 "$URL/api/live-quiz/pdf-health" 2>/dev/null) || lq_pdf_health=""
+  if [[ -n "$lq_pdf_health" ]] && printf '%s' "$lq_pdf_health" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("ok") and d.get("pymupdf") and d.get("pypdf") and d.get("extractedQuestions") == 1 else 1)'; then
+    ok "Live Quiz PDF parser self-test verified live: $lq_pdf_health"
+  else
+    bad "Live Quiz PDF parser self-test failed: ${lq_pdf_health:-no response}"
+  fi
   ump9999_status=$(curl -fsS --max-time 30 "$URL/api/student-auth/ump9999-status" 2>/dev/null) || ump9999_status=""
   if [[ -n "$ump9999_status" ]] && printf '%s' "$ump9999_status" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("exists") and d.get("accessEnabled") and not d.get("master") and d.get("hasPasswordHash") and d.get("resetApplied") and d.get("loginSelfTestOk") else 1)'; then
     ok "UMP9999 complete reset verified live: $ump9999_status"

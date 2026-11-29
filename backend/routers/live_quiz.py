@@ -522,6 +522,50 @@ async def _sorted_submitted_rows(
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# CONTAINER PDF PARSER SELF-TEST (verified by scripts/verify-deploy.sh)
+# ══════════════════════════════════════════════════════════════════════════════
+@router.get("/pdf-health")
+async def live_quiz_pdf_health():
+    """Verify PyMuPDF + pypdf are installed and extract a real MCQ PDF in-memory."""
+    from live_quiz_pdf import extract_pdf_pages_text, parse_mcqs_from_text
+
+    has_pymupdf = False
+    has_pypdf = False
+    extracted_count = 0
+    try:
+        import pymupdf
+        import pypdf  # noqa: F401
+
+        has_pymupdf = True
+        has_pypdf = True
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            page.insert_text(
+                (50, 72),
+                "1. Audit documentation standard is:\n(A) SA 200\n(B) SA 230\n(C) SA 240\n(D) SA 315\nANSWER KEY\n1. (B)",
+            )
+            sample_bytes = doc.tobytes()
+        pages, _ = extract_pdf_pages_text(sample_bytes)
+        parsed = parse_mcqs_from_text("\n".join(pages))
+        extracted_count = len(parsed) if parsed and parsed[0].get("correctOptionId") == "B" else 0
+    except Exception as exc:
+        return {
+            "ok": False,
+            "pymupdf": has_pymupdf,
+            "pypdf": has_pypdf,
+            "extractedQuestions": extracted_count,
+            "error": type(exc).__name__,
+        }
+
+    return {
+        "ok": bool(has_pymupdf and has_pypdf and extracted_count == 1),
+        "pymupdf": has_pymupdf,
+        "pypdf": has_pypdf,
+        "extractedQuestions": extracted_count,
+    }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # MENTOR ENDPOINTS
 # ══════════════════════════════════════════════════════════════════════════════
 @router.get("/mentor/settings")
