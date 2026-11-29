@@ -395,3 +395,39 @@ def test_mentor_only_transfer_gate_never_probes_an_unverified_legacy_script(clie
     assert response.status_code == 503
     assert run(get_db()[ws.PLANS].count_documents({})) == 0
     assert run(get_db()[ws.LOCKS].count_documents({})) == 0
+
+
+def test_prewrite_sheet_rejection_releases_lock_immediately(client, mentor_headers, current, monkeypatch):
+    async def prewrite_busy(*args):
+        raise ws._PreWriteSheetRejection('busy', 'Sheet lock busy before write')
+    monkeypatch.setattr(ws, 'sheet_membership', prewrite_busy)
+    p = review(client, mentor_headers, kind='transfer', studentIds=['UMP0001'], destination={'batch':B2,'group':'both'}).json()['planId']
+    res = commit(client, mentor_headers, p).json()
+    assert res['state'] == 'partial'
+    assert res['hasActiveLocks'] is False
+    assert res['outcomes'][0]['state'] == 'rejected'
+    assert run(get_db()[ws.LOCKS].count_documents({})) == 0
+
+
+def test_explicit_resolve_syncs_mongo_when_sheet_completed_before_timeout(client, mentor_headers, current, monkeypatch):
+    async def timeout_after_sheet_write(*args):
+        # Simulate Apps Script completing Sheet update while HTTP read timed out before Mongo update
+        current[0]['batch'] = B2
+        current[0]['group'] = 'Both'
+        current[0]['groupKey'] = 'both'
+        current[0]['membershipConsistent'] = False
+        raise HTTPException(502, 'ReadTimeout after Sheet write')
+    monkeypatch.setattr(ws, 'sheet_membership', timeout_after_sheet_write)
+    p = review(client, mentor_headers, kind='transfer', studentIds=['UMP0001'], destination={'batch':B2,'group':'both'}).json()['planId']
+    c = commit(client, mentor_headers, p).json()
+    assert c['state'] == 'partial' and c['hasActiveLocks'] is True
+    # Readback-only reconcile keeps lock on mixed state
+    rec = client.post(f'/api/mentor-workspace/plans/{p}/reconcile', headers=mentor_headers, json={'confirm':'RECONCILE'}).json()
+    assert rec['state'] == 'needs_reconciliation' and rec['hasActiveLocks'] is True
+    # Explicit mentor resolve aligns Mongo to verified Sheet destination and unlocks
+    resolved = client.post(f'/api/mentor-workspace/plans/{p}/resolve', headers=mentor_headers, json={'confirm':'RESOLVE'}).json()
+    assert resolved['state'] == 'completed' and resolved['hasActiveLocks'] is False
+    assert run(get_db()[ws.LOCKS].count_documents({})) == 0
+    acc = run(get_db()[STUDENT_ACCOUNTS].find_one({'studentId':'UMP0001'}))
+    assert acc['batch'] == B2 and acc['group'] == 'Both' and acc['passwordHash'] == 'DO-NOT-TOUCH'
+

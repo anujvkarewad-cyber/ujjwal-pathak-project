@@ -326,24 +326,147 @@ _HAS_FOUR_OPTIONS_QUICK_RE = re.compile(
     r"(?:\([Cc]\)|\[[Cc]\]|[Cc][\.\)])\s*\S",
 )
 
+_ANSWER_HEADING_RE = re.compile(
+    r"(?im)^[ \t]*(?:(?:chapter|ch\.?|unit|topic|part|module|as|ind\s*as|sa|section)\s*[\w\-\.\:\s]{0,35}?[\—\–\-\:\|•]\s*)?"
+    r"(?:"
+    r"answer\s*key(?:\s*(?:&|and|/)\s*(?:suggested\s*)?(?:solutions?|explanations?))?"
+    r"|suggested\s*(?:answers?|explanations?|solutions?)"
+    r"|answers?\s*(?:&|and|/)\s*(?:solutions?|explanations?)"
+    r"|answer\s*sheet"
+    r"|(?:detailed\s+)?solutions?\s*(?:&|and)\s*explanations?"
+    r")"
+    r"(?:\s*[\—\–\-\:\(\|•]\s*[^\n]{0,55})?\s*:?\s*$"
+)
 
-def _extract_answer_key_section(full_text: str) -> tuple[str, dict[int, dict[str, str]]]:
-    """Split main question body from trailing Answer Key / Solutions section if present,
-    and build {question_number: {'answer': 'B', 'explanation': '...'}}."""
+
+def _is_chapter_restart(qnum: int, prev_qnum: int, seen_in_run: set[int]) -> bool:
+    """Detect when question/answer numbering restarts in a mixed multi-chapter PDF."""
+    if not seen_in_run:
+        return False
+    if qnum in seen_in_run:
+        return True
+    if prev_qnum >= 2 and qnum == 1:
+        return True
+    if prev_qnum >= 4 and qnum < prev_qnum and qnum <= 3:
+        return True
+    return False
+
+
+def _build_question_chapter_runs(
+    questions: list[dict[str, Any]],
+) -> tuple[list[dict[int, dict[str, Any]]], list[tuple[int, int]]]:
+    """Group sequential questions into chapter runs whenever numbering restarts (e.g. 1..15 then 1..12).
+    Returns (runs, coords) where coords[i] == (run_idx, qnum) for questions[i]."""
+    coords: list[tuple[int, int]] = []
+    runs: list[dict[int, dict[str, Any]]] = []
+    cur_run: dict[int, dict[str, Any]] = {}
+    seen: set[int] = set()
+    prev_qnum = 0
+
+    for idx, q in enumerate(questions, start=1):
+        qnum = int(q.get("number") or idx) if str(q.get("number") or "").isdigit() else idx
+        if _is_chapter_restart(qnum, prev_qnum, seen):
+            runs.append(cur_run)
+            cur_run = {}
+            seen = set()
+        cur_run[qnum] = q
+        seen.add(qnum)
+        prev_qnum = qnum
+        coords.append((len(runs), qnum))
+
+    if cur_run:
+        runs.append(cur_run)
+    return runs, coords
+
+
+def _build_answer_chapter_runs(
+    ordered_entries: list[tuple[int, dict[str, str]]],
+    expected_run_count: int = 0,
+) -> list[dict[int, dict[str, str]]]:
+    """Segment ordered answer hits into chapter runs on restarted numbering, while merging
+    within-chapter Quick-Key + Detailed-Explanation repeats when answers match."""
+    if not ordered_entries:
+        return []
+
+    # Step A: Segment into raw runs whenever qnum restarts
+    raw_runs: list[dict[int, dict[str, str]]] = []
+    cur_run: dict[int, dict[str, str]] = {}
+    seen: set[int] = set()
+    prev_qnum = 0
+
+    for qnum, payload in ordered_entries:
+        ans = _normalize_letter(payload.get("answer"))
+        exp = (payload.get("explanation") or "").strip()
+        if not ans and not exp:
+            continue
+        # Adjacent duplicate at exact same qnum (e.g. reprinted MCQ + explicit block) -> enrich in place
+        if qnum == prev_qnum and qnum in cur_run and (not ans or cur_run[qnum].get("answer") == ans):
+            if ans and not cur_run[qnum].get("answer"):
+                cur_run[qnum]["answer"] = ans
+            if exp and _is_better_explanation(exp, cur_run[qnum].get("explanation") or ""):
+                cur_run[qnum]["explanation"] = exp
+            continue
+        if _is_chapter_restart(qnum, prev_qnum, seen):
+            raw_runs.append(cur_run)
+            cur_run = {}
+            seen = set()
+        entry = cur_run.setdefault(qnum, {"answer": "", "explanation": ""})
+        if ans and not entry.get("answer"):
+            entry["answer"] = ans
+        if exp and _is_better_explanation(exp, entry.get("explanation") or ""):
+            entry["explanation"] = exp
+        seen.add(qnum)
+        prev_qnum = qnum
+
+    if cur_run:
+        raw_runs.append(cur_run)
+
+    if len(raw_runs) <= 1:
+        return raw_runs
+
+    # Step B: Merge Quick-Key table + Detailed-Explanation pairs of the SAME chapter
+    # (identical answers on shared qnums, where one run was a bare key strip without explanations),
+    # while never dropping below expected_run_count when multiple question chapters exist.
+    merged: list[dict[int, dict[str, str]]] = []
+    total_raw = len(raw_runs)
+    for r_idx, r_map in enumerate(raw_runs):
+        remaining_after = total_raw - (r_idx + 1)
+        if merged:
+            prev_map = merged[-1]
+            common = set(prev_map.keys()) & set(r_map.keys())
+            would_underflow = expected_run_count > 0 and (len(merged) + remaining_after) < expected_run_count
+            if not would_underflow and len(common) >= 2:
+                same_answers = all(
+                    (prev_map[k].get("answer") or "") == (r_map[k].get("answer") or "")
+                    for k in common
+                    if prev_map[k].get("answer") and r_map[k].get("answer")
+                )
+                prev_bare = sum(1 for k in common if not (prev_map[k].get("explanation") or "").strip()) >= len(common) - 1
+                cur_bare = sum(1 for k in common if not (r_map[k].get("explanation") or "").strip()) >= len(common) - 1
+                if same_answers and (prev_bare or cur_bare):
+                    for qk, qv in r_map.items():
+                        dest = prev_map.setdefault(qk, {"answer": "", "explanation": ""})
+                        if qv.get("answer") and not dest.get("answer"):
+                            dest["answer"] = qv["answer"]
+                        if qv.get("explanation") and _is_better_explanation(
+                            qv["explanation"], dest.get("explanation") or ""
+                        ):
+                            dest["explanation"] = qv["explanation"]
+                    continue
+        merged.append(dict(r_map))
+    return merged
+
+
+def _extract_answer_key_section_with_runs(
+    full_text: str,
+) -> tuple[str, dict[int, dict[str, str]], list[dict[int, dict[str, str]]]]:
+    """Split main question body from trailing Answer Key / Solutions section(s) if present,
+    returning (body_text, flat_key_map, answer_chapter_runs)."""
     key_map: dict[int, dict[str, str]] = {}
+    ans_runs: list[dict[int, dict[str, str]]] = []
     body_text = full_text
 
-    # Detect explicit trailing Answer Key / Answers / Suggested Explanations / Solutions heading
-    heading_re = re.compile(
-        r"(?im)^\s*(?:"
-        r"answer\s*key(?:\s*(?:&|and|/)\s*(?:suggested\s*)?(?:solutions?|explanations?))?"
-        r"|suggested\s*(?:answers?|explanations?|solutions?)"
-        r"|answers?\s*(?:&|and|/)\s*(?:solutions?|explanations?)"
-        r"|answer\s*sheet"
-        r"|(?:detailed\s+)?solutions?\s*(?:&|and)?\s*explanations?"
-        r")\s*:?\s*$"
-    )
-    matches = list(heading_re.finditer(full_text))
+    matches = list(_ANSWER_HEADING_RE.finditer(full_text))
     answer_section = ""
     if matches:
         split_match = None
@@ -360,8 +483,8 @@ def _extract_answer_key_section(full_text: str) -> tuple[str, dict[int, dict[str
     scan_target = answer_section if answer_section else full_text
 
     if answer_section:
-        # Delegate to the full answer-key + bullet/vertical/series-code parser (without recursion on 4-opt MCQs)
-        sec_map, _ = parse_answer_key_with_order(answer_section, _skip_reprinted_mcqs=True)
+        sec_map, sec_ordered = parse_answer_key_with_order(answer_section, _skip_reprinted_mcqs=True)
+        ans_runs = _build_answer_chapter_runs(sec_ordered)
         for qnum, val in sec_map.items():
             entry = key_map.setdefault(qnum, {})
             if val.get("answer"):
@@ -375,12 +498,25 @@ def _extract_answer_key_section(full_text: str) -> tuple[str, dict[int, dict[str
     )
     grid_hits = list(grid_re.finditer(scan_target))
     if len(grid_hits) >= 3:
+        if not ans_runs:
+            grid_ordered: list[tuple[int, dict[str, str]]] = []
+            for m in grid_hits:
+                qnum = int(m.group(1))
+                ans = _normalize_letter(m.group(2))
+                if 1 <= qnum <= 300 and ans:
+                    grid_ordered.append((qnum, {"answer": ans, "explanation": ""}))
+            ans_runs = _build_answer_chapter_runs(grid_ordered)
         for m in grid_hits:
             qnum = int(m.group(1))
             ans = _normalize_letter(m.group(2))
             if 1 <= qnum <= 300 and ans:
                 key_map.setdefault(qnum, {}).setdefault("answer", ans)
 
+    return body_text, key_map, ans_runs
+
+
+def _extract_answer_key_section(full_text: str) -> tuple[str, dict[int, dict[str, str]]]:
+    body_text, key_map, _ = _extract_answer_key_section_with_runs(full_text)
     return body_text, key_map
 
 
@@ -496,29 +632,92 @@ def _find_option_sequence(content: str) -> list[re.Match[str]]:
     return best_seq
 
 
-def parse_mcqs_from_text(
-    raw_text: str,
+_Q_BLOCK_SPLIT_RE = re.compile(
+    r"(?m)(?=^\s*(?:"
+    r"(?:Q(?:uestion)?\.?|MCQ\.?)\s*(?:No\.?)?\s*[\.\-\–\—\:\#]?\s*\d{1,3}\s*[\.\)\:\-\–\—•]?"
+    r"|(?:[MCPTI])\s*[\-\–\—\.]\s*\d{1,3}\s*[\.\)\:\-\–\—•]?"
+    r"|\(\d{1,3}\)"
+    r"|\d{1,3}\s*[\.\)]"
+    r")\s+\S)"
+)
+
+
+def _split_interleaved_chapter_segments(cleaned: str) -> list[str]:
+    """Detect combined PDFs where Chapter 1 Questions + Chapter 1 Answer Key are followed by
+    Chapter 2 Questions + Chapter 2 Answer Key, returning isolated per-chapter segments."""
+    segments: list[str] = []
+    cursor = 0
+    n = len(cleaned)
+    while cursor < n:
+        sub = cleaned[cursor:]
+        headings = list(_ANSWER_HEADING_RE.finditer(sub))
+        if not headings:
+            segments.append(sub)
+            break
+        split_done = False
+        for hm in headings:
+            if hm.start() <= 25:
+                continue
+            before_h = sub[: hm.start()]
+            after_h = sub[hm.end() :]
+            if not _HAS_FOUR_OPTIONS_QUICK_RE.search(before_h):
+                continue
+            if not _HAS_FOUR_OPTIONS_QUICK_RE.search(after_h):
+                continue
+            # Find where this mid-document Answer Key ends and the NEXT chapter's 4-option MCQs start
+            next_q_offset: Optional[int] = None
+            for qm in _Q_BLOCK_SPLIT_RE.finditer(after_h):
+                q_start = qm.start()
+                if q_start == 0:
+                    # Peek up to next block
+                    pass
+                # Find end of this candidate question block
+                nxt_qm = _Q_BLOCK_SPLIT_RE.search(after_h, q_start + 2)
+                blk_end = nxt_qm.start() if nxt_qm else len(after_h)
+                cand_blk = after_h[q_start:blk_end]
+                if len(_find_option_sequence(cand_blk)) >= 3:
+                    # Include an immediately preceding Case Scenario / Chapter banner if present within 1500 chars
+                    lookback_start = max(0, q_start - 1500)
+                    preceding = after_h[lookback_start:q_start]
+                    case_prev = list(_CASE_START_RE.finditer(preceding))
+                    if case_prev:
+                        next_q_offset = hm.end() + lookback_start + case_prev[-1].start()
+                    else:
+                        chap_m = list(
+                            re.finditer(
+                                r"(?im)^[ \t]*(?:chapter|ch\.?|unit|module|topic|as\s+\d+|ind\s*as\s+\d+|sa\s+\d+)\b.*$",
+                                preceding,
+                            )
+                        )
+                        if chap_m:
+                            next_q_offset = hm.end() + lookback_start + chap_m[-1].start()
+                        else:
+                            next_q_offset = hm.end() + q_start
+                    break
+            if next_q_offset is not None and next_q_offset > hm.end():
+                segments.append(sub[:next_q_offset].strip())
+                cursor += next_q_offset
+                split_done = True
+                break
+        if not split_done:
+            segments.append(sub)
+            break
+    return [s for s in segments if s and s.strip()]
+
+
+def _parse_mcqs_single_segment(
+    cleaned: str,
     default_marks: int = 1,
 ) -> list[dict[str, Any]]:
-    """Deterministic regex parser for standard numbered & coaching-series MCQs (1., Q1, M-1, MCQ-1) + Answer Keys."""
-    cleaned = _clean_text(raw_text, preserve_column_gaps=True)
-    if not cleaned:
-        return []
+    body_text, key_map, ans_runs = _extract_answer_key_section_with_runs(cleaned)
 
-    body_text, key_map = _extract_answer_key_section(cleaned)
-
-    # Split into numbered question blocks: "1.", "Q1.", "Q-1", "Q. No. 1", "MCQ 1:", "M-1", "C-1", "P-1", "(1)"
-    q_split_re = re.compile(
-        r"(?m)(?=^\s*(?:"
-        r"(?:Q(?:uestion)?\.?|MCQ\.?)\s*(?:No\.?)?\s*[\.\-\–\—\:\#]?\s*\d{1,3}\s*[\.\)\:\-\–\—•]?"
-        r"|(?:[MCPTI])\s*[\-\–\—\.]\s*\d{1,3}\s*[\.\)\:\-\–\—•]?"
-        r"|\(\d{1,3}\)"
-        r"|\d{1,3}\s*[\.\)]"
-        r")\s+\S)"
-    )
-    raw_blocks = q_split_re.split(body_text)
+    raw_blocks = _Q_BLOCK_SPLIT_RE.split(body_text)
     questions: list[dict[str, Any]] = []
     active_case: Optional[dict[str, Any]] = None
+    case_is_fresh_for_next_q = False
+    q_run_idx = 0
+    seen_qnums_in_run: set[int] = set()
+    prev_qnum = 0
 
     for block in raw_blocks:
         block = block.strip()
@@ -541,6 +740,7 @@ def parse_mcqs_from_text(
                 parsed_case = _parse_case_block(block[case_m.start() :], default_start_q=1)
                 if parsed_case:
                     active_case = parsed_case
+                    case_is_fresh_for_next_q = True
             continue
         qnum = int(
             header_m.group(1) or header_m.group(2) or header_m.group(3) or header_m.group(4)
@@ -601,6 +801,21 @@ def parse_mcqs_from_text(
         if not prompt_text:
             continue
 
+        # Detect chapter / section numbering restart (e.g. Ch 1 Q1..Q15 followed by Ch 2 Q1..Q12)
+        if _is_chapter_restart(qnum, prev_qnum, seen_qnums_in_run):
+            q_run_idx += 1
+            seen_qnums_in_run = set()
+            if not case_is_fresh_for_next_q:
+                active_case = None
+            elif active_case and active_case["startQ"] > qnum:
+                # Tail case parsed at the end of Ch 1 actually belongs to Q1..Qk of Ch 2!
+                span = max(0, active_case["endQ"] - active_case["startQ"])
+                active_case["startQ"] = qnum
+                active_case["endQ"] = qnum + span
+        seen_qnums_in_run.add(qnum)
+        prev_qnum = qnum
+        case_is_fresh_for_next_q = False
+
         # Snapshot current active case study for THIS question before checking if a NEW
         # Case Scenario for subsequent questions trails after this question's last option.
         q_case_title = ""
@@ -654,8 +869,16 @@ def parse_mcqs_from_text(
             active_case = None
         if next_case_from_tail:
             active_case = next_case_from_tail
+            case_is_fresh_for_next_q = True
 
-        key_entry = key_map.get(qnum) or {}
+        if len(ans_runs) > 1 and q_run_idx < len(ans_runs):
+            key_entry = ans_runs[q_run_idx].get(qnum) or {}
+        elif q_run_idx == 0:
+            key_entry = (ans_runs[0].get(qnum) if ans_runs else None) or key_map.get(qnum) or {}
+        else:
+            # Multi-chapter questions with sequential 1..N answer key at the bottom
+            global_idx = len(questions) + 1
+            key_entry = key_map.get(global_idx) or {}
         final_ans = inline_ans or key_entry.get("answer") or ""
         final_exp = inline_exp or key_entry.get("explanation") or ""
 
@@ -674,6 +897,28 @@ def parse_mcqs_from_text(
         )
 
     return questions
+
+
+def parse_mcqs_from_text(
+    raw_text: str,
+    default_marks: int = 1,
+) -> list[dict[str, Any]]:
+    """Deterministic regex parser for standard numbered, coaching-series, & multi-chapter MCQs + Answer Keys."""
+    cleaned = _clean_text(raw_text, preserve_column_gaps=True)
+    if not cleaned:
+        return []
+
+    segments = _split_interleaved_chapter_segments(cleaned)
+    if len(segments) <= 1:
+        return _parse_mcqs_single_segment(cleaned, default_marks=default_marks)
+
+    combined_questions: list[dict[str, Any]] = []
+    for seg in segments:
+        seg_qs = _parse_mcqs_single_segment(seg, default_marks=default_marks)
+        for sq in seg_qs:
+            sq["id"] = f"Q{len(combined_questions) + 1}"
+            combined_questions.append(sq)
+    return combined_questions
 
 
 def _normalize_ai_questions(
@@ -989,7 +1234,8 @@ def _clean_explanation_tail(raw_tail: str, matched_opt_text: str = "") -> str:
                 m_flex = re.match(rf"(?is)^[\-\–\—\:\.\)•\s]*{flex_pat}[\-\–\—\:\.\)•\s]*(.*)$", rest)
                 if m_flex is not None:
                     after = (m_flex.group(1) or "").strip()
-                    rest = after
+                    if not after or not after[0].islower():
+                        rest = after
 
     rest = re.sub(
         r"(?is)^(?:[^\n]{0,70}?\b(?:explanation|reason|solution|working\s*note|hint)\s*[:\-]\s*)",
@@ -1015,21 +1261,73 @@ def parse_answer_key_with_order(
     _skip_reprinted_mcqs: bool = False,
 ) -> tuple[dict[int, dict[str, str]], list[tuple[int, dict[str, str]]]]:
     """Extract ({question_number: {'answer': 'B', 'explanation': '...'}}, ordered_entries)
-    from a dedicated Answer Key / Solutions PDF (or pasted answer text)."""
+    from a dedicated Answer Key / Solutions PDF (or pasted answer text), preserving
+    exact top-to-bottom PDF document order across multi-chapter answer keys."""
     cleaned = _clean_text(raw_text)
     if not cleaned:
         return {}, []
 
     key_map: dict[int, dict[str, str]] = {}
-    ordered_entries: list[tuple[int, dict[str, str]]] = []
+    positioned_entries: list[tuple[tuple[int, int], int, dict[str, str]]] = []
+    seq_counter = 0
+
     questions_by_num: dict[int, dict[str, Any]] = {}
+    questions_by_run_num: list[dict[int, dict[str, Any]]] = []
     if existing_questions:
+        _, q_coords = _build_question_chapter_runs(existing_questions)
         for idx, q in enumerate(existing_questions, start=1):
-            qnum = int(q.get("number") or idx) if str(q.get("number") or "").isdigit() else idx
+            r_idx, qnum = q_coords[idx - 1]
+            while len(questions_by_run_num) <= r_idx:
+                questions_by_run_num.append({})
+            questions_by_run_num[r_idx].setdefault(qnum, q)
             questions_by_num.setdefault(qnum, q)
             questions_by_num.setdefault(idx, q)
 
-    def _record_hit(qnum: int, ans: Optional[str], exp: str = "", record_order: bool = False) -> None:
+    def _candidate_q_refs(qnum: int, preferred_run: int = 0) -> list[dict[str, Any]]:
+        refs: list[dict[str, Any]] = []
+        seen_ids: set[int] = set()
+        if 0 <= preferred_run < len(questions_by_run_num):
+            q_pref = questions_by_run_num[preferred_run].get(qnum)
+            if q_pref is not None:
+                refs.append(q_pref)
+                seen_ids.add(id(q_pref))
+        for r_map in questions_by_run_num:
+            q_cand = r_map.get(qnum)
+            if q_cand is not None and id(q_cand) not in seen_ids:
+                refs.append(q_cand)
+                seen_ids.add(id(q_cand))
+        q_flat = questions_by_num.get(qnum)
+        if q_flat is not None and id(q_flat) not in seen_ids:
+            refs.append(q_flat)
+        return refs
+
+    def _matched_opt_text_for(qnum: int, ans_letter: Optional[str], preferred_run: int, raw_tail: str = "") -> str:
+        if not ans_letter:
+            return ""
+        cands = _candidate_q_refs(qnum, preferred_run)
+        if not cands:
+            return ""
+        best_opt_txt = ""
+        tail_compact = re.sub(r"\s+", "", (raw_tail or "").lower())
+        for q_ref in cands:
+            for o in q_ref.get("options") or []:
+                if o.get("id") == ans_letter:
+                    otxt = str(o.get("text") or "").strip()
+                    if not best_opt_txt:
+                        best_opt_txt = otxt
+                    ocomp = re.sub(r"\s+", "", otxt.lower())
+                    if ocomp and tail_compact.startswith(ocomp):
+                        return otxt
+        return best_opt_txt
+
+    def _record_hit(
+        qnum: int,
+        ans: Optional[str],
+        exp: str = "",
+        record_order: bool = False,
+        line_pos: int = 0,
+    ) -> None:
+        nonlocal seq_counter
         if not (1 <= qnum <= 300):
             return
         norm_ans = _normalize_letter(ans) if ans else None
@@ -1041,20 +1339,44 @@ def parse_answer_key_with_order(
             entry["answer"] = norm_ans
         if clean_exp and _is_better_explanation(clean_exp, entry.get("explanation") or ""):
             entry["explanation"] = clean_exp
-        if record_order and norm_ans:
-            ordered_entries.append((qnum, {"answer": norm_ans, "explanation": clean_exp}))
+        if record_order and (norm_ans or clean_exp):
+            seq_counter += 1
+            positioned_entries.append(
+                (
+                    (max(0, int(line_pos)), seq_counter),
+                    qnum,
+                    {"answer": norm_ans or "", "explanation": clean_exp},
+                )
+            )
+
+    raw_lines = cleaned.splitlines()
 
     # Step 1: If the Answer PDF reprints full 4-option MCQs with inline/trailing keys
     if not _skip_reprinted_mcqs:
         reprinted_mcqs = parse_mcqs_from_text(cleaned)
+        search_from_line = 0
         for idx, rq in enumerate(reprinted_mcqs, start=1):
             qnum = int(rq.get("number") or idx)
-            _record_hit(qnum, rq.get("correctOptionId"), rq.get("explanation") or "", record_order=True)
+            prompt_snip = (rq.get("prompt") or "")[:32].strip()
+            found_ln = idx - 1
+            if prompt_snip:
+                for l_i in range(search_from_line, len(raw_lines)):
+                    if prompt_snip[:20].lower() in raw_lines[l_i].lower():
+                        found_ln = l_i
+                        search_from_line = l_i
+                        break
+            _record_hit(
+                qnum,
+                rq.get("correctOptionId"),
+                rq.get("explanation") or "",
+                record_order=bool(rq.get("correctOptionId")),
+                line_pos=found_ln,
+            )
 
     # Step 2: Detect and strip compact multi-key summary lines FIRST (e.g. "10-B, 11-C, 12-C05",
     # "M-1 (b) M-2 (a)", "1. A, 2. B, 3. C", "1   A   2   B", or bare single-key lines "M-1 | (b)")
     # so they never pollute explanations or swallow subsequent answers.
-    prose_lines: list[str] = []
+    prose_indexed_lines: list[tuple[int, str]] = []
     bare_single_key_re = re.compile(
         r"^\s*(?:"
         r"(?:Q(?:uestion)?\s*(?:No\.?)?|Ans(?:wer)?|MCQ)\s*[\.\-\–\—\:\#]?\s*"
@@ -1075,10 +1397,9 @@ def parse_answer_key_with_order(
         re.IGNORECASE,
     )
 
-    raw_lines = cleaned.splitlines()
     for idx_raw, ln in enumerate(raw_lines):
         if option_line_re.match(ln):
-            prose_lines.append(ln)
+            prose_indexed_lines.append((idx_raw, ln))
             continue
         m_single = bare_single_key_re.match(ln)
         if m_single:
@@ -1090,25 +1411,32 @@ def parse_answer_key_with_order(
                     nxt_ne = raw_lines[k_idx].strip()
                     break
             if not nxt_ne or next_item_or_banner_re.match(nxt_ne):
-                _record_hit(int(m_single.group(1)), m_single.group(2), "", record_order=True)
+                _record_hit(
+                    int(m_single.group(1)),
+                    m_single.group(2),
+                    "",
+                    record_order=True,
+                    line_pos=idx_raw,
+                )
                 continue
         pair_hits = list(_KEY_STRIP_TOKEN_RE.finditer(ln))
         if len(pair_hits) >= 2 and _looks_like_key_strip(ln):
             for pm in pair_hits:
                 ans_ltr = pm.group(2) or pm.group(3)
-                _record_hit(int(pm.group(1)), ans_ltr, "", record_order=True)
+                _record_hit(int(pm.group(1)), ans_ltr, "", record_order=True, line_pos=idx_raw)
             continue
-        prose_lines.append(ln)
-
-    prose_cleaned = "\n".join(prose_lines).strip()
+        prose_indexed_lines.append((idx_raw, ln))
 
     # Step 3: Vertical PyMuPDF table cells where Q.No ("1", "Q. No. 11", "M-1"), Answer Letter ("(b)"),
     # and optional Explanation sit on consecutive lines:
-    vert_lines = prose_cleaned.splitlines()
     consumed_vert: set[int] = set()
+    vert_run_idx = 0
+    vert_seen: set[int] = set()
+    vert_prev_q = 0
     i_ln = 0
-    while i_ln < len(vert_lines) - 1:
-        ln_cur = vert_lines[i_ln].strip()
+    while i_ln < len(prose_indexed_lines) - 1:
+        orig_ln_idx, ln_cur_raw = prose_indexed_lines[i_ln]
+        ln_cur = ln_cur_raw.strip()
         m_q = re.match(
             r"^(?:"
             r"(?:Q(?:uestion)?\.?\s*(?:No\.?)?|MCQ\.?)\s*[\.\-\–\—\:\#]?\s*"
@@ -1119,13 +1447,19 @@ def parse_answer_key_with_order(
         )
         if m_q:
             qnum_v = int(m_q.group(1))
-            ln_nxt = vert_lines[i_ln + 1].strip()
+            ln_nxt = prose_indexed_lines[i_ln + 1][1].strip()
             m_a = re.match(
                 r"^(?:Option\s*|Ans(?:wer)?\s*[:\-]?\s*)?\(?([ABCDabcd])\)?(?:\s*[\-\:\.\|•]\s*(.*))?$",
                 ln_nxt,
                 re.I,
             )
             if m_a and 1 <= qnum_v <= 300:
+                if _is_chapter_restart(qnum_v, vert_prev_q, vert_seen):
+                    vert_run_idx += 1
+                    vert_seen = set()
+                vert_seen.add(qnum_v)
+                vert_prev_q = qnum_v
+
                 ans_v = m_a.group(1).upper()
                 exp_parts: list[str] = []
                 if m_a.group(2):
@@ -1133,8 +1467,8 @@ def parse_answer_key_with_order(
                 consumed_vert.add(i_ln)
                 consumed_vert.add(i_ln + 1)
                 j_ln = i_ln + 2
-                while j_ln < len(vert_lines):
-                    peek = vert_lines[j_ln].strip()
+                while j_ln < len(prose_indexed_lines):
+                    peek = prose_indexed_lines[j_ln][1].strip()
                     if not peek:
                         j_ln += 1
                         continue
@@ -1153,22 +1487,44 @@ def parse_answer_key_with_order(
                     exp_parts.append(peek)
                     consumed_vert.add(j_ln)
                     j_ln += 1
-                q_ref = questions_by_num.get(qnum_v)
-                opt_txt = ""
-                if q_ref:
-                    for o in q_ref.get("options") or []:
-                        if o.get("id") == ans_v:
-                            opt_txt = o.get("text") or ""
-                            break
-                cleaned_v_exp = _clean_explanation_tail(" ".join(exp_parts), opt_txt)
-                _record_hit(qnum_v, ans_v, cleaned_v_exp, record_order=True)
+                joined_v_exp = " ".join(exp_parts)
+                opt_txt = _matched_opt_text_for(qnum_v, ans_v, vert_run_idx, joined_v_exp)
+                cleaned_v_exp = _clean_explanation_tail(joined_v_exp, opt_txt)
+                _record_hit(
+                    qnum_v,
+                    ans_v,
+                    cleaned_v_exp,
+                    record_order=True,
+                    line_pos=orig_ln_idx,
+                )
                 i_ln = j_ln
                 continue
         i_ln += 1
 
-    remaining_prose = "\n".join(
-        ln for idx_l, ln in enumerate(vert_lines) if idx_l not in consumed_vert
-    ).strip()
+    remaining_indexed = [
+        pair for idx_l, pair in enumerate(prose_indexed_lines) if idx_l not in consumed_vert
+    ]
+    remaining_prose = "\n".join(ln for _, ln in remaining_indexed)
+
+    rem_line_offsets: list[tuple[int, int]] = []
+    running_off = 0
+    for orig_l, ln_txt in remaining_indexed:
+        rem_line_offsets.append((running_off, orig_l))
+        running_off += len(ln_txt) + 1
+
+    def _orig_line_for_offset(char_off: int) -> int:
+        if not rem_line_offsets:
+            return 0
+        lo, hi = 0, len(rem_line_offsets) - 1
+        ans_ln = rem_line_offsets[0][1]
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            if rem_line_offsets[mid][0] <= char_off:
+                ans_ln = rem_line_offsets[mid][1]
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return ans_ln
 
     # Step 4: Detailed numbered Answer / Solution blocks
     # Supports: Q1, Q.1, Q-1, Q. No. 1, Question No. 11, Ans 11, Answer to Q.11, Solution 11, MCQ 11,
@@ -1182,13 +1538,27 @@ def parse_answer_key_with_order(
         r"|\d{1,3}[ \t]+(?:Option[ \t]*)?\(?[ABCDabcd]\)?(?=$|[ \t\.\,\;\:\-\–\—\|•])"
         r"))"
     )
-    blocks = block_split_re.split(remaining_prose) if remaining_prose else []
+    block_spans: list[tuple[int, str]] = []
+    if remaining_prose.strip():
+        starts = [m.start() for m in block_split_re.finditer(remaining_prose)]
+        if not starts:
+            block_spans.append((0, remaining_prose))
+        else:
+            if starts[0] > 0:
+                block_spans.append((0, remaining_prose[: starts[0]]))
+            for s_i, st in enumerate(starts):
+                en = starts[s_i + 1] if s_i + 1 < len(starts) else len(remaining_prose)
+                block_spans.append((st, remaining_prose[st:en]))
 
     has_four_options_re = re.compile(
         r"(?is)(?:^|\n|\s{2,})(?:\(A\)|A[\.\)])\s*.+?(?:\(B\)|B[\.\)])\s*.+?(?:\(C\)|C[\.\)])\s*",
     )
 
-    for raw_blk in blocks:
+    step4_run_idx = 0
+    step4_seen: set[int] = set()
+    step4_prev_q = 0
+
+    for blk_char_off, raw_blk in block_spans:
         blk = raw_blk.strip()
         if not blk:
             continue
@@ -1206,15 +1576,20 @@ def parse_answer_key_with_order(
         qnum = int(hdr_m.group(1) or hdr_m.group(2) or hdr_m.group(3) or hdr_m.group(4))
         if not (1 <= qnum <= 300):
             continue
+        if _is_chapter_restart(qnum, step4_prev_q, step4_seen):
+            step4_run_idx += 1
+            step4_seen = set()
+        step4_seen.add(qnum)
+        step4_prev_q = qnum
+
+        blk_orig_line = _orig_line_for_offset(blk_char_off)
         body = (hdr_m.group(5) or "").strip()
         is_full_q_block = bool(has_four_options_re.search(body))
 
         found_ans: Optional[str] = None
         found_exp = ""
 
-        # 4a. Immediate answer letter right after the question number (e.g. "M-6 • (d) Administrative...",
-        # "M-12 • (d)\nClosing stock...", or kerning-glued "(C)Release...") — checked FIRST so phrases like
-        # "Study Material key is (d)" near the end of an explanation don't truncate the paragraph!
+        # 4a. Immediate answer letter right after the question number
         if not is_full_q_block:
             direct_m = re.match(
                 r"(?is)^(?:is\s+|[:\-\=\–\—\|•]+\s*)?(?:option\s*)?(?:\(([ABCD])\)|([ABCD])(?=$|[\s\.\,\;\:\-\–\—\|•\)]|\d{1,2}\s*$))(?:[\)\.\:\-\–\—\|•\s]*)(.*)$",
@@ -1225,16 +1600,10 @@ def parse_answer_key_with_order(
                 trailing = direct_m.group(3) or ""
                 if re.match(r"^0?\d{1,2}\s*$", trailing):
                     trailing = ""
-                q_ref = questions_by_num.get(qnum)
-                opt_txt = ""
-                if q_ref and found_ans:
-                    for o in q_ref.get("options") or []:
-                        if o.get("id") == found_ans:
-                            opt_txt = o.get("text") or ""
-                            break
+                opt_txt = _matched_opt_text_for(qnum, found_ans, step4_run_idx, trailing)
                 found_exp = _clean_explanation_tail(trailing, opt_txt)
 
-        # 4b. Explicit "Answer: (B)" / "Correct Option: C" / "Ans:(C)Release..." (when answer sits after reprinted stem/text)
+        # 4b. Explicit "Answer: (B)" / "Correct Option: C" / "Ans:(C)Release..."
         if not found_ans:
             explicit_m = re.search(
                 r"(?is)\b(?:correct\s*(?:answer|option|choice)|ans(?:wer)?|key)\s*(?:is)?\s*[:\-\=\–\—•]?\s*(?:option\s*)?(?:\(([ABCD])\)|([ABCD])(?=$|[\s\.\,\;\:\-\–\—\|•\)]))(?:[\)\.\:\-\–\—\|•]*)(.*)$",
@@ -1243,38 +1612,33 @@ def parse_answer_key_with_order(
             if explicit_m:
                 found_ans = _normalize_letter(explicit_m.group(1) or explicit_m.group(2))
                 trailing = explicit_m.group(3) or ""
-                q_ref = questions_by_num.get(qnum)
-                opt_txt = ""
-                if q_ref and found_ans:
-                    for o in q_ref.get("options") or []:
-                        if o.get("id") == found_ans:
-                            opt_txt = o.get("text") or ""
-                            break
+                opt_txt = _matched_opt_text_for(qnum, found_ans, step4_run_idx, trailing)
                 found_exp = _clean_explanation_tail(trailing, opt_txt)
 
-        # 4c. Alphanumeric-fuzzy option-text fallback when Answer PDF states ONLY the answer text without A/B/C/D
-        if not found_ans and not is_full_q_block and qnum in questions_by_num:
-            q_ref = questions_by_num[qnum]
+        # 4c. Alphanumeric-fuzzy option-text fallback across chapter-aware q_ref candidates
+        if not found_ans and not is_full_q_block:
+            cands = _candidate_q_refs(qnum, step4_run_idx)
             alnum_body = re.sub(r"[^a-z0-9]+", "", body.lower())
             alnum_body_stripped = re.sub(r"^(?:correctanswer|correctoption|answer|ans|option)", "", alnum_body)
-            matched_letters: list[tuple[str, str]] = []
-            for o in q_ref.get("options") or []:
-                otxt = str(o.get("text") or "").strip()
-                alnum_opt = re.sub(r"[^a-z0-9]+", "", otxt.lower())
-                if len(alnum_opt) >= 4 and (
-                    alnum_body.startswith(alnum_opt) or alnum_body_stripped.startswith(alnum_opt)
-                ):
-                    matched_letters.append((str(o.get("id") or ""), otxt))
-            # If one option is a strict superstring of another (e.g. "Rs. 1 Crore" vs "Rs. 1 Crore or more"), pick longest
-            if len(matched_letters) > 1:
-                matched_letters.sort(key=lambda pair: len(pair[1]), reverse=True)
-                if len(re.sub(r"[^a-z0-9]+", "", matched_letters[0][1].lower())) > len(
-                    re.sub(r"[^a-z0-9]+", "", matched_letters[1][1].lower())
-                ):
-                    matched_letters = [matched_letters[0]]
-            if len(matched_letters) == 1 and matched_letters[0][0] in VALID_LETTERS:
-                found_ans, m_txt = matched_letters[0]
-                found_exp = _clean_explanation_tail(body, m_txt)
+            for q_ref in cands:
+                matched_letters: list[tuple[str, str]] = []
+                for o in q_ref.get("options") or []:
+                    otxt = str(o.get("text") or "").strip()
+                    alnum_opt = re.sub(r"[^a-z0-9]+", "", otxt.lower())
+                    if len(alnum_opt) >= 4 and (
+                        alnum_body.startswith(alnum_opt) or alnum_body_stripped.startswith(alnum_opt)
+                    ):
+                        matched_letters.append((str(o.get("id") or ""), otxt))
+                if len(matched_letters) > 1:
+                    matched_letters.sort(key=lambda pair: len(pair[1]), reverse=True)
+                    if len(re.sub(r"[^a-z0-9]+", "", matched_letters[0][1].lower())) > len(
+                        re.sub(r"[^a-z0-9]+", "", matched_letters[1][1].lower())
+                    ):
+                        matched_letters = [matched_letters[0]]
+                if len(matched_letters) == 1 and matched_letters[0][0] in VALID_LETTERS:
+                    found_ans, m_txt = matched_letters[0]
+                    found_exp = _clean_explanation_tail(body, m_txt)
+                    break
 
         # Standalone Reason/Explanation line if found_exp is still empty
         if not found_exp:
@@ -1288,27 +1652,31 @@ def parse_answer_key_with_order(
                 if not _looks_like_key_strip(cand_exp):
                     found_exp = cand_exp[:1500]
             elif not is_full_q_block and qnum in key_map and key_map[qnum].get("answer") and not found_ans:
-                # The answer letter was in a top Quick Key strip, and this numbered block has the prose explanation!
-                q_ref = questions_by_num.get(qnum)
+                # The answer letter was in a preceding Quick Key strip, and this numbered block has the prose explanation!
                 known_ans = key_map[qnum]["answer"]
-                opt_txt = ""
-                if q_ref:
-                    for o in q_ref.get("options") or []:
-                        if o.get("id") == known_ans:
-                            opt_txt = o.get("text") or ""
-                            break
+                opt_txt = _matched_opt_text_for(qnum, known_ans, step4_run_idx, body)
                 found_exp = _clean_explanation_tail(body, opt_txt)
 
         if found_ans or found_exp:
-            _record_hit(qnum, found_ans, found_exp, record_order=bool(found_ans))
+            _record_hit(
+                qnum,
+                found_ans,
+                found_exp,
+                record_order=True,
+                line_pos=blk_orig_line,
+            )
 
     # Step 5: Final pass for any remaining inline pairs across non-option lines
-    non_option_target = "\n".join(ln for ln in cleaned.splitlines() if not option_line_re.match(ln))
+    non_option_target = "\n".join(ln for ln in raw_lines if not option_line_re.match(ln))
     for pm in _KEY_STRIP_TOKEN_RE.finditer(non_option_target):
         qnum_p = int(pm.group(1))
         ans_p = pm.group(2) or pm.group(3)
         _record_hit(qnum_p, ans_p, "", record_order=False)
 
+    positioned_entries.sort(key=lambda item: item[0])
+    ordered_entries: list[tuple[int, dict[str, str]]] = [
+        (qnum_o, payload_o) for _, qnum_o, payload_o in positioned_entries
+    ]
     return key_map, ordered_entries
 
 
@@ -1325,6 +1693,7 @@ async def match_answer_key_with_ai(
     answer_text: str,
     existing_questions: list[dict[str, Any]],
     already_matched: Optional[dict[int, dict[str, str]]] = None,
+    key_by_global_index: bool = False,
 ) -> dict[int, dict[str, str]]:
     """Use Groq models within the 8,000 TPM budget to match missing Answer Keys / Explanations."""
     api_key = (os.environ.get("GROQ_API_KEY") or "").strip()
@@ -1340,8 +1709,8 @@ async def match_answer_key_with_ai(
     target_items: list[tuple[int, int, dict[str, Any]]] = []
     for idx, q in enumerate(existing_questions, start=1):
         qnum = int(q.get("number") or idx) if str(q.get("number") or "").isdigit() else idx
-        cur = matched_ref.get(qnum) or matched_ref.get(idx) or {}
-        if not cur.get("answer") or not cur.get("explanation"):
+        cur = matched_ref.get(idx) if key_by_global_index else (matched_ref.get(qnum) or matched_ref.get(idx) or {})
+        if not cur or not cur.get("answer") or not cur.get("explanation"):
             target_items.append((idx, qnum, q))
     if not target_items:
         return {}
@@ -1349,7 +1718,7 @@ async def match_answer_key_with_ai(
     system_prompt = (
         "You are an expert CA / ICAI exam evaluator. Match each MCQ question below to its correct option "
         "letter (A, B, C, or D) and concise explanation/solution from the Separate Answer Key / Solutions PDF text. "
-        "Even if the Answer PDF states only the answer phrase or uses case-scenario sub-numbering, match by content. "
+        "Even if the Answer PDF states only the answer phrase or uses case-scenario / multi-chapter sub-numbering, match by content. "
         "Return strict JSON ONLY: "
         "{\"answers\": [{\"index\": 1, \"number\": 1, \"correctOptionId\": \"B\", \"explanation\": \"...\"}]}"
     )
@@ -1400,6 +1769,7 @@ async def match_answer_key_with_ai(
                         data = _extract_json_dict(raw_txt)
                         items = data.get("answers") if isinstance(data, dict) else None
                         if isinstance(items, list) and items:
+                            fields_to_store = ("index",) if key_by_global_index else ("index", "number")
                             for item in items:
                                 if not isinstance(item, dict):
                                     continue
@@ -1407,7 +1777,7 @@ async def match_answer_key_with_ai(
                                     item.get("correctOptionId") or item.get("answer")
                                 )
                                 exp = _clean_text(str(item.get("explanation") or item.get("solution") or ""))[:1500]
-                                for key_field in ("index", "number"):
+                                for key_field in fields_to_store:
                                     raw_n = item.get(key_field)
                                     if raw_n is not None and str(raw_n).isdigit():
                                         n = int(raw_n)
@@ -1533,45 +1903,108 @@ async def apply_answer_key_pdf_to_questions(
     key_map: dict[int, dict[str, str]] = {}
     ordered_entries: list[tuple[int, dict[str, str]]] = []
 
-    qnums_list = [
-        int(q.get("number") or idx) if str(q.get("number") or "").isdigit() else idx
-        for idx, q in enumerate(existing_questions, start=1)
-    ]
-    has_duplicate_qnums = len(set(qnums_list)) < len(qnums_list)
+    q_runs, q_run_coords = _build_question_chapter_runs(existing_questions)
+    qnums_list = [qnum for _, qnum in q_run_coords]
+    has_duplicate_qnums = len(q_runs) > 1 or (len(set(qnums_list)) < len(qnums_list))
+    ans_runs: list[dict[int, dict[str, str]]] = []
+    ai_global_map: dict[int, dict[str, str]] = {}
+
+    def _resolve_hit_for_question(idx_1based: int) -> dict[str, str]:
+        r_idx, qnum = q_run_coords[idx_1based - 1]
+        # 1. Multi-chapter Questions + Multi-chapter Answer PDF: pair (chapter_run_idx, qnum)
+        if len(q_runs) > 1 and len(ans_runs) > 1:
+            hit = (ans_runs[r_idx].get(qnum) if r_idx < len(ans_runs) else None) or {}
+            if hit.get("answer"):
+                return hit
+            # Positional fallback if exact total count matches across runs
+            if (
+                len(ordered_entries) == len(existing_questions)
+                and [n for n, _ in ordered_entries] == qnums_list
+            ):
+                return ordered_entries[idx_1based - 1][1]
+        # 2. Multi-chapter Questions + single sequential 1..N Answer PDF
+        elif has_duplicate_qnums:
+            if len(ans_runs) == 1:
+                if r_idx == 0 and len(ans_runs[0]) <= len(q_runs[0]) and qnum in ans_runs[0]:
+                    return ans_runs[0][qnum]
+                seq_hit = ans_runs[0].get(idx_1based) or key_map.get(idx_1based) or {}
+                if seq_hit.get("answer"):
+                    return seq_hit
+            else:
+                seq_hit = key_map.get(idx_1based) or {}
+                if seq_hit.get("answer"):
+                    return seq_hit
+        # 3. Single sequential 1..N Questions + Multi-chapter restarted Answer PDF
+        elif len(q_runs) == 1 and len(ans_runs) > 1:
+            flat_ans = [r[k] for r in ans_runs for k in sorted(r.keys()) if r[k].get("answer")]
+            if len(flat_ans) == len(existing_questions):
+                return flat_ans[idx_1based - 1]
+            hit = ans_runs[0].get(qnum) or key_map.get(qnum) or key_map.get(idx_1based) or {}
+            if hit.get("answer"):
+                return hit
+        # 4. Standard single-chapter Questions + single-chapter Answer PDF
+        else:
+            hit = (
+                (ans_runs[0].get(qnum) if ans_runs else None)
+                or key_map.get(qnum)
+                or key_map.get(idx_1based)
+                or {}
+            )
+            if hit.get("answer"):
+                return hit
+        # 5. AI global-index fallback (collision-free across chapters)
+        if idx_1based in ai_global_map:
+            return ai_global_map[idx_1based]
+        if not has_duplicate_qnums:
+            return key_map.get(qnum) or key_map.get(idx_1based) or {}
+        return {}
 
     if len(cleaned_ans) >= 3:
         key_map, ordered_entries = parse_answer_key_with_order(
             cleaned_ans, existing_questions=existing_questions
         )
-        # Check if any question still needs an answer or if AI can fill gaps
+        ans_runs = _build_answer_chapter_runs(
+            ordered_entries, expected_run_count=max(1, len(q_runs))
+        )
+        # Check if any question still needs an answer so AI is only called when gaps exist
+        already_by_global: dict[int, dict[str, str]] = {}
         need_ai = False
-        for idx, qnum in enumerate(qnums_list, start=1):
-            lookup = key_map.get(idx) if has_duplicate_qnums else (key_map.get(qnum) or key_map.get(idx))
-            if not lookup or not lookup.get("answer"):
+        for idx in range(1, len(existing_questions) + 1):
+            resolved = _resolve_hit_for_question(idx)
+            if resolved and resolved.get("answer"):
+                already_by_global[idx] = dict(resolved)
+            else:
                 need_ai = True
-                break
         if need_ai and existing_questions:
             ai_map = await match_answer_key_with_ai(
-                cleaned_ans, existing_questions, already_matched=key_map
+                cleaned_ans,
+                existing_questions,
+                already_matched=already_by_global if has_duplicate_qnums else key_map,
+                key_by_global_index=has_duplicate_qnums,
             )
             if ai_map:
-                method = "deterministic+ai" if key_map else "ai"
-                for qnum, val in ai_map.items():
-                    entry = key_map.setdefault(qnum, {})
-                    if val.get("answer") and not entry.get("answer"):
-                        entry["answer"] = val["answer"]
-                    if val.get("explanation") and _is_better_explanation(
-                        val["explanation"], entry.get("explanation") or ""
-                    ):
-                        entry["explanation"] = val["explanation"]
+                method = "deterministic+ai" if (key_map or ordered_entries) else "ai"
+                if has_duplicate_qnums:
+                    ai_global_map = ai_map
+                else:
+                    for qnum, val in ai_map.items():
+                        entry = key_map.setdefault(qnum, {})
+                        if val.get("answer") and not entry.get("answer"):
+                            entry["answer"] = val["answer"]
+                        if val.get("explanation") and _is_better_explanation(
+                            val["explanation"], entry.get("explanation") or ""
+                        ):
+                            entry["explanation"] = val["explanation"]
     elif answer_pdf_bytes:
         vision_map = await parse_scanned_answer_pdf_with_vision(answer_pdf_bytes, existing_questions)
         if vision_map:
             key_map = vision_map
+            if has_duplicate_qnums:
+                ai_global_map = vision_map
             method = "vision_ocr"
             warnings.append("Extracted Answer Key from scanned/image PDF via Vision OCR — please verify keys below.")
 
-    if not key_map and len(cleaned_ans) < 3:
+    if not key_map and not ordered_entries and not ai_global_map and len(cleaned_ans) < 3:
         return {
             "ok": False,
             "answerPageCount": answer_page_count,
@@ -1590,27 +2023,13 @@ async def apply_answer_key_pdf_to_questions(
             ],
         }
 
-    # Check if BOTH Questions PDF and Answer PDF restarted numbering per Case Scenario (e.g. 1..4, 1..4)
-    use_positional_order = (
-        has_duplicate_qnums
-        and len(ordered_entries) == len(existing_questions)
-        and [n for n, _ in ordered_entries] == qnums_list
-    )
-
     updated_questions: list[dict[str, Any]] = []
     matched_count = 0
     missing_count = 0
 
     for idx, orig_q in enumerate(existing_questions, start=1):
         q = dict(orig_q)
-        qnum = qnums_list[idx - 1]
-        if use_positional_order:
-            hit = ordered_entries[idx - 1][1]
-        elif has_duplicate_qnums:
-            # Questions PDF restarted numbering per case scenario, while Answer PDF numbered 1..N sequentially
-            hit = key_map.get(idx) or {}
-        else:
-            hit = key_map.get(qnum) or key_map.get(idx) or {}
+        hit = _resolve_hit_for_question(idx)
 
         ans = _normalize_letter(hit.get("answer"))
         exp = (hit.get("explanation") or "").strip()
@@ -2115,26 +2534,33 @@ async def extract_daily_mcqs(
 
     if ai_questions:
         # Prefer AI extraction when it found at least as many questions or regex missed unstructured stems,
-        # while backfilling any answer keys/explanations that deterministic parsing caught.
-        regex_by_num = {q["number"]: q for q in regex_questions}
-        for aq in ai_questions:
-            rq = regex_by_num.get(aq["number"])
+        # while backfilling any answer keys/explanations that deterministic parsing caught — keyed by
+        # (chapter_run_idx, question_number) so multi-chapter PDFs never cross-contaminate Q1..QN!
+        _, regex_coords = _build_question_chapter_runs(regex_questions)
+        _, ai_coords = _build_question_chapter_runs(ai_questions)
+        regex_by_coord = {
+            regex_coords[i]: rq for i, rq in enumerate(regex_questions)
+        }
+        for i_a, aq in enumerate(ai_questions):
+            rq = regex_by_coord.get(ai_coords[i_a])
             if rq:
                 if not aq.get("correctOptionId") and rq.get("correctOptionId"):
                     aq["correctOptionId"] = rq["correctOptionId"]
                 if not aq.get("explanation") and rq.get("explanation"):
                     aq["explanation"] = rq["explanation"]
                 if not aq.get("caseStudy") and rq.get("caseStudy"):
-                    aq["caseStudy"] = rq["caseStudy"]
+                    aq["caseStudy"] = aq["caseStudy"] or rq["caseStudy"]
                     aq["caseTitle"] = rq.get("caseTitle") or "Case Scenario"
         if len(ai_questions) >= len(regex_questions) or not regex_questions:
             final_questions = ai_questions
             method = "ai+deterministic" if regex_questions else "ai"
         else:
             # Regex found more questions (e.g. long PDF); enrich regex questions with AI keys/explanations
-            ai_by_num = {q["number"]: q for q in ai_questions}
-            for rq in regex_questions:
-                aq = ai_by_num.get(rq["number"])
+            ai_by_coord = {
+                ai_coords[i]: aq for i, aq in enumerate(ai_questions)
+            }
+            for i_r, rq in enumerate(regex_questions):
+                aq = ai_by_coord.get(regex_coords[i_r])
                 if aq:
                     if not rq.get("correctOptionId") and aq.get("correctOptionId"):
                         rq["correctOptionId"] = aq["correctOptionId"]
@@ -2161,12 +2587,17 @@ async def extract_daily_mcqs(
 
     # Fallback B: Detect if Mentor uploaded a Separate Answer Key / Suggested Solutions PDF into Step 1A
     if not final_questions:
-        ans_only_map, _ = parse_answer_key_with_order(cleaned, _skip_reprinted_mcqs=True)
-        if len(ans_only_map) >= 2:
+        ans_only_map, ans_only_ordered = parse_answer_key_with_order(cleaned, _skip_reprinted_mcqs=True)
+        ans_only_runs = _build_answer_chapter_runs(ans_only_ordered)
+        total_detected_answers = max(
+            len(ans_only_map),
+            sum(len(r) for r in ans_only_runs),
+        )
+        if total_detected_answers >= 2:
             return {
                 "ok": False,
                 "detectedAsAnswerKeyPdf": True,
-                "detectedAnswerCount": len(ans_only_map),
+                "detectedAnswerCount": total_detected_answers,
                 "pageCount": page_count,
                 "answerPageCount": 0,
                 "matchedAnswerCount": 0,
@@ -2176,7 +2607,7 @@ async def extract_daily_mcqs(
                 "missingAnswerCount": 0,
                 "questions": [],
                 "warnings": warnings + [
-                    f"This file contains {len(ans_only_map)} Answer Key / Suggested Solution entries (no question stems). "
+                    f"This file contains {total_detected_answers} Answer Key / Suggested Solution entries (no question stems). "
                     "Placed in Step 1B — now upload your Questions PDF in Step 1A to pair them automatically!"
                 ],
             }

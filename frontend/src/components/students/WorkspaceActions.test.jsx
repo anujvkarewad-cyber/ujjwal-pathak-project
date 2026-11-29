@@ -2,10 +2,10 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import WorkspaceActions from './WorkspaceActions';
-import { reviewWorkspaceOperation, sendWorkspaceNow, commitWorkspaceOperation, getWorkspacePlan, reconcileWorkspacePlan, getWorkspaceAnnouncements } from '@/api/mentorWorkspace';
+import { reviewWorkspaceOperation, sendWorkspaceNow, commitWorkspaceOperation, getWorkspacePlan, reconcileWorkspacePlan, resolveWorkspacePlan, getWorkspaceAnnouncements } from '@/api/mentorWorkspace';
 jest.mock('@/api/mentorWorkspace', () => ({
   reviewWorkspaceOperation: jest.fn(), sendWorkspaceNow: jest.fn(), commitWorkspaceOperation: jest.fn(),
-  getWorkspacePlan: jest.fn(), reconcileWorkspacePlan: jest.fn(), getWorkspaceAnnouncements: jest.fn(),
+  getWorkspacePlan: jest.fn(), reconcileWorkspacePlan: jest.fn(), resolveWorkspacePlan: jest.fn(), getWorkspaceAnnouncements: jest.fn(),
 }));
 global.IS_REACT_ACT_ENVIRONMENT = true;
 const students = [{ id: 'UMP0001', name: 'Test Student', batch: 'Existing batch', group: 'Group 1', membershipConsistent: true }];
@@ -100,3 +100,15 @@ test('profile transfer focus starts a selected reviewed transfer, never the lega
   expect(reviewWorkspaceOperation).toHaveBeenCalledWith(expect.objectContaining({ kind: 'transfer', studentIds: ['UMP0001'], scopes: [] }));
   expect(commitWorkspaceOperation).not.toHaveBeenCalled();
 });
+
+test('mixed Sheet-vs-Mongo transfer offers explicit sync-to-Sheet unlock and clears pending lock', async () => {
+  sessionStorage.setItem('upm_workspace_pending_plan', 'stuck-plan-1');
+  getWorkspacePlan.mockResolvedValue({ state: 'needs_reconciliation', kind: 'transfer', body: { kind: 'transfer' }, hasActiveLocks: true, outcomes: [{ studentId: 'UMP0001', state: 'needs_reconciliation' }] });
+  resolveWorkspacePlan.mockResolvedValue({ state: 'completed', kind: 'transfer', hasActiveLocks: false, outcomes: [{ studentId: 'UMP0001', state: 'completed' }] });
+  await mount({ mode: 'students', initialKind: 'transfer' });
+  expect(button('Sync App Membership to Sheet & Unlock')).toBeDefined();
+  await click(button('Sync App Membership to Sheet & Unlock'));
+  expect(resolveWorkspacePlan).toHaveBeenCalledWith('stuck-plan-1');
+  expect(sessionStorage.getItem('upm_workspace_pending_plan')).toBeNull();
+});
+

@@ -132,7 +132,7 @@ async def membership_bridge_ready():
     if not url or not key:
         raise HTTPException(503, "Protected membership bridge is not configured. Transfer is unavailable.")
     try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
             response = await client.post(url, json={"action": "mentorMembershipCapabilities", "payload": {"adminKey": key}})
             response.raise_for_status()
             result = response.json().get("result", {})
@@ -176,24 +176,51 @@ async def review(body: ReviewBody, mentor=Depends(require_mentor)):
             "accessPolicy": "destination-only; preserve history and submitted work", "bulkAtomic": False}
 
 
+class _PreWriteSheetRejection(Exception):
+    """Raised when the protected Sheet bridge explicitly confirms NO write occurred."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+_PRE_WRITE_REJECTION_CODES = {
+    "unauthorized",
+    "invalid_request",
+    "expected_membership_required",
+    "busy",
+    "operation_conflict",
+    "missing_students_tab",
+    "schema_mismatch",
+    "missing_or_duplicate_id",
+    "membership_conflict",
+}
+
+
 async def sheet_membership(sid, old, destination, operation_id):
     url = str(getattr(settings, "student_admin_script_url", "") or "").strip()
     key = str(getattr(settings, "student_import_key", "") or "").strip()
     if not url or not key:
-        raise HTTPException(503, "Protected membership bridge is not configured. No write attempted.")
+        raise _PreWriteSheetRejection("not_configured", "Protected membership bridge is not configured. No write attempted.")
     payload = {"studentId": sid, "expectedBatch": old["batch"], "expectedGroup": old["group"],
                "batch": destination["batch"], "group": GROUPS[destination["group"]],
                "operationId": operation_id, "adminKey": key}
     try:
-        async with httpx.AsyncClient(timeout=25, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=65, follow_redirects=True) as client:
             res = await client.post(url, json={"action": "mentorChangeMembership", "payload": payload})
             res.raise_for_status()
             result = res.json().get("result", {})
     except Exception as exc:
         raise HTTPException(502, "Sheet outcome is unknown; do not retry. Reconcile membership before a new transfer.") from exc
     if not result.get("success"):
-        raise HTTPException(409 if result.get("code") == "membership_conflict" else 503,
-                            "Protected Sheet membership write rejected. No Mongo membership write attempted.")
+        code = str(result.get("code") or "").strip()
+        if code in _PRE_WRITE_REJECTION_CODES:
+            raise _PreWriteSheetRejection(
+                code,
+                f"Sheet rejected transfer before write ({code}). Nothing changed; lock released.",
+            )
+        raise HTTPException(503, "Protected Sheet membership write uncertain. Reconcile membership before a new transfer.")
     if result.get("studentId") != sid or result.get("batch") != destination["batch"] or group_key(result.get("group")) != destination["group"]:
         raise HTTPException(502, "Sheet readback mismatch; manual reconciliation required.")
     return result
@@ -228,6 +255,14 @@ async def transfer_one(plan, row):
         # snapshots are touched. Existing current-membership ACLs pick up destination.
         await db[LOCKS].delete_one({"_id": sid, "planId": plan["_id"]})
         return {"studentId": sid, "state": "completed"}
+    except _PreWriteSheetRejection as pre_err:
+        await db[LOCKS].delete_one({"_id": sid, "planId": plan["_id"]})
+        return {
+            "studentId": sid,
+            "state": "conflict" if pre_err.code == "membership_conflict" else "rejected",
+            "code": pre_err.code,
+            "message": pre_err.message,
+        }
     except Exception:
         return {"studentId": sid, "state": "needs_reconciliation", "stage": stage,
                 "message": "No automatic retry. Verify Students + Mongo; lock retained."}
@@ -299,10 +334,11 @@ async def commit(plan_id: str, body: ConfirmBody, mentor=Depends(require_mentor)
                 outcome = {"studentId": row["id"], "state": "completed"}
             outcomes.append(outcome)
             await db[PLANS].update_one({"_id": plan_id}, {"$set": {"outcomes": outcomes}})
-            if outcome["state"] not in {"completed", "blocked", "conflict"}:
+            if outcome["state"] not in {"completed", "blocked", "conflict", "rejected"}:
                 break  # uncertain writes stop the bulk; never blindly retry remaining
         state = "completed" if len(outcomes) == len(plan["recipients"]) and all(x["state"] == "completed" for x in outcomes) else "partial"
         await db[PLANS].update_one({"_id": plan_id}, {"$set": {"state": state, "outcomes": outcomes, "finishedAt": now()}})
+        has_locks = bool(await db[LOCKS].find_one({"planId": plan_id})) if kind == "transfer" else False
         # Inbox persists even if push is unavailable. No WhatsApp calls.
         if kind in {"message", "announcement"}:
             import push as push_service
@@ -314,7 +350,7 @@ async def commit(plan_id: str, body: ConfirmBody, mentor=Depends(require_mentor)
                     except Exception:
                         pass
             push_service.spawn(notify())
-        return {"state": state, "kind": kind, "outcomes": outcomes, "retryAllowed": False}
+        return {"state": state, "kind": kind, "outcomes": outcomes, "hasActiveLocks": has_locks, "retryAllowed": False}
     except Exception as exc:
         await db[PLANS].update_one({"_id": plan_id}, {"$set": {"state": "needs_reconciliation", "outcomes": outcomes}})
         raise HTTPException(502, "Operation interrupted. Read plan status; do not automatically resend.") from exc
@@ -322,10 +358,13 @@ async def commit(plan_id: str, body: ConfirmBody, mentor=Depends(require_mentor)
 
 @router.get("/plans/{plan_id}")
 async def status(plan_id: str, mentor=Depends(require_mentor)):
-    row = await get_db()[PLANS].find_one({"_id": plan_id, "mentor": mentor.get("sub")}, {"_id": 0})
+    db = get_db()
+    row = await db[PLANS].find_one({"_id": plan_id, "mentor": mentor.get("sub")}, {"_id": 0})
     if not row:
         raise HTTPException(404, "Plan not found.")
-    return row
+    kind = (row.get("body") or {}).get("kind")
+    has_locks = bool(await db[LOCKS].find_one({"planId": plan_id})) if kind == "transfer" else False
+    return {**row, "kind": kind, "hasActiveLocks": has_locks}
 
 
 async def announcements_for_student(db, student_id):
@@ -372,7 +411,7 @@ async def fence_membership(plan, row):
     payload = {"adminKey": key, "studentId": row["id"], "operationId": plan["_id"] + ":" + row["id"],
                "expectedBatch": row["batch"], "expectedGroup": row["group"], "batch": dest["batch"], "group": GROUPS[dest["group"]]}
     try:
-        async with httpx.AsyncClient(timeout=25, follow_redirects=True) as client:
+        async with httpx.AsyncClient(timeout=65, follow_redirects=True) as client:
             reply = await client.post(url, json={"action": "mentorMembershipFence", "payload": payload})
             reply.raise_for_status()
             result = reply.json().get("result", {})
@@ -429,7 +468,80 @@ async def reconcile(plan_id: str, body: ConfirmBody, mentor=Depends(require_ment
         outcomes.append({'studentId': old['id'], 'state': state})
     state = 'reconciled' if all(r['state'] != 'needs_reconciliation' for r in outcomes) else 'needs_reconciliation'
     await db[PLANS].update_one({'_id': plan_id}, {'$set': {'state': state, 'outcomes': outcomes, 'reconciledAt': now()}})
-    return {'state': state, 'outcomes': outcomes, 'retryAllowed': False}
+    has_locks = bool(await db[LOCKS].find_one({'planId': plan_id}))
+    return {'state': state, 'kind': 'transfer', 'outcomes': outcomes, 'hasActiveLocks': has_locks, 'retryAllowed': False}
+
+
+@router.post("/plans/{plan_id}/resolve")
+async def resolve_mixed_transfer(plan_id: str, body: ConfirmBody, mentor=Depends(require_mentor)):
+    """Explicit mentor resolution when Sheet completed before a network timeout left Mongo behind
+    (or when both stores already match an expected endpoint). Fences the Sheet operation first,
+    aligns Mongo account membership strictly to the verified Sheet row (destination or original),
+    and releases the student membership lock cleanly.
+    """
+    if body.confirm != "RESOLVE":
+        raise HTTPException(400, "Explicit resolution confirmation required.")
+    db = get_db()
+    plan = await db[PLANS].find_one({"_id": plan_id, "mentor": mentor.get("sub")})
+    if not plan or plan["body"]["kind"] != "transfer":
+        raise HTTPException(404, "Transfer plan not found.")
+    if plan["state"] not in {"partial", "needs_reconciliation", "reconciled"}:
+        raise HTTPException(409, "Only terminal interrupted transfers may be resolved.")
+
+    fenced = {r["id"]: await fence_membership(plan, r) for r in plan["recipients"]}
+    dest = plan["body"]["destination"]
+    outcomes = []
+    for old in plan["recipients"]:
+        sid = old["id"]
+        fence = fenced[sid]
+        sheet_pair = (str(fence.get("batch") or "").strip(), group_key(fence.get("group")))
+        account = await db[STUDENT_ACCOUNTS].find_one({"studentId": sid})
+        if not account:
+            outcomes.append({"studentId": sid, "state": "needs_reconciliation", "message": "Missing Mongo account."})
+            continue
+        if sheet_pair == (dest["batch"], dest["group"]):
+            await db[STUDENT_ACCOUNTS].update_one(
+                {"studentId": sid},
+                {
+                    "$set": {
+                        "batch": dest["batch"],
+                        "group": GROUPS[dest["group"]],
+                        "updatedAt": now(),
+                        "membershipVersion": str(uuid.uuid4()),
+                        "membershipUpdatedBy": plan["mentor"],
+                        "membershipOperationId": plan_id,
+                    }
+                },
+            )
+            await db[LOCKS].delete_one({"_id": sid})
+            outcomes.append({"studentId": sid, "state": "completed", "message": "Synced app membership to destination Sheet row."})
+        elif sheet_pair == (old["batch"], old["groupKey"]):
+            await db[STUDENT_ACCOUNTS].update_one(
+                {"studentId": sid},
+                {
+                    "$set": {
+                        "batch": old["batch"],
+                        "group": GROUPS.get(old["groupKey"], old["group"]),
+                        "updatedAt": now(),
+                        "membershipVersion": str(uuid.uuid4()),
+                        "membershipFencePlanId": plan_id,
+                    }
+                },
+            )
+            await db[LOCKS].delete_one({"_id": sid})
+            outcomes.append({"studentId": sid, "state": "not_applied", "message": "Sheet stayed on original membership; lock released."})
+        else:
+            outcomes.append({"studentId": sid, "state": "needs_reconciliation", "message": f"Sheet has unexpected ({fence.get('batch')} / {fence.get('group')})."})
+
+    all_resolved = all(r["state"] != "needs_reconciliation" for r in outcomes)
+    final_state = (
+        "completed"
+        if all_resolved and all(r["state"] == "completed" for r in outcomes)
+        else ("reconciled" if all_resolved else "needs_reconciliation")
+    )
+    await db[PLANS].update_one({"_id": plan_id}, {"$set": {"state": final_state, "outcomes": outcomes, "resolvedAt": now()}})
+    has_locks = bool(await db[LOCKS].find_one({"planId": plan_id}))
+    return {"state": final_state, "kind": "transfer", "outcomes": outcomes, "hasActiveLocks": has_locks, "retryAllowed": False}
 
 
 class StudentSessionBody(BaseModel):

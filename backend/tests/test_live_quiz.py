@@ -1151,5 +1151,346 @@ def test_topic_wise_summary_solved_questions_pdf_conversion_and_answer_only_dete
     health = client.get("/api/live-quiz/pdf-health").json()
     assert health["ok"] is True
     assert health["coachingSeriesSelfTestOk"] is True
+    assert health["multiChapterSelfTestOk"] is True
+
+
+def test_mixed_multi_chapter_combined_and_separate_pdfs(client, mentor_headers):
+    """Verify 2+ chapters combined into one PDF (both bottom-key and interleaved-key)
+    and separate Questions + Answer Key PDFs where numbering restarts 1..N per chapter."""
+    import json as _json
+    import pymupdf
+
+    # 1. Interleaved single PDF: Ch 1 Q1..Q2 -> Ch 1 Key -> Ch 2 Q1..Q2 -> Ch 2 Key
+    with pymupdf.open() as inter_doc:
+        p1 = inter_doc.new_page()
+        p1.insert_text(
+            (45, 55),
+            "CHAPTER 1: AS 2 INVENTORIES\n"
+            "1. AS 2 values inventory at:\n"
+            "(A) Cost only\n"
+            "(B) Lower of cost and NRV\n"
+            "(C) Selling price\n"
+            "(D) Replacement cost\n\n"
+            "2. Abnormal waste under AS 2 is:\n"
+            "(A) Added to cost\n"
+            "(B) Deferred\n"
+            "(C) Charged to P&L\n"
+            "(D) Capitalised\n\n"
+            "ANSWER KEY - CHAPTER 1\n"
+            "1. (B) - Para 5 mandates lower of cost and NRV.\n"
+            "2. (C) - Abnormal waste is expensed in P&L.\n",
+        )
+        p2 = inter_doc.new_page()
+        p2.insert_text(
+            (45, 55),
+            "CHAPTER 2: AS 10 PPE\n"
+            "1. AS 10 applies to:\n"
+            "(A) Property, Plant and Equipment\n"
+            "(B) Biological assets\n"
+            "(C) Wasting mineral rights\n"
+            "(D) Goodwill\n\n"
+            "2. Depreciation begins when the asset is:\n"
+            "(A) Purchased\n"
+            "(B) Paid for\n"
+            "(C) Ordered\n"
+            "(D) Available for use\n\n"
+            "SUGGESTED ANSWERS - CHAPTER 2\n"
+            "1. (A) - AS 10 covers tangible PPE.\n"
+            "2. (D) - Depreciation starts when available for use.\n",
+        )
+        inter_pdf = inter_doc.tobytes()
+
+    inter_res = client.post(
+        "/api/live-quiz/mentor/parse-pdf",
+        headers=mentor_headers,
+        files={"file": ("Combined_Interleaved_AS2_AS10.pdf", inter_pdf, "application/pdf")},
+    )
+    assert inter_res.status_code == 200, inter_res.text
+    inter_data = inter_res.json()
+    assert inter_data["ok"] is True
+    assert inter_data["questionCount"] == 4
+    assert inter_data["missingAnswerCount"] == 0
+    assert [q["correctOptionId"] for q in inter_data["questions"]] == ["B", "C", "A", "D"]
+    assert "para 5" in inter_data["questions"][0]["explanation"].lower()
+    assert "available for use" in inter_data["questions"][3]["explanation"].lower()
+
+    # 2. Separate Multi-Chapter Questions PDF (M-1..M-3 for AS 2 + M-1..M-3 for AS 10)
+    #    paired with Separate Multi-Chapter Answer PDF using MIXED formats across chapters:
+    #    - Ch 1 has BOTH a Quick Key strip AND Detailed Explanations (double-run within Ch 1)
+    #    - Ch 2 has explicit Answer lines AND an option-text-only answer (no letter!) on M-3
+    with pymupdf.open() as mq_doc:
+        mqp1 = mq_doc.new_page()
+        mqp1.insert_text(
+            (45, 55),
+            "CHAPTER 1: AS 2 PRACTICE\n"
+            "M-1 Fixed overheads are allocated on:\n"
+            "(a) Actual output (b) Normal capacity\n"
+            "(c) Sales units (d) Peak capacity\n\n"
+            "M-2 Primary packing cost is:\n"
+            "(a) Selling cost (b) Excluded\n"
+            "(c) Included in inventory cost (d) Finance cost\n\n"
+            "M-3 Interest on working capital loan for routine inventory is:\n"
+            "(a) Added to inventory (b) Capitalised\n"
+            "(c) Deferred revenue (d) Excluded from inventory cost\n",
+        )
+        mqp2 = mq_doc.new_page()
+        mqp2.insert_text(
+            (45, 55),
+            "CHAPTER 2: AS 10 PRACTICE\n"
+            "M-1 Initial recognition of PPE is at:\n"
+            "(a) Cost (b) Market value\n"
+            "(c) Fair value only (d) NRV\n\n"
+            "M-2 Routine servicing and day-to-day repairs of PPE are:\n"
+            "(a) Added to PPE (b) Recognised in P&L as incurred\n"
+            "(c) Revaluation reserve (d) Capitalised\n\n"
+            "M-3 Carrying amount under AS 10 means:\n"
+            "(a) Historical cost only\n"
+            "(b) Residual value\n"
+            "(c) Cost less accumulated depreciation and impairment\n"
+            "(D) Replacement value\n",
+        )
+        mq_pdf = mq_doc.tobytes()
+
+    with pymupdf.open() as ma_doc:
+        map1 = ma_doc.new_page()
+        map1.insert_text(
+            (45, 55),
+            "CHAPTER 1 - ANSWER KEY\n"
+            "M-1 (b) M-2 (c) M-3 (d)\n"
+            "SUGGESTED EXPLANATIONS - CHAPTER 1\n"
+            "M-1 - (b) Normal capacity is used for fixed overheads.\n"
+            "M-2 - (c) Primary packing brings goods to salable condition.\n"
+            "M-3 - (d) AS 16 / AS 2 excludes routine borrowing cost.\n",
+        )
+        map2 = ma_doc.new_page()
+        map2.insert_text(
+            (45, 55),
+            "CHAPTER 2 - SUGGESTED SOLUTIONS\n"
+            "M-1: Correct Answer: (a) - PPE that qualifies is measured at cost.\n"
+            "M-2: (b) - Day-to-day servicing is expensed in P&L.\n"
+            "M-3. Cost less accumulated depreciation and impairment - Per AS 10 definitions.\n",
+        )
+        ma_pdf = ma_doc.tobytes()
+
+    # Step 1A: Verify Answer-only upload into Step 1A counts all 6 answers across both chapters!
+    detect_res = client.post(
+        "/api/live-quiz/mentor/parse-pdf",
+        headers=mentor_headers,
+        files={"file": ("AS2_AS10_Answers.pdf", ma_pdf, "application/pdf")},
+    )
+    assert detect_res.status_code == 200
+    assert detect_res.json()["detectedAsAnswerKeyPdf"] is True
+    assert detect_res.json()["detectedAnswerCount"] == 6
+
+    # Step 1A + Step 1B together:
+    q_only_res = client.post(
+        "/api/live-quiz/mentor/parse-pdf",
+        headers=mentor_headers,
+        files={"file": ("AS2_AS10_Questions.pdf", mq_pdf, "application/pdf")},
+    )
+    assert q_only_res.status_code == 200
+    q_only_data = q_only_res.json()
+    assert q_only_data["questionCount"] == 6
+    assert q_only_data["missingAnswerCount"] == 6
+
+    paired_res = client.post(
+        "/api/live-quiz/mentor/parse-answer-pdf",
+        headers=mentor_headers,
+        files={"file": ("AS2_AS10_Answers.pdf", ma_pdf, "application/pdf")},
+        data={"questions": _json.dumps(q_only_data["questions"])},
+    )
+    assert paired_res.status_code == 200, paired_res.text
+    paired = paired_res.json()
+    assert paired["ok"] is True
+    assert paired["matchedAnswerCount"] == 6
+    assert paired["missingAnswerCount"] == 0
+    assert [q["correctOptionId"] for q in paired["questions"]] == ["B", "C", "D", "A", "B", "C"]
+    assert "normal capacity" in paired["questions"][0]["explanation"].lower()
+    assert "measured at cost" in paired["questions"][3]["explanation"].lower()
+    assert "as 10 definitions" in paired["questions"][5]["explanation"].lower()
+
+
+def test_per_question_timer_no_30min_wait_and_configurable_lobby(client, mentor_headers):
+    """Verify:
+    1. A 15-question quiz at 15s/question auto-fits durationMinutes (4 min, NOT 30 min) and
+       sets solutionUnlockAt = windowStart + 225s so students NEVER wait 30 minutes for answers.
+    2. Solutions unlock the exact second the 225s per-question schedule finishes (even while
+       the late-join grace window is still open), while staying locked mid-round.
+    3. answerReleaseMode = 'instant_on_submit' unlocks solutions immediately upon submit.
+    4. Configurable lobbyMinutes (e.g. 15 min vs 0 min) controls Lobby phase & join gate."""
+    _run(_seed_students())
+    client.patch(
+        "/api/live-quiz/mentor/settings",
+        headers=mentor_headers,
+        json={"rolloutMode": "all"},
+    )
+
+    questions_15 = [
+        {
+            "prompt": f"Rapid Fire Question {i}: Select Option B",
+            "options": [
+                {"id": "A", "text": "Wrong A"},
+                {"id": "B", "text": "Correct B"},
+                {"id": "C", "text": "Wrong C"},
+                {"id": "D", "text": "Wrong D"},
+            ],
+            "correctOptionId": "B",
+            "explanation": f"Official explanation for Q{i}.",
+            "marks": 1,
+        }
+        for i in range(1, 16)
+    ]
+
+    # Case A: 15 questions * 15s = 225s (3m 45s), even if caller sends default durationMinutes=30!
+    now = datetime.now(IST)
+    start_live = (now - timedelta(seconds=60)).isoformat(timespec="seconds")
+    res_15s = client.post(
+        "/api/live-quiz/mentor/quizzes",
+        headers=mentor_headers,
+        json={
+            "title": "15x15s Rapid Fire Audit Quiz",
+            "group": "Group 1",
+            "subject": "Auditing",
+            "windowStart": start_live,
+            "durationMinutes": 30,  # Untouched Studio default -> auto-fitted to 4 min!
+            "questionTimeSeconds": 15,
+            "lobbyMinutes": 15,
+            "status": "published",
+            "questions": questions_15,
+        },
+    )
+    assert res_15s.status_code == 200, res_15s.text
+    q_15s = res_15s.json()["quiz"]
+    quiz_id = q_15s["quizId"]
+    assert q_15s["durationMinutes"] == 4
+    assert q_15s["totalQuestionSeconds"] == 225
+    assert q_15s["lobbyMinutes"] == 15
+    assert q_15s["solutionUnlockAt"] == q_15s["windowStartEpoch"] + 225_000
+
+    # Student submits at t = +60s (while others are still on Q4/Q5 -> solutions stay locked until +225s)
+    sub_res = client.post(
+        "/api/live-quiz/student/submit",
+        json={
+            "studentId": "UMP1001",
+            "password": "pass-1001",
+            "testId": quiz_id,
+            "answers": {"Q1": "B", "Q2": "A"},
+        },
+    )
+    assert sub_res.status_code == 200
+    assert sub_res.json()["solutionUnlockAt"] == q_15s["windowStartEpoch"] + 225_000
+
+    rev_mid = client.post(
+        "/api/live-quiz/student/review",
+        json={"studentId": "UMP1001", "password": "pass-1001", "testId": quiz_id},
+    ).json()
+    assert rev_mid["unlocked"] is False
+    assert rev_mid["questions"][0]["correctOptionId"] is None
+
+    # Advance clock to t = +226s (1 second after Q15's 15s timer ends; windowEnd still open at +285s!)
+    async def _shift_to_just_after_q15():
+        db = get_db()
+        shifted_start = int((datetime.now(IST) - timedelta(seconds=226)).timestamp() * 1000)
+        shifted_end = shifted_start + 285_000  # windowEnd still in the future, NOT 30 min away!
+        await db[LIVE_QUIZZES].update_one(
+            {"quizId": quiz_id},
+            {
+                "$set": {
+                    "windowStartEpoch": shifted_start,
+                    "windowEndEpoch": shifted_end,
+                    "updatedAt": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+        )
+
+    _run(_shift_to_just_after_q15())
+    from routers.live_quiz import invalidate_live_quiz_caches
+
+    invalidate_live_quiz_caches(quiz_id)
+
+    rev_after_225s = client.post(
+        "/api/live-quiz/student/review",
+        json={"studentId": "UMP1001", "password": "pass-1001", "testId": quiz_id},
+    ).json()
+    assert rev_after_225s["unlocked"] is True
+    assert rev_after_225s["questions"][0]["correctOptionId"] == "B"
+    assert rev_after_225s["questions"][1]["correctOptionId"] == "B"
+    assert "Official explanation for Q1." in rev_after_225s["questions"][0]["explanation"]
+
+    # Case B: Configurable Lobby (lobbyMinutes = 15) + answerReleaseMode = "instant_on_submit"
+    future_12m = (datetime.now(IST) + timedelta(minutes=12)).isoformat(timespec="seconds")
+    res_lobby15 = client.post(
+        "/api/live-quiz/mentor/quizzes",
+        headers=mentor_headers,
+        json={
+            "title": "15-Min Lobby Quiz",
+            "group": "Group 1",
+            "windowStart": future_12m,
+            "questionTimeSeconds": 20,
+            "lobbyMinutes": 15,
+            "answerReleaseMode": "instant_on_submit",
+            "status": "published",
+            "questions": questions_15[:3],
+        },
+    )
+    assert res_lobby15.status_code == 200
+    lobby_qid = res_lobby15.json()["quiz"]["quizId"]
+
+    # 12 mins before start is INSIDE the 15-min lobby (would have failed under hardcoded 5-min lobby!)
+    lst_lobby = client.post(
+        "/api/live-quiz/student/list",
+        json={"studentId": "UMP1001", "password": "pass-1001"},
+    ).json()
+    lobby_item = next(q for q in lst_lobby["quizzes"] if q["quizId"] == lobby_qid)
+    assert lobby_item["phase"] == "lobby"
+    assert lobby_item["lobbyMinutes"] == 15
+
+    join_ok = client.post(
+        "/api/live-quiz/student/join",
+        json={"studentId": "UMP1001", "password": "pass-1001", "testId": lobby_qid},
+    )
+    assert join_ok.status_code == 200
+    assert join_ok.json()["lobbyMinutes"] == 15
+
+    # Patch lobbyMinutes -> 5: now 12 mins before start is upcoming and join returns clear 409 message
+    patch_lobby5 = client.patch(
+        f"/api/live-quiz/mentor/quizzes/{lobby_qid}",
+        headers=mentor_headers,
+        json={"lobbyMinutes": 5},
+    )
+    assert patch_lobby5.status_code == 200
+    assert patch_lobby5.json()["quiz"]["phase"] == "upcoming"
+
+    join_early = client.post(
+        "/api/live-quiz/student/join",
+        json={"studentId": "UMP1002", "password": "pass-1002", "testId": lobby_qid},
+    )
+    assert join_early.status_code == 409
+    assert "5 minutes" in join_early.json()["detail"]
+
+    # Move start to now - 10s and verify instant_on_submit unlocks solutions immediately
+    now_live = (datetime.now(IST) - timedelta(seconds=10)).isoformat(timespec="seconds")
+    client.patch(
+        f"/api/live-quiz/mentor/quizzes/{lobby_qid}",
+        headers=mentor_headers,
+        json={"windowStart": now_live},
+    )
+    sub_inst = client.post(
+        "/api/live-quiz/student/submit",
+        json={
+            "studentId": "UMP1001",
+            "password": "pass-1001",
+            "testId": lobby_qid,
+            "answers": {"Q1": "B"},
+        },
+    )
+    assert sub_inst.status_code == 200
+    rev_inst = client.post(
+        "/api/live-quiz/student/review",
+        json={"studentId": "UMP1001", "password": "pass-1001", "testId": lobby_qid},
+    ).json()
+    assert rev_inst["unlocked"] is True
+    assert rev_inst["questions"][0]["correctOptionId"] == "B"
+
 
 

@@ -43,15 +43,30 @@ const SUBJECTS = [
   'FM',
   'SM',
 ];
-const DURATION_PRESETS = [15, 20, 30, 45, 60];
+const DURATION_PRESETS = [5, 10, 15, 20, 30, 45, 60];
 const QUESTION_TIMER_PRESETS = [
   { value: 0, label: 'Off (Full Quiz Timer)' },
+  { value: 15, label: '15 sec / Question' },
+  { value: 20, label: '20 sec / Question' },
   { value: 30, label: '30 sec / Question' },
   { value: 45, label: '45 sec / Question' },
   { value: 60, label: '60 sec (1 min) / Q' },
   { value: 90, label: '90 sec (1.5 min) / Q' },
   { value: 120, label: '120 sec (2 min) / Q' },
   { value: 180, label: '180 sec (3 min) / Q' },
+];
+const LOBBY_MINUTES_PRESETS = [
+  { value: 0, label: 'No Lobby (Direct Start)' },
+  { value: 2, label: '2 min before start' },
+  { value: 5, label: '5 min before start (Default)' },
+  { value: 10, label: '10 min before start' },
+  { value: 15, label: '15 min before start' },
+  { value: 30, label: '30 min before start' },
+];
+const ANSWER_RELEASE_MODES = [
+  { value: 'on_quiz_end', label: 'Right when quiz timer finishes (No 30m wait)' },
+  { value: 'instant_on_submit', label: 'Instant upon student submit' },
+  { value: 'on_window_close', label: 'Strictly after full window closes' },
 ];
 
 function toLocalDateTimeInput(dateObj) {
@@ -141,7 +156,10 @@ export default function LiveQuizStudio() {
   const [subject, setSubject] = useState('Mixed / Daily MCQ');
   const [windowStart, setWindowStart] = useState(defaultStartLocal);
   const [durationMinutes, setDurationMinutes] = useState(30);
+  const [durationManuallySet, setDurationManuallySet] = useState(false);
   const [questionTimeSeconds, setQuestionTimeSeconds] = useState(0);
+  const [lobbyMinutes, setLobbyMinutes] = useState(5);
+  const [answerReleaseMode, setAnswerReleaseMode] = useState('on_quiz_end');
   const [maxParticipants, setMaxParticipants] = useState(300);
   const [openCaseMap, setOpenCaseMap] = useState({});
   const [visibility, setVisibility] = useState('follow_global');
@@ -201,6 +219,25 @@ export default function LiveQuizStudio() {
     [questions]
   );
 
+  const pacedQuestionTotalSec = useMemo(() => {
+    const qSec = Math.max(0, Number(questionTimeSeconds) || 0);
+    const hasCustom = questions.some((q) => Number(q.timeSeconds) > 0);
+    if (qSec <= 0 && !hasCustom) return 0;
+    if (questions.length === 0) return qSec;
+    return questions.reduce((sum, q) => sum + (Number(q.timeSeconds) || qSec || 60), 0);
+  }, [questionTimeSeconds, questions]);
+
+  const pacedDurationMinutes = useMemo(
+    () => (pacedQuestionTotalSec > 0 ? Math.max(1, Math.ceil(pacedQuestionTotalSec / 60)) : 0),
+    [pacedQuestionTotalSec]
+  );
+
+  useEffect(() => {
+    if (pacedDurationMinutes > 0 && !durationManuallySet) {
+      setDurationMinutes(pacedDurationMinutes);
+    }
+  }, [pacedDurationMinutes, durationManuallySet]);
+
   const resetComposer = useCallback(() => {
     setEditingQuizId(null);
     setTitle('');
@@ -208,7 +245,10 @@ export default function LiveQuizStudio() {
     setSubject('Mixed / Daily MCQ');
     setWindowStart(defaultStartLocal());
     setDurationMinutes(30);
+    setDurationManuallySet(false);
     setQuestionTimeSeconds(0);
+    setLobbyMinutes(5);
+    setAnswerReleaseMode('on_quiz_end');
     setMaxParticipants(settings.defaultMaxParticipants || 300);
     setVisibility('follow_global');
     setSourceFileName('');
@@ -461,10 +501,12 @@ export default function LiveQuizStudio() {
   const applyQuickTimePreset = (preset) => {
     const now = new Date();
     if (preset === 'live_now') {
-      const d = new Date(now.getTime() - 60 * 1000);
+      // Current minute is already <= Date.now(), so quiz goes LIVE immediately without wasting 60s
+      const d = new Date(now.getTime());
       setWindowStart(toLocalDateTimeInput(d));
     } else if (preset === 'lobby_5m') {
-      const d = new Date(now.getTime() + 4 * 60 * 1000);
+      const leadMins = Math.max(1, (Number(lobbyMinutes) || 5) - 1);
+      const d = new Date(now.getTime() + leadMins * 60 * 1000);
       setWindowStart(toLocalDateTimeInput(d));
     } else if (preset === 'tonight_8pm') {
       const d = new Date(now);
@@ -496,8 +538,16 @@ export default function LiveQuizStudio() {
     try {
       const startIsoWithOffset = windowStart.length === 16 ? `${windowStart}:00+05:30` : windowStart;
       const qSec = Math.max(0, Number(questionTimeSeconds) || 0);
-      const minNeededDur = qSec > 0 ? Math.max(1, Math.ceil((questions.length * qSec) / 60)) : 1;
-      const effDuration = Math.max(Number(durationMinutes) || 30, minNeededDur);
+      const totalQSec =
+        qSec > 0 || questions.some((q) => Number(q.timeSeconds) > 0)
+          ? questions.reduce((sum, q) => sum + (Number(q.timeSeconds) || qSec || 60), 0)
+          : 0;
+      const minNeededDur = totalQSec > 0 ? Math.max(1, Math.ceil(totalQSec / 60)) : 1;
+      const effDuration =
+        totalQSec > 0 && !durationManuallySet
+          ? minNeededDur
+          : Math.max(Number(durationMinutes) || 30, minNeededDur);
+      const effLobby = Math.max(0, Math.min(120, Number(lobbyMinutes ?? 5) || 0));
       const payload = {
         title: title.trim(),
         group,
@@ -505,6 +555,8 @@ export default function LiveQuizStudio() {
         windowStart: startIsoWithOffset,
         durationMinutes: effDuration,
         questionTimeSeconds: qSec,
+        lobbyMinutes: effLobby,
+        answerReleaseMode,
         maxParticipants: Number(maxParticipants) || 300,
         visibility,
         sourceFileName,
@@ -563,7 +615,10 @@ export default function LiveQuizStudio() {
         setWindowStart(toLocalDateTimeInput(new Date(q.windowStart)));
       }
       setDurationMinutes(q.durationMinutes || 30);
+      setDurationManuallySet(true);
       setQuestionTimeSeconds(Number(q.questionTimeSeconds) || 0);
+      setLobbyMinutes(q.lobbyMinutes != null ? Number(q.lobbyMinutes) : 5);
+      setAnswerReleaseMode(q.answerReleaseMode || 'on_quiz_end');
       setMaxParticipants(q.maxParticipants || 300);
       setVisibility(q.visibility || 'follow_global');
       setSourceFileName(q.sourceFileName || '');
@@ -859,7 +914,13 @@ export default function LiveQuizStudio() {
                         <span className="inline-flex items-center gap-1">
                           <Clock className="w-3.5 h-3.5 text-slate-400" />
                           {formatWindowRange(q.windowStart, q.windowEnd)} ({q.durationMinutes} min
-                          {q.questionTimeSeconds > 0 ? ` · ${q.questionTimeSeconds}s/Q` : ''})
+                          {q.questionTimeSeconds > 0 ? ` · ${q.questionTimeSeconds}s/Q` : ''}
+                          {q.lobbyMinutes != null
+                            ? q.lobbyMinutes > 0
+                              ? ` · ${q.lobbyMinutes}m Lobby`
+                              : ' · Direct Start'
+                            : ' · 5m Lobby'}
+                          )
                         </span>
                         <span className="inline-flex items-center gap-1">
                           <FileText className="w-3.5 h-3.5 text-slate-400" />
@@ -1065,7 +1126,7 @@ export default function LiveQuizStudio() {
                 </h3>
                 <p className="text-xs text-slate-600 mt-0.5">
                   Upload your <strong>MCQ Questions PDF</strong> in Step 1A and your separate{' '}
-                  <strong>Answer Key / Solutions PDF</strong> in Step 1B — we automatically match every question with its correct option (A/B/C/D) & explanation. (Single combined PDFs also work!)
+                  <strong>Answer Key / Solutions PDF</strong> in Step 1B — we automatically match every question with its correct option (A/B/C/D) &amp; explanation, including <strong>mixed multi-chapter PDFs</strong> where numbering restarts per chapter!
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -1369,17 +1430,29 @@ export default function LiveQuizStudio() {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Duration & Room Limit
+                  Duration &amp; Room Limit
                 </label>
                 <div className="flex items-center gap-2">
                   <select
+                    data-testid="duration-minutes-select"
                     value={durationMinutes}
-                    onChange={(e) => setDurationMinutes(Number(e.target.value) || 30)}
+                    onChange={(e) => {
+                      setDurationMinutes(Number(e.target.value) || 30);
+                      setDurationManuallySet(true);
+                    }}
                     className="flex-1 border border-slate-300 rounded-lg px-2.5 py-2 text-sm bg-white"
                   >
+                    {pacedDurationMinutes > 0 && !DURATION_PRESETS.includes(pacedDurationMinutes) ? (
+                      <option value={pacedDurationMinutes}>
+                        {pacedDurationMinutes} min (Auto-fit: {formatDurationSec(pacedQuestionTotalSec)})
+                      </option>
+                    ) : null}
+                    {!DURATION_PRESETS.includes(durationMinutes) && durationMinutes !== pacedDurationMinutes ? (
+                      <option value={durationMinutes}>{durationMinutes} mins</option>
+                    ) : null}
                     {DURATION_PRESETS.map((m) => (
                       <option key={m} value={m}>
-                        {m} mins
+                        {m} mins{pacedDurationMinutes === m ? ` (Auto-fit)` : ''}
                       </option>
                     ))}
                   </select>
@@ -1400,17 +1473,20 @@ export default function LiveQuizStudio() {
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Per-Question Timer (Auto-Next)
+                  Per-Question Timer (Auto-Next &amp; Sync)
                 </label>
                 <div className="flex items-center gap-2">
                   <select
                     data-testid="question-timer-select"
                     value={QUESTION_TIMER_PRESETS.some((p) => p.value === questionTimeSeconds) ? questionTimeSeconds : 'custom'}
                     onChange={(e) => {
+                      setDurationManuallySet(false);
                       if (e.target.value === 'custom') {
-                        setQuestionTimeSeconds((prev) => (prev > 0 ? prev : 90));
+                        setQuestionTimeSeconds((prev) => (prev > 0 ? prev : 25));
                       } else {
-                        setQuestionTimeSeconds(Number(e.target.value) || 0);
+                        const nextSec = Number(e.target.value) || 0;
+                        setQuestionTimeSeconds(nextSec);
+                        if (nextSec === 0) setDurationMinutes(30);
                       }
                     }}
                     className="flex-1 border border-slate-300 rounded-lg px-2.5 py-2 text-sm bg-white"
@@ -1425,10 +1501,13 @@ export default function LiveQuizStudio() {
                   {questionTimeSeconds > 0 && (
                     <input
                       type="number"
-                      min={10}
+                      min={5}
                       max={1800}
                       value={questionTimeSeconds}
-                      onChange={(e) => setQuestionTimeSeconds(Math.max(0, Math.min(1800, Number(e.target.value) || 0)))}
+                      onChange={(e) => {
+                        setDurationManuallySet(false);
+                        setQuestionTimeSeconds(Math.max(0, Math.min(1800, Number(e.target.value) || 0)));
+                      }}
                       title="Seconds allowed per question"
                       className="w-20 border border-slate-300 rounded-lg px-2 py-2 text-sm"
                     />
@@ -1436,9 +1515,103 @@ export default function LiveQuizStudio() {
                 </div>
                 <p className="text-[11px] text-slate-500 mt-1">
                   {questionTimeSeconds > 0
-                    ? `${questionTimeSeconds}s per MCQ — auto-advances at 00:00 (no going back to expired questions).`
+                    ? `${questionTimeSeconds}s per MCQ — early selections wait for others until 00:00, then everyone advances together.`
                     : 'Students can move freely across all questions within the overall quiz duration.'}
                 </p>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Pre-Quiz Lobby Window
+                </label>
+                <div className="flex items-center gap-2">
+                  <select
+                    data-testid="lobby-minutes-select"
+                    value={LOBBY_MINUTES_PRESETS.some((p) => p.value === lobbyMinutes) ? lobbyMinutes : 'custom'}
+                    onChange={(e) => {
+                      if (e.target.value === 'custom') {
+                        setLobbyMinutes((prev) => (prev >= 0 ? prev : 5));
+                      } else {
+                        setLobbyMinutes(Math.max(0, Number(e.target.value) || 0));
+                      }
+                    }}
+                    className="flex-1 border border-slate-300 rounded-lg px-2.5 py-2 text-sm bg-white"
+                  >
+                    {LOBBY_MINUTES_PRESETS.map((p) => (
+                      <option key={p.value} value={p.value}>
+                        {p.label}
+                      </option>
+                    ))}
+                    <option value="custom">Custom minutes…</option>
+                  </select>
+                  {!LOBBY_MINUTES_PRESETS.some((p) => p.value === lobbyMinutes) && (
+                    <input
+                      type="number"
+                      min={0}
+                      max={120}
+                      value={lobbyMinutes}
+                      onChange={(e) => setLobbyMinutes(Math.max(0, Math.min(120, Number(e.target.value) || 0)))}
+                      title="Minutes before Window Start that Lobby opens"
+                      className="w-20 border border-slate-300 rounded-lg px-2 py-2 text-sm"
+                    />
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  {lobbyMinutes > 0
+                    ? `Students can join Lobby ${lobbyMinutes} min early & auto-enter Question 1 at 00:00.`
+                    : 'Students enter Question 1 directly when Window Start begins.'}
+                </p>
+              </div>
+
+              <div className="md:col-span-2">
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Answer Key &amp; Explanation Release
+                </label>
+                <select
+                  data-testid="answer-release-select"
+                  value={answerReleaseMode}
+                  onChange={(e) => setAnswerReleaseMode(e.target.value)}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm bg-white"
+                >
+                  {ANSWER_RELEASE_MODES.map((m) => (
+                    <option key={m.value} value={m.value}>
+                      {m.label}
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  {answerReleaseMode === 'instant_on_submit'
+                    ? 'Students see full Answer Key & Solutions immediately after submitting.'
+                    : pacedQuestionTotalSec > 0 && answerReleaseMode === 'on_quiz_end'
+                    ? `Full Answer Key & Solutions unlock right as Q${questions.length || 1} finishes (${formatDurationSec(
+                        pacedQuestionTotalSec
+                      )}) — zero 30-minute wait!`
+                    : 'Full Answer Key & Solutions unlock as soon as the scheduled quiz duration completes.'}
+                </p>
+              </div>
+            </div>
+
+            {/* Live Timing Summary Strip */}
+            <div className="rounded-lg bg-blue-50/70 border border-blue-200 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900">
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <span>
+                  <strong>Lobby:</strong>{' '}
+                  {lobbyMinutes > 0 ? `Opens ${lobbyMinutes}m before start` : 'Direct start (0m)'}
+                </span>
+                <span>
+                  <strong>Pace:</strong>{' '}
+                  {pacedQuestionTotalSec > 0
+                    ? `${questionTimeSeconds}s / Q · Total ${formatDurationSec(pacedQuestionTotalSec)} (${questions.length || 0} Qs)`
+                    : `${durationMinutes} min full-quiz timer`}
+                </span>
+                <span>
+                  <strong>Answers Unlock:</strong>{' '}
+                  {answerReleaseMode === 'instant_on_submit'
+                    ? 'Instant on submit'
+                    : pacedQuestionTotalSec > 0 && answerReleaseMode === 'on_quiz_end'
+                    ? `After ${formatDurationSec(pacedQuestionTotalSec)} (No 30m wait)`
+                    : `After ${durationMinutes}m window`}
+                </span>
               </div>
             </div>
           </div>
