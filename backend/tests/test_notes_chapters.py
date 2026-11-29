@@ -378,3 +378,139 @@ def test_sheet_sync_cannot_revert_a_mentor_edited_all_batches_audience(client, m
     assert stored[0]["title"] == "Canonical mentor edit"
     assert stored[0]["audience"] == "All Batches"
     assert stored[0]["batchAudienceEdited"] is True
+
+
+def test_inbox_batches_include_all_active_batches_exclude_super_30_and_workbook_review_and_support_all_batches_publish(
+    client, mentor_headers, monkeypatch
+):
+    from db import STUDENT_ACCOUNTS, get_db
+    from routers import notes_inbox
+
+    async def _seed_batches():
+        db = get_db()
+        for idx, bname in enumerate(
+            [
+                "Before Result Batch 1",
+                "After Result Batch 1 With Classes",
+                "Last 25 days planner batch",
+                "Super 30",
+                "Workbook Review",
+                "Dynamic May Batch",
+            ],
+            start=1,
+        ):
+            await db[STUDENT_ACCOUNTS].insert_one(
+                {
+                    "studentId": f"UMP90{idx}",
+                    "studentName": f"Student {idx}",
+                    "batch": bname,
+                    "group": "Both Groups",
+                    "accessEnabled": True,
+                }
+            )
+
+    asyncio.run(_seed_batches())
+
+    monkeypatch.setattr(notes_inbox, "_drive_headers", lambda: {})
+    monkeypatch.setattr(
+        notes_inbox,
+        "_drive_get",
+        lambda path, **kw: (
+            {"files": [{"id": "FILE-ALL-1", "name": "dt-summary.pdf", "size": "2048"}]}
+            if path == "/files"
+            else {"id": "FILE-ALL-1", "name": "dt-summary.pdf", "size": "2048"}
+        ),
+    )
+    monkeypatch.setattr(notes_inbox, "_published_file_ids", lambda: set())
+    sheet_rows = []
+    monkeypatch.setattr(notes_inbox, "_sheet_append_values", lambda row: sheet_rows.append(row))
+    pushed_batches = []
+    monkeypatch.setattr(notes_inbox.push_service, "spawn", lambda coro: (coro.close() if hasattr(coro, "close") else None))
+    monkeypatch.setattr(
+        notes_inbox.push_service,
+        "push_to_all",
+        lambda title, body, **kw: pushed_batches.append(kw.get("batch")),
+    )
+
+    class _PermOk:
+        status_code = 200
+
+        def json(self):
+            return {"id": "anyoneWithLink"}
+
+    monkeypatch.setattr(notes_inbox.requests, "post", lambda *a, **k: _PermOk())
+
+    # 1. GET /api/notes-inbox includes all 6 active batches + dynamic batch, NEVER Super 30 or Workbook Review
+    inbox = client.get("/api/notes-inbox", headers=mentor_headers)
+    assert inbox.status_code == 200, inbox.text
+    inbox_batches = inbox.json()["batches"]
+    for expected in (
+        "Before Result Batch 1",
+        "Before Result Batch 2",
+        "After Result Batch 1",
+        "After Result Batch 1 With Classes",
+        "After Result Batch 2",
+        "Last 25 days planner batch",
+        "Dynamic May Batch",
+    ):
+        assert expected in inbox_batches
+    assert "Super 30" not in inbox_batches
+    assert "Workbook Review" not in inbox_batches
+
+    # 2. Publishing with Super 30 or Workbook Review is rejected
+    for forbidden in ("Super 30", "Workbook Review"):
+        bad = client.post(
+            "/api/notes-inbox/publish",
+            headers=mentor_headers,
+            json={
+                "fileId": "FILE-ALL-1",
+                "batches": [forbidden],
+                "group": "Both Groups",
+                "subject": "DT",
+            },
+        )
+        assert bad.status_code == 400
+
+    # 3. Publishing with All Batches succeeds, excludes Super 30 & Workbook Review, and notifies only allowed batches
+    pub = client.post(
+        "/api/notes-inbox/publish",
+        headers=mentor_headers,
+        json={
+            "fileId": "FILE-ALL-1",
+            "batches": ["All Batches"],
+            "group": "Both Groups",
+            "subject": "DT",
+            "series": "Super 75",
+            "chapter": "Ch 4 — PGBP",
+        },
+    )
+    assert pub.status_code == 200, pub.text
+    stored = read_notes()
+    assert len(stored) == 1
+    note = stored[0]
+    assert note["audience"] == "All Batches"
+    assert note["excludeBatches"] == ["Super 30", "Workbook Review"]
+    assert "Super 30" not in pushed_batches
+    assert "Workbook Review" not in pushed_batches
+    assert "After Result Batch 1 With Classes" in pushed_batches
+    assert "Last 25 days planner batch" in pushed_batches
+    assert len(sheet_rows) == 1
+
+    # 4. Student visibility: active batches see the note; Super 30 and Workbook Review do NOT
+    for allowed_batch in (
+        "Before Result Batch 1",
+        "After Result Batch 1 With Classes",
+        "Last 25 days planner batch",
+        "Dynamic May Batch",
+    ):
+        visible = _notes_for_student(
+            stored, {"batch": allowed_batch, "group": "Group 1", "attempt": "Jan 2027"}
+        )
+        assert [n["id"] for n in visible] == [note["id"]]
+
+    for blocked_batch in ("Super 30", "Workbook Review"):
+        hidden = _notes_for_student(
+            stored, {"batch": blocked_batch, "group": "Group 1", "attempt": "Jan 2027"}
+        )
+        assert hidden == []
+

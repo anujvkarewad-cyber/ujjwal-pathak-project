@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Bell,
@@ -74,6 +74,39 @@ const SUBJECT_BADGE_STYLE = {
   SM: 'bg-fuchsia-50 text-fuchsia-700 border-fuchsia-200 dark:bg-fuchsia-500/10 dark:text-fuchsia-300 dark:border-fuchsia-500/30',
 };
 
+const GROUP_1_SUBJECTS = ['Accounts', 'Law', 'DT', 'GST'];
+const GROUP_2_SUBJECTS = ['Costing', 'Audit', 'FM', 'SM'];
+
+function normalizeChapterGroupBucket(rawGroup) {
+  const value = String(rawGroup || 'All Groups').trim().toLowerCase();
+  if (!value || value === 'all' || value === 'all groups') return 'all';
+  if (value === 'both' || value === 'both groups') return 'both';
+  if (value === 'group1' || value === 'group 1' || value === 'group i') return 'group1';
+  if (value === 'group2' || value === 'group 2' || value === 'group ii') return 'group2';
+  return value;
+}
+
+function subjectsForTargetGroup(rawGroup) {
+  const bucket = normalizeChapterGroupBucket(rawGroup);
+  if (bucket === 'group1') return GROUP_1_SUBJECTS;
+  if (bucket === 'group2') return GROUP_2_SUBJECTS;
+  return SOLVED_QUESTION_SUBJECTS;
+}
+
+function chapterMatchesMentorScope(ch, activeBatch, activeGroup) {
+  const reqBatch = String(activeBatch || 'All Batches').trim() || 'All Batches';
+  const chapBatch = String(ch?.batch || 'All Batches').trim() || 'All Batches';
+  if (reqBatch !== 'All Batches' && reqBatch !== 'All' && chapBatch !== reqBatch) {
+    return false;
+  }
+  const reqGroup = normalizeChapterGroupBucket(activeGroup);
+  const chapGroup = normalizeChapterGroupBucket(ch?.group);
+  if (reqGroup !== 'all' && chapGroup !== reqGroup) {
+    return false;
+  }
+  return true;
+}
+
 export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
   const today = useMemo(() => isoTodayIndia(), []);
   const [preset, setPreset] = useState('today');
@@ -104,6 +137,31 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
   const effectiveBatch = scopedBatch || batch;
   const effectiveGroup = scopedGroup || group;
 
+  const targetCreateBatch = scopedBatch || newChapterBatch || 'All Batches';
+  const targetCreateGroup = scopedGroup || newChapterGroup || 'All Groups';
+  const createSubjectOptions = useMemo(
+    () => subjectsForTargetGroup(targetCreateGroup),
+    [targetCreateGroup],
+  );
+
+  useEffect(() => {
+    setNewChapterBatch(effectiveBatch);
+  }, [effectiveBatch]);
+
+  useEffect(() => {
+    setNewChapterGroup(effectiveGroup);
+  }, [effectiveGroup]);
+
+  useEffect(() => {
+    setChapterId('');
+  }, [effectiveBatch, effectiveGroup]);
+
+  useEffect(() => {
+    if (!createSubjectOptions.includes(newChapterSubject)) {
+      setNewChapterSubject(createSubjectOptions[0] || 'DT');
+    }
+  }, [createSubjectOptions, newChapterSubject]);
+
   const {
     data,
     isLoading,
@@ -124,7 +182,13 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
   const remindMutation = useRemindSolvedQuestions();
   const sendFeedbackMutation = useSendFeedback();
 
-  const chapters = useMemo(() => data?.chapters || [], [data?.chapters]);
+  const chapters = useMemo(
+    () =>
+      (data?.chapters || []).filter((ch) =>
+        chapterMatchesMentorScope(ch, effectiveBatch, effectiveGroup),
+      ),
+    [data?.chapters, effectiveBatch, effectiveGroup],
+  );
   const filteredChapters = useMemo(
     () =>
       subject === 'All Subjects'
@@ -132,7 +196,12 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
         : chapters.filter((c) => c.subject === subject),
     [chapters, subject],
   );
-  const selectedChapter = data?.selectedChapter || chapters.find((c) => c.chapterId === chapterId) || null;
+  const selectedChapter =
+    (data?.selectedChapter &&
+      chapterMatchesMentorScope(data.selectedChapter, effectiveBatch, effectiveGroup) &&
+      data.selectedChapter) ||
+    chapters.find((c) => c.chapterId === chapterId) ||
+    null;
 
   const handleCreateChapter = async (e) => {
     e.preventDefault();
@@ -142,11 +211,14 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
       return;
     }
     try {
+      const targetBatch = scopedBatch || newChapterBatch || 'All Batches';
+      const targetGroup = scopedGroup || newChapterGroup || 'All Groups';
       const res = await createChapterMutation.mutateAsync({
         subject: newChapterSubject,
         chapterName: cleanName,
-        batch: scopedBatch || newChapterBatch || 'All Batches',
-        group: scopedGroup || newChapterGroup || 'All Groups',
+        batch: targetBatch,
+        group: targetGroup,
+        exclusiveGroup: normalizeChapterGroupBucket(targetGroup) !== 'all',
         targetQuestions: Math.max(0, Number(newChapterTarget) || 0),
         dueDate: newChapterDue || '',
       });
@@ -407,7 +479,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
           <form
             onSubmit={handleCreateChapter}
             data-testid="sq-create-chapter-form"
-            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 rounded-xl border border-blue-200 dark:border-blue-500/30 bg-slate-50 dark:bg-slate-950 p-4"
+            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 rounded-xl border border-blue-200 dark:border-blue-500/30 bg-slate-50 dark:bg-slate-950 p-4"
           >
             <label className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
               <span>Subject (DT &amp; GST Separate)</span>
@@ -417,7 +489,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                 onChange={(e) => setNewChapterSubject(e.target.value)}
                 className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white"
               >
-                {SOLVED_QUESTION_SUBJECTS.map((s) => (
+                {createSubjectOptions.map((s) => (
                   <option key={s} value={s}>{s}</option>
                 ))}
               </select>
@@ -435,16 +507,44 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
               />
             </label>
 
-            {!scopedBatch && (
+            {!scopedBatch ? (
               <label className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
                 <span>Batch</span>
                 <select
+                  data-testid="sq-chapter-batch-input"
                   value={newChapterBatch}
                   onChange={(e) => setNewChapterBatch(e.target.value)}
                   className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white"
                 >
                   {batchOptions.map((b) => (
                     <option key={b} value={b}>{b}</option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <div className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span>Target Cohort</span>
+                <div
+                  data-testid="sq-chapter-locked-cohort"
+                  className="flex h-9 items-center rounded-lg border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-950/40 px-2.5 text-xs font-bold text-[#1D4ED8] dark:text-blue-300 truncate"
+                  title={`${targetCreateBatch} · ${targetCreateGroup}`}
+                >
+                  {targetCreateBatch} · {targetCreateGroup}
+                </div>
+              </div>
+            )}
+
+            {!scopedGroup && (
+              <label className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span>Group</span>
+                <select
+                  data-testid="sq-chapter-group-input"
+                  value={newChapterGroup}
+                  onChange={(e) => setNewChapterGroup(e.target.value)}
+                  className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white"
+                >
+                  {TRACKER_GROUP_FILTERS.map((g) => (
+                    <option key={g} value={g}>{g}</option>
                   ))}
                 </select>
               </label>
@@ -540,6 +640,11 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                         {ch.chapterName}
                       </span>
                     </div>
+                    {(effectiveBatch === 'All Batches' || effectiveGroup === 'All Groups') && (
+                      <div className="mt-0.5 text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                        {ch.batch || 'All Batches'} · {ch.group || 'All Groups'}
+                      </div>
+                    )}
                     <div className="mt-1 flex items-center gap-2 text-[11px]">
                       <span className="font-semibold text-emerald-600 dark:text-emerald-400">
                         {ch.submittedCount ?? 0} Done

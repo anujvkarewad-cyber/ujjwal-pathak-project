@@ -35,7 +35,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from auth import require_mentor
-from db import DASHBOARD_SHARED, get_db
+from db import DASHBOARD_SHARED, STUDENT_ACCOUNTS, get_db
 import push as push_service
 
 router = APIRouter(prefix="/api/notes-inbox", tags=["notes-inbox"])
@@ -64,12 +64,48 @@ TOKEN_URI = "https://oauth2.googleapis.com/token"
 DRIVE = "https://www.googleapis.com/drive/v3"
 SHEETS = "https://sheets.googleapis.com/v4/spreadsheets"
 
+EXCLUDED_NOTE_BATCHES = {"super 30", "workbook review"}
+EXCLUDED_NOTE_BATCH_LABELS = ["Super 30", "Workbook Review"]
+_INTERNAL_BATCH_IGNORE = EXCLUDED_NOTE_BATCHES | {"all", "all batches", "unassigned", "fixture"}
+
 BATCHES = [
     "Before Result Batch 1",
     "Before Result Batch 2",
     "After Result Batch 1",
+    "After Result Batch 1 With Classes",
     "After Result Batch 2",
+    "Last 25 days planner batch",
 ]
+
+
+def _is_excluded_note_batch(value: str) -> bool:
+    norm = str(value or "").strip().lower()
+    return not norm or norm in _INTERNAL_BATCH_IGNORE
+
+
+async def _allowed_note_batches(db) -> List[str]:
+    """Return all publishable student batches, strictly excluding Super 30 & Workbook Review."""
+    out: List[str] = list(BATCHES)
+    seen_lower = {b.lower() for b in out}
+    try:
+        cursor = db[STUDENT_ACCOUNTS].find(
+            {"removedAt": {"$exists": False}},
+            {"_id": 0, "batch": 1},
+        )
+        try:
+            docs = await cursor.to_list(length=5000)
+        except AttributeError:
+            docs = list(cursor)
+        for doc in docs:
+            raw = str((doc or {}).get("batch") or "").strip()
+            low = raw.lower()
+            if not raw or low in _INTERNAL_BATCH_IGNORE or low in seen_lower:
+                continue
+            seen_lower.add(low)
+            out.append(raw)
+    except Exception:
+        pass
+    return out
 GROUPS = ["Group 1", "Group 2", "Both Groups"]
 # display label -> (sheet subject value, drive folder name)
 SUBJECTS = {
@@ -434,8 +470,10 @@ async def list_inbox(claims: dict = Depends(require_mentor)):
         pageSize=200,
     )
     published_ids = _published_file_ids()
+    allowed_batches = list(BATCHES)
     try:
         db = get_db()
+        allowed_batches = await _allowed_note_batches(db)
         published_ids |= await _skipped_file_ids(db)
         shared = await db[DASHBOARD_SHARED].find_one({"_id": "shared"}) or {}
         for n in shared.get("notes") or []:
@@ -458,7 +496,7 @@ async def list_inbox(claims: dict = Depends(require_mentor)):
     return {
         "ok": True,
         "files": files,
-        "batches": BATCHES,
+        "batches": allowed_batches,
         "groups": GROUPS,
         "subjects": list(SUBJECTS.keys()),
     }
@@ -472,7 +510,17 @@ async def publish(body: PublishBody, claims: dict = Depends(require_mentor)):
     subject = body.subject.strip()
     if subject not in SUBJECTS:
         raise HTTPException(status_code=400, detail="Choose a subject from the list.")
-    batches = [b for b in dict.fromkeys(x.strip() for x in body.batches) if b in BATCHES]
+    db = get_db()
+    allowed_batches = await _allowed_note_batches(db)
+    allowed_by_lower = {b.lower(): b for b in allowed_batches}
+    raw_selected = [x.strip() for x in dict.fromkeys(body.batches) if str(x or "").strip()]
+    if any(x.lower() in EXCLUDED_NOTE_BATCHES for x in raw_selected):
+        raise HTTPException(status_code=400, detail="Super 30 and Workbook Review cannot be selected in Notes Inbox.")
+    is_all_batches = any(x.lower() == "all batches" for x in raw_selected)
+    if is_all_batches:
+        batches = list(allowed_batches)
+    else:
+        batches = [allowed_by_lower[x.lower()] for x in raw_selected if x.lower() in allowed_by_lower]
     if not batches:
         raise HTTPException(status_code=400, detail="Select at least one batch.")
 
@@ -529,7 +577,7 @@ async def publish(body: PublishBody, claims: dict = Depends(require_mentor)):
     # mentor lists. The row now carries the batch list, so every selected batch
     # still receives it while the note exists only once.
     note_id = f"NOTE-{secrets.token_hex(3).upper()}"
-    note_row = {
+    note_row: Dict[str, Any] = {
         "id": note_id,
         "title": title,
         "baseTitle": base_title,
@@ -545,24 +593,31 @@ async def publish(body: PublishBody, claims: dict = Depends(require_mentor)):
         "fileName": file_name,
         "fileSize": file_size,
         "audience": "All Batches"
-        if set(batches) >= set(BATCHES)
+        if (is_all_batches or set(batches) >= set(allowed_batches))
         else (batches[0] if len(batches) == 1 else "All Batches"),
-        "batches": batches,
         "group": group,
         "uploadedBy": UPLOADED_BY,
         "source": "inbox",
     }
+    if is_all_batches:
+        note_row["excludeBatches"] = list(EXCLUDED_NOTE_BATCH_LABELS)
+    else:
+        note_row["batches"] = batches
     if body.dryRun:
         return {"ok": True, "dryRun": True, "note": note_row,
                 "wouldNotifyBatches": batches}
 
-    db = get_db()
     shared = await db[DASHBOARD_SHARED].find_one({"_id": "shared"}) or {}
     notes_list = list(shared.get("notes") or [])
     notes_list.append(note_row)
     published: List[Dict[str, str]] = [
         {"batch": b, "fileId": body.fileId, "noteId": note_id} for b in batches
     ]
+    sheet_entries: List[Dict[str, str]] = (
+        [{"batch": "All Batches", "fileId": body.fileId, "noteId": note_id}]
+        if is_all_batches
+        else published
+    )
     notes_list = _sort_notes(notes_list)
     await db[DASHBOARD_SHARED].update_one(
         {"_id": "shared"},
@@ -591,7 +646,7 @@ async def publish(body: PublishBody, claims: dict = Depends(require_mentor)):
 
     # Best-effort mirror into the tracker Sheet (mentor's record only). A failure
     # here must NOT block publishing, because students read Mongo, not the Sheet.
-    for entry in published:
+    for entry in sheet_entries:
         try:
             _sheet_append_values(
                 {
@@ -674,7 +729,7 @@ class NoteUpdateBody(BaseModel):
     subject: Optional[str] = None
     group: Optional[str] = None
     audience: Optional[str] = None
-    batches: Optional[List[str]] = Field(default=None, max_length=4)
+    batches: Optional[List[str]] = Field(default=None, max_length=30)
     category: Optional[str] = None  # folder = Super 75 / teacher (series)
     chapter: Optional[str] = None   # title me "Ch N ·" prefix
     series: Optional[str] = None    # same as category
@@ -825,12 +880,18 @@ def _apply_note_changes(note: Dict[str, Any], **fields: Any) -> Dict[str, str]:
     selected_audience = fields.get("audience")
     if selected_batches is not None:
         batches = list(dict.fromkeys(str(value).strip() for value in selected_batches if str(value).strip()))
+        if any(b.lower() == "all batches" for b in batches):
+            selected_audience = "All Batches"
+            selected_batches = None
+    if selected_batches is not None:
+        batches = list(dict.fromkeys(str(value).strip() for value in selected_batches if str(value).strip()))
         audience = batches[0] if len(batches) == 1 else "All Batches"
         current_batches = [str(value).strip() for value in (note.get("batches") or []) if str(value).strip()]
         if (batches != current_batches or str(note.get("audience") or "") != audience
                 or not note.get("batchAudienceEdited")):
             note["batches"] = batches
             note["audience"] = audience
+            note.pop("excludeBatches", None)
             note["batchAudienceEdited"] = True
             # The Notes sheet has one legacy audience column; Mongo keeps the
             # actual list while the mirror gets a compatible display value.
@@ -849,8 +910,10 @@ def _apply_note_changes(note: Dict[str, Any], **fields: Any) -> Dict[str, str]:
                 note["audience"] = value
                 if desired_batches:
                     note["batches"] = desired_batches
+                    note.pop("excludeBatches", None)
                 else:
                     note.pop("batches", None)
+                    note["excludeBatches"] = list(EXCLUDED_NOTE_BATCH_LABELS)
                 note["batchAudienceEdited"] = True
                 changed["audience"] = value
 
@@ -1022,22 +1085,40 @@ async def bulk_update_notes(body: BulkNoteUpdateBody, claims: dict = Depends(req
 @router.post("/notes/update")
 async def update_published_note(body: NoteUpdateBody, claims: dict = Depends(require_mentor)):
     """Note ke group/subject/batch/title/description + series/chapter badlo."""
+    db = get_db()
+    allowed_batches = await _allowed_note_batches(db)
+    allowed_by_lower = {b.lower(): b for b in allowed_batches}
     if body.group is not None and body.group not in GROUPS:
         raise HTTPException(status_code=400, detail="Choose Group 1, Group 2 or Both.")
     if body.subject is not None and body.subject.strip() not in SUBJECTS:
         raise HTTPException(status_code=400, detail="Choose a subject from the list.")
-    if body.audience is not None and body.audience.strip() not in BATCHES + ["All Batches"]:
-        raise HTTPException(status_code=400, detail="Choose a valid batch.")
+    if body.audience is not None and body.batches is not None:
+        raise HTTPException(status_code=400, detail="Send either audience or batches, not both.")
+    norm_audience = body.audience
+    if body.audience is not None:
+        aud_raw = body.audience.strip()
+        if aud_raw.lower() in EXCLUDED_NOTE_BATCHES:
+            raise HTTPException(status_code=400, detail="Super 30 and Workbook Review cannot be selected.")
+        if aud_raw.lower() == "all batches":
+            norm_audience = "All Batches"
+        elif aud_raw.lower() in allowed_by_lower:
+            norm_audience = allowed_by_lower[aud_raw.lower()]
+        else:
+            raise HTTPException(status_code=400, detail="Choose a valid batch.")
+    norm_batches = body.batches
     if body.batches is not None:
         batches = list(dict.fromkeys(str(value).strip() for value in body.batches if str(value).strip()))
         if not batches:
             raise HTTPException(status_code=400, detail="Select at least one batch.")
-        if any(batch not in BATCHES for batch in batches):
+        if any(b.lower() in EXCLUDED_NOTE_BATCHES for b in batches):
+            raise HTTPException(status_code=400, detail="Super 30 and Workbook Review cannot be selected.")
+        if any(b.lower() != "all batches" and b.lower() not in allowed_by_lower for b in batches):
             raise HTTPException(status_code=400, detail="Choose valid batches.")
-    if body.audience is not None and body.batches is not None:
-        raise HTTPException(status_code=400, detail="Send either audience or batches, not both.")
+        norm_batches = [
+            "All Batches" if b.lower() == "all batches" else allowed_by_lower[b.lower()]
+            for b in batches
+        ]
 
-    db = get_db()
     shared = await db[DASHBOARD_SHARED].find_one({"_id": "shared"}) or {}
     notes = [n for n in (shared.get("notes") or []) if isinstance(n, dict)]
     target = None
@@ -1054,8 +1135,8 @@ async def update_published_note(body: NoteUpdateBody, claims: dict = Depends(req
         description=body.description,
         subject=body.subject,
         group=body.group,
-        audience=body.audience,
-        batches=body.batches,
+        audience=norm_audience,
+        batches=norm_batches,
         category=body.category,
         chapter=body.chapter,
         series=body.series,

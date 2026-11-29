@@ -77,9 +77,13 @@ export const getSolvedQuestionsReport = ({ from, to, batch, group, subject, chap
     params: { from, to, batch, group, subject, chapterId: chapterId || undefined },
   });
 
-export const getSolvedQuestionChapters = ({ subject } = {}) =>
+export const getSolvedQuestionChapters = ({ subject, batch, group } = {}) =>
   backendApiCall('/api/student-dashboard/solved-question-chapters', {
-    params: { subject: subject || undefined },
+    params: {
+      subject: subject || undefined,
+      batch: batch || undefined,
+      group: group || undefined,
+    },
   });
 
 export const createSolvedQuestionChapter = ({
@@ -87,12 +91,21 @@ export const createSolvedQuestionChapter = ({
   chapterName,
   batch = 'All Batches',
   group = 'All Groups',
+  exclusiveGroup = false,
   targetQuestions = 0,
   dueDate = '',
 }) =>
   backendApiCall('/api/student-dashboard/solved-question-chapters', {
     method: 'POST',
-    body: { subject, chapterName, batch, group, targetQuestions, dueDate },
+    body: {
+      subject,
+      chapterName,
+      batch,
+      group,
+      exclusiveGroup: Boolean(exclusiveGroup),
+      targetQuestions,
+      dueDate,
+    },
   });
 
 export const deleteSolvedQuestionChapter = (chapterId) =>

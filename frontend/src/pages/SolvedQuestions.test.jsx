@@ -174,3 +174,118 @@ test('renders separate DT and GST cards, submitted vs not-submitted rows, Drive 
     host.remove();
   }
 });
+
+test('scoped BatchWorkspace Create Chapter locks target batch & group, marks exclusiveGroup=true, and hides other cohorts', async () => {
+  mockCreateChapterAsync.mockClear();
+  useSolvedQuestionsReport.mockReturnValue({
+    isLoading: false,
+    isFetching: false,
+    error: null,
+    refetch: jest.fn(),
+    data: {
+      batches: ['All Batches', 'Before Result Batch 1', 'After Result Batch 1'],
+      chapters: [
+        {
+          chapterId: 'SQCH-BRB1-G1',
+          subject: 'DT',
+          chapterName: 'Ch 4 — PGBP (BRB1 G1)',
+          batch: 'Before Result Batch 1',
+          group: 'Group 1',
+          submittedCount: 2,
+          notSubmittedCount: 1,
+        },
+        {
+          chapterId: 'SQCH-ARB1-G1',
+          subject: 'DT',
+          chapterName: 'Ch 4 — PGBP (ARB1 Leak)',
+          batch: 'After Result Batch 1',
+          group: 'Group 1',
+          submittedCount: 0,
+          notSubmittedCount: 5,
+        },
+        {
+          chapterId: 'SQCH-BRB1-BOTH',
+          subject: 'DT',
+          chapterName: 'Ch 4 — PGBP (BRB1 Both Leak)',
+          batch: 'Before Result Batch 1',
+          group: 'Both Groups',
+          submittedCount: 0,
+          notSubmittedCount: 3,
+        },
+      ],
+      summary: {
+        expectedCount: 3,
+        submittedCount: 2,
+        submittedSolvedCount: 2,
+        loggedOnlyCount: 0,
+        notSubmittedCount: 1,
+        excusedCount: 0,
+        submissionRate: 67,
+        totalQuestionsSolved: 50,
+        totalSheetsUploaded: 2,
+      },
+      subjectTotals: [],
+      items: [],
+    },
+  });
+
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => {
+      root.render(
+        <SolvedQuestions
+          scopedBatch="Before Result Batch 1"
+          scopedGroup="Group 1"
+        />,
+      );
+    });
+
+    // Only the matching batch+group chapter pill is shown
+    expect(host.querySelector('[data-testid="sq-chapter-pill-SQCH-BRB1-G1"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="sq-chapter-pill-SQCH-ARB1-G1"]')).toBeNull();
+    expect(host.querySelector('[data-testid="sq-chapter-pill-SQCH-BRB1-BOTH"]')).toBeNull();
+
+    // Open Create Chapter form
+    await act(async () => {
+      host.querySelector('[data-testid="sq-open-create-chapter"]').click();
+    });
+
+    expect(host.querySelector('[data-testid="sq-chapter-locked-cohort"]').textContent).toContain(
+      'Before Result Batch 1 · Group 1',
+    );
+    const subjOptions = [
+      ...host.querySelectorAll('[data-testid="sq-chapter-subject-input"] option'),
+    ].map((o) => o.value);
+    expect(subjOptions).toEqual(['Accounts', 'Law', 'DT', 'GST']);
+
+    const input = host.querySelector('[data-testid="sq-chapter-name-input"]');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(
+        input,
+        'Ch 5 — Capital Gains',
+      );
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => {
+      host
+        .querySelector('[data-testid="sq-create-chapter-form"]')
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+
+    expect(mockCreateChapterAsync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        subject: 'DT',
+        chapterName: 'Ch 5 — Capital Gains',
+        batch: 'Before Result Batch 1',
+        group: 'Group 1',
+        exclusiveGroup: true,
+      }),
+    );
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+

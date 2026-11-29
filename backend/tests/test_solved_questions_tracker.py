@@ -438,3 +438,128 @@ def test_mentor_chapter_creation_and_per_chapter_submission_tracking(client, men
     list_res = client.get("/api/student-dashboard/solved-question-chapters", headers=mentor_headers)
     assert len(list_res.json()["chapters"]) == 2
 
+
+def test_mentor_chapter_creation_is_strictly_scoped_to_target_batch_and_group(
+    client, mentor_headers, monkeypatch
+):
+    """Chapters created inside a specific batch/group workspace must NOT leak into other batches or groups."""
+
+    async def _seed_multi_batch():
+        for row in (
+            {
+                "studentId": "UMP2001",
+                "studentName": "BRB1 G1",
+                "password": "Pass@2001",
+                "attempt": "Jan 2027",
+                "batch": "Before Result Batch 1",
+                "group": "Group 1",
+                "joinedOn": "2026-10-01",
+            },
+            {
+                "studentId": "UMP2002",
+                "studentName": "BRB1 G2",
+                "password": "Pass@2002",
+                "attempt": "Jan 2027",
+                "batch": "Before Result Batch 1",
+                "group": "Group 2",
+                "joinedOn": "2026-10-01",
+            },
+            {
+                "studentId": "UMP2003",
+                "studentName": "BRB1 Both",
+                "password": "Pass@2003",
+                "attempt": "Jan 2027",
+                "batch": "Before Result Batch 1",
+                "group": "Both Groups",
+                "joinedOn": "2026-10-01",
+            },
+            {
+                "studentId": "UMP2004",
+                "studentName": "ARB1 G1",
+                "password": "Pass@2004",
+                "attempt": "Jan 2027",
+                "batch": "After Result Batch 1",
+                "group": "Group 1",
+                "joinedOn": "2026-10-01",
+            },
+        ):
+            await upsert_student_account(StudentImportItem(**row))
+
+    asyncio.run(_seed_multi_batch())
+    monkeypatch.setattr(student_dashboard, "_fetch_tracker_submissions_sync", lambda: [])
+    monkeypatch.setattr(student_dashboard, "_fetch_tracker_roster_sync", lambda: [])
+    today = datetime.now(IST).date().isoformat()
+
+    # Mentor creates DT chapter inside Before Result Batch 1 -> Group 1
+    c_g1 = client.post(
+        "/api/student-dashboard/solved-question-chapters",
+        headers=mentor_headers,
+        json={
+            "subject": "DT",
+            "chapterName": "Ch 5 — Capital Gains (BRB1 G1)",
+            "batch": "Before Result Batch 1",
+            "group": "Group 1",
+            "exclusiveGroup": True,
+            "targetQuestions": 25,
+        },
+    )
+    assert c_g1.status_code == 200, c_g1.text
+    ch_g1 = c_g1.json()["chapter"]
+    assert ch_g1["exclusiveGroup"] is True
+
+    # Mentor creates DT chapter inside Before Result Batch 1 -> Both Groups
+    c_both = client.post(
+        "/api/student-dashboard/solved-question-chapters",
+        headers=mentor_headers,
+        json={
+            "subject": "DT",
+            "chapterName": "Ch 5 — Capital Gains (BRB1 Both)",
+            "batch": "Before Result Batch 1",
+            "group": "Both Groups",
+            "exclusiveGroup": True,
+            "targetQuestions": 30,
+        },
+    )
+    assert c_both.status_code == 200, c_both.text
+    ch_both = c_both.json()["chapter"]
+    assert ch_both["chapterId"] != ch_g1["chapterId"]
+
+    # 1. Mentor workspace report for BRB1 Group 1 ONLY sees ch_g1
+    rep_brb1_g1 = client.get(
+        f"/api/student-dashboard/solved-questions-report?from={today}&to={today}&batch=Before+Result+Batch+1&group=Group+1",
+        headers=mentor_headers,
+    ).json()
+    assert [c["chapterId"] for c in rep_brb1_g1["chapters"]] == [ch_g1["chapterId"]]
+    assert rep_brb1_g1["chapters"][0]["expectedCount"] == 1  # UMP2001 only
+
+    # 2. Mentor workspace report for BRB1 Both Groups ONLY sees ch_both
+    rep_brb1_both = client.get(
+        f"/api/student-dashboard/solved-questions-report?from={today}&to={today}&batch=Before+Result+Batch+1&group=Both+Groups",
+        headers=mentor_headers,
+    ).json()
+    assert [c["chapterId"] for c in rep_brb1_both["chapters"]] == [ch_both["chapterId"]]
+    assert rep_brb1_both["chapters"][0]["expectedCount"] == 1  # UMP2003 only
+
+    # 3. Mentor workspace report for After Result Batch 1 Group 1 sees ZERO chapters
+    rep_arb1_g1 = client.get(
+        f"/api/student-dashboard/solved-questions-report?from={today}&to={today}&batch=After+Result+Batch+1&group=Group+1",
+        headers=mentor_headers,
+    ).json()
+    assert rep_arb1_g1["chapters"] == []
+
+    # 4. Student endpoints strictly enforce batch + exclusive group cohort
+    def _student_chapters(sid: str, pwd: str):
+        res = client.post(
+            "/api/student-dashboard/get",
+            headers={"X-Student-Id": sid, "X-Session-Password": pwd},
+            json={"action": "getSolvedQuestions", "payload": {"studentId": sid}},
+        )
+        assert res.status_code == 200, res.text
+        return [c["chapterId"] for c in res.json()["result"]["assignedChapters"]]
+
+    assert _student_chapters("UMP2001", "Pass@2001") == [ch_g1["chapterId"]]
+    assert _student_chapters("UMP2002", "Pass@2002") == []
+    assert _student_chapters("UMP2003", "Pass@2003") == [ch_both["chapterId"]]
+    assert _student_chapters("UMP2004", "Pass@2004") == []
+
+

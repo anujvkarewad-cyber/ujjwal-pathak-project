@@ -2104,27 +2104,66 @@ class CreateSolvedQuestionChapterBody(BaseModel):
     chapterName: str = Field(..., min_length=1, max_length=160)
     batch: str = Field(default="All Batches", max_length=120)
     group: str = Field(default="All Groups", max_length=60)
+    exclusiveGroup: Optional[bool] = None
     targetQuestions: int = Field(default=0, ge=0, le=500)
     dueDate: Optional[str] = Field(default="", max_length=20)
 
 
+def _chapter_group_bucket(raw_group: Any) -> str:
+    req = str(raw_group or "All Groups").strip().lower()
+    if req in {"", "all", "all groups"}:
+        return "all"
+    if req in {"both", "both groups"}:
+        return "both"
+    if req in {"group1", "group 1", "group i"}:
+        return "group1"
+    if req in {"group2", "group 2", "group ii"}:
+        return "group2"
+    return req
+
+
+def _chapter_matches_mentor_scope(
+    chapter: dict,
+    requested_batch: str,
+    requested_group: str,
+) -> bool:
+    """Return True when a chapter belongs to the mentor's currently selected cohort."""
+    req_batch = str(requested_batch or "All Batches").strip()
+    chap_batch = str(chapter.get("batch") or "All Batches").strip() or "All Batches"
+    if req_batch not in {"", "All", "All Batches"} and chap_batch != req_batch:
+        return False
+    req_grp = _chapter_group_bucket(requested_group)
+    chap_grp = _chapter_group_bucket(chapter.get("group"))
+    if req_grp != "all" and chap_grp != req_grp:
+        return False
+    return True
+
+
 def _chapter_applies_to_student(chapter: dict, account_batch: str, account_group: Any) -> bool:
     """Return True when a mentor-created chapter assignment targets this student."""
-    chap_batch = str(chapter.get("batch") or "All Batches").strip()
+    chap_batch = str(chapter.get("batch") or "All Batches").strip() or "All Batches"
     if chap_batch not in {"", "All", "All Batches"} and account_batch != chap_batch:
         return False
     subj = str(chapter.get("subject") or "").strip()
     if subj and not _subject_applicable_to_group(subj, account_group):
         return False
-    chap_group = str(chapter.get("group") or "All Groups").strip().lower()
-    if chap_group in {"", "all", "all groups", "both", "both groups"}:
+    chap_group = str(chapter.get("group") or "All Groups").strip()
+    chap_grp_bucket = _chapter_group_bucket(chap_group)
+    if chap_grp_bucket == "all":
         return True
+    is_exclusive = (
+        bool(chapter.get("exclusiveGroup"))
+        or chap_batch not in {"", "All", "All Batches"}
+        or chap_grp_bucket == "both"
+    )
+    if is_exclusive:
+        return _matches_group_filter(account_group, chap_group)
     bucket = _student_group_bucket(account_group)
     if bucket in {"both", "unassigned"}:
         return True
-    if chap_group in {"group1", "group 1", "group i"}:
+    if chap_grp_bucket == "group1":
         return bucket == "group1"
-    if chap_group in {"group2", "group 2", "group ii"}:
+    if chap_grp_bucket == "group2":
         return bucket == "group2"
     return True
 
@@ -2219,6 +2258,8 @@ def _match_chapter_submission(chapter: dict, submissions: list[dict]) -> Optiona
 @router.get("/solved-question-chapters")
 async def list_solved_question_chapters(
     subject: str = Query(default="All Subjects"),
+    batch: str = Query(default="All Batches"),
+    group: str = Query(default="All Groups"),
     _mentor=Depends(require_mentor),
 ):
     """List mentor-created chapter assignments for Solved Questions."""
@@ -2233,13 +2274,16 @@ async def list_solved_question_chapters(
                 detail=f"Unknown subject. Choose one of: {', '.join(SOLVED_QUESTION_SUBJECTS)}.",
             )
         query["subject"] = canon
-    chapters = (
+    raw_chapters = (
         await db[SOLVED_QUESTION_CHAPTERS]
         .find(query, {"_id": 0})
         .sort("createdAt", -1)
         .limit(500)
         .to_list(length=500)
     )
+    chapters = [
+        ch for ch in raw_chapters if _chapter_matches_mentor_scope(ch, batch, group)
+    ]
     return {
         "chapters": chapters,
         "subjects": list(SOLVED_QUESTION_SUBJECTS),
@@ -2268,6 +2312,11 @@ async def create_solved_question_chapter(
         chap_group = "Group 1" if subj_group == "group1" else ("Group 2" if subj_group == "group2" else "All Groups")
     else:
         chap_group = raw_group
+    is_exclusive = (
+        bool(body.exclusiveGroup)
+        if body.exclusiveGroup is not None
+        else (chap_batch not in {"", "All", "All Batches"} and _chapter_group_bucket(chap_group) != "all")
+    )
     due_str = ""
     if body.dueDate and str(body.dueDate).strip():
         parsed_due = _parse_tracker_day(body.dueDate)
@@ -2281,6 +2330,7 @@ async def create_solved_question_chapter(
         {
             "subject": canon_subj,
             "batch": chap_batch,
+            "group": chap_group,
             "chapterNameLower": chap_name.lower(),
         },
         {"_id": 0},
@@ -2292,6 +2342,7 @@ async def create_solved_question_chapter(
                 "$set": {
                     "chapterName": chap_name,
                     "group": chap_group,
+                    "exclusiveGroup": is_exclusive,
                     "targetQuestions": int(body.targetQuestions or 0),
                     "dueDate": due_str,
                     "updatedAt": now,
@@ -2311,6 +2362,7 @@ async def create_solved_question_chapter(
         "chapterNameLower": chap_name.lower(),
         "batch": chap_batch,
         "group": chap_group,
+        "exclusiveGroup": is_exclusive,
         "targetQuestions": int(body.targetQuestions or 0),
         "dueDate": due_str,
         "createdAt": now,
@@ -2619,6 +2671,8 @@ async def solved_questions_report(
 
     chapters_summary: list[dict] = []
     for ch in all_chapters:
+        if not _chapter_matches_mentor_scope(ch, requested_batch, group):
+            continue
         ch_expected = 0
         ch_submitted = 0
         ch_questions = 0
