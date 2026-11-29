@@ -167,6 +167,91 @@ def test_parse_daily_mcq_pdf_with_answer_key_and_explanations(client, mentor_hea
     assert q3["correctOptionId"] == "A"
 
 
+def test_pdf_health_and_pymupdf_multi_page_extraction(client, mentor_headers, monkeypatch):
+    import pymupdf
+
+    health_res = client.get("/api/live-quiz/pdf-health")
+    assert health_res.status_code == 200, health_res.text
+    health = health_res.json()
+    assert health["ok"] is True
+    assert health["pymupdf"] is True
+    assert health["pypdf"] is True
+    assert health["extractedQuestions"] == 1
+
+    # Real PyMuPDF-generated multi-page PDF with Answer Key on final page
+    with pymupdf.open() as doc:
+        p1 = doc.new_page()
+        p1.insert_text(
+            (48, 72),
+            "Q1. Under Section 16(4) of the CGST Act, ITC must be availed on or before:\n"
+            "(A) 20th October of next FY\n"
+            "(B) 30th November of next FY or filing of annual return, whichever is earlier\n"
+            "(C) 31st December of next FY\n"
+            "(D) 30th September of next FY",
+        )
+        p2 = doc.new_page()
+        p2.insert_text(
+            (48, 72),
+            "ANSWER KEY & EXPLANATIONS\n"
+            "1. (B) - Amended Section 16(4) fixes 30th November following the end of the financial year.",
+        )
+        real_pdf = doc.tobytes()
+
+    parse_res = client.post(
+        "/api/live-quiz/mentor/parse-pdf",
+        headers=mentor_headers,
+        files={"file": ("gst-daily-quiz.pdf", real_pdf, "application/pdf")},
+        data={"defaultMarks": "1"},
+    )
+    assert parse_res.status_code == 200, parse_res.text
+    parsed = parse_res.json()
+    assert parsed["ok"] is True
+    assert parsed["pageCount"] == 2
+    assert parsed["questionCount"] == 1
+    assert parsed["questions"][0]["correctOptionId"] == "B"
+    assert "30th november" in parsed["questions"][0]["explanation"].lower()
+
+    # Scanned / image-only PDF fallback via Vision OCR when selectable text is absent
+    with pymupdf.open() as img_doc:
+        blank_page = img_doc.new_page(width=400, height=300)
+        blank_page.draw_rect(pymupdf.Rect(20, 20, 380, 280), color=(0, 0, 0))
+        scanned_pdf = img_doc.tobytes()
+
+    async def _fake_vision(pdf_raw, default_marks=1):
+        assert len(pdf_raw) > 100
+        return [
+            {
+                "number": 1,
+                "prompt": "Scanned MCQ: Which SA deals with Fraud?",
+                "options": [
+                    {"id": "A", "text": "SA 200"},
+                    {"id": "B", "text": "SA 240"},
+                    {"id": "C", "text": "SA 300"},
+                    {"id": "D", "text": "SA 500"},
+                ],
+                "correctOptionId": "B",
+                "explanation": "SA 240 covers Auditor's Responsibilities Relating to Fraud.",
+                "marks": default_marks,
+            }
+        ]
+
+    import live_quiz_pdf
+
+    monkeypatch.setattr(live_quiz_pdf, "parse_scanned_pdf_with_vision", _fake_vision)
+    ocr_res = client.post(
+        "/api/live-quiz/mentor/parse-pdf",
+        headers=mentor_headers,
+        files={"file": ("scanned-quiz.pdf", scanned_pdf, "application/pdf")},
+        data={"defaultMarks": "1"},
+    )
+    assert ocr_res.status_code == 200, ocr_res.text
+    ocr_json = ocr_res.json()
+    assert ocr_json["ok"] is True
+    assert ocr_json["extractionMethod"] == "vision_ocr"
+    assert ocr_json["questionCount"] == 1
+    assert ocr_json["questions"][0]["correctOptionId"] == "B"
+
+
 def test_ump0000_rollout_gate_and_group_targeting(client, mentor_headers):
     _run(_seed_students())
     now = datetime.now(IST)
