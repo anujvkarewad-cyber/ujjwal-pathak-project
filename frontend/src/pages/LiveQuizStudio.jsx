@@ -1226,7 +1226,10 @@ export default function LiveQuizStudio() {
                       · {missingKeyCount} question(s) waiting for Answer Key (upload Answer PDF in Step 1B or click A/B/C/D below)
                     </span>
                   ) : (
-                    <span className="text-emerald-700 font-semibold"> · All {questions.length} Answer Keys matched!</span>
+                    <span className="text-emerald-700 font-semibold">
+                      {' '}
+                      · All answer keys matched ({questions.length}/{questions.length})
+                    </span>
                   )}
                 </div>
               </div>
