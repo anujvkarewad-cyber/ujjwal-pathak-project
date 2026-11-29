@@ -353,6 +353,111 @@ def test_separate_questions_pdf_and_answer_key_pdf_matching(client, mentor_heade
     assert [q["correctOptionId"] for q in both_payload["questions"]] == ["B", "C", "A", "D"]
 
 
+def test_fema_wrapped_key_strip_page_footer_and_vertical_table_cells(client, mentor_headers):
+    """Regression test for wrapped key strips ('10-B, 11-C, 12-C05'), kerning-glued option echoes,
+    Q. No. headers, and PyMuPDF vertical newline table cells."""
+    import json as _json
+    import pymupdf
+
+    questions = [
+        {
+            "id": "Q9",
+            "number": 9,
+            "prompt": "The family friend submits a US hospital estimate of USD 400,000 for the kidney transplant.",
+            "options": [
+                {"id": "A", "text": "Release only USD 250,000"},
+                {"id": "B", "text": "Release any amount without documents"},
+                {
+                    "id": "C",
+                    "text": "Release USD 250,000 without RBI approval and the additional amount on the basis of the medical estimate, without referring the case to RBI",
+                },
+                {"id": "D", "text": "Reject the request"},
+            ],
+            "correctOptionId": "",
+            "explanation": "",
+            "marks": 1,
+        },
+        {
+            "id": "Q10",
+            "number": 10,
+            "prompt": "If Mrinal comes to India to take up business, when does she become resident under FEMA?",
+            "options": [
+                {"id": "A", "text": "Only after 182 days"},
+                {"id": "B", "text": "From the date of her arrival for that purpose"},
+                {"id": "C", "text": "After commercial operations"},
+                {"id": "D", "text": "After RBI approval"},
+            ],
+            "correctOptionId": "",
+            "explanation": "",
+            "marks": 1,
+        },
+        {
+            "id": "Q11",
+            "number": 11,
+            "prompt": "Advance payments received by StyleAura from overseas buyers for exports are generally:",
+            "options": [
+                {"id": "A", "text": "Prohibited"},
+                {"id": "B", "text": "Allowed up to USD 10,000"},
+                {"id": "C", "text": "Permissible if shipment is made within 1 year"},
+                {"id": "D", "text": "Subject to prior CG approval"},
+            ],
+            "correctOptionId": "",
+            "explanation": "",
+            "marks": 1,
+        },
+        {
+            "id": "Q12",
+            "number": 12,
+            "prompt": "Export proceeds realization period under FEMA is generally:",
+            "options": [
+                {"id": "A", "text": "3 months"},
+                {"id": "B", "text": "6 months"},
+                {"id": "C", "text": "9 months from date of export"},
+                {"id": "D", "text": "24 months"},
+            ],
+            "correctOptionId": "",
+            "explanation": "",
+            "marks": 1,
+        },
+    ]
+
+    with pymupdf.open() as a_doc:
+        p1 = a_doc.new_page()
+        p1.insert_text(
+            (45, 60),
+            "Answer Key: 9-C,\n"
+            "10-B, 11-C, 12-C05\n\n"
+            "9. (C) Release USD 250,000 without RBI approval and the additional amount on the basis of themedical estimate, without referring the case to RBIAn individual may ordinarily draw up to USD 250,000 for medical treatment abroad.\n"
+            "10. (B) Under Section 2(v) of FEMA, she becomes resident from the date of her arrival.\n"
+            "Q. No. 11\n"
+            "(C)\n"
+            "Advance payments are permissible if shipment is made within one year.",
+        )
+        ans_pdf = a_doc.tobytes()
+
+    res = client.post(
+        "/api/live-quiz/mentor/parse-answer-pdf",
+        headers=mentor_headers,
+        files={"file": ("FEMA_Answers.pdf", ans_pdf, "application/pdf")},
+        data={"questions": _json.dumps(questions)},
+    )
+    assert res.status_code == 200, res.text
+    payload = res.json()
+    assert payload["ok"] is True
+    assert payload["matchedAnswerCount"] == 4
+    assert payload["missingAnswerCount"] == 0
+    q9, q10, q11, q12 = payload["questions"]
+    assert q9["correctOptionId"] == "C"
+    assert q9["explanation"].startswith("An individual may ordinarily draw")
+    assert q10["correctOptionId"] == "B"
+    assert ", 11-C" not in q10["explanation"]
+    assert "section 2(v)" in q10["explanation"].lower()
+    assert q11["correctOptionId"] == "C"
+    assert "within one year" in q11["explanation"].lower()
+    assert q12["correctOptionId"] == "C"
+    assert q12["explanation"] == ""
+
+
 def test_ump0000_rollout_gate_and_group_targeting(client, mentor_headers):
     _run(_seed_students())
     now = datetime.now(IST)

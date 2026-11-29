@@ -1368,12 +1368,46 @@ export default function LiveQuizStudio() {
                   Solutions remain locked on the server until the live quiz window closes.
                 </p>
               </div>
-              {missingKeyCount > 0 && (
+              {missingKeyCount > 0 ? (
                 <span className="text-xs font-semibold px-3 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
                   {missingKeyCount} question(s) missing Answer Key
                 </span>
-              )}
+              ) : questions.length > 0 ? (
+                <span className="text-xs font-semibold px-3 py-1 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200">
+                  All {questions.length} Answer Keys Ready
+                </span>
+              ) : null}
             </div>
+
+            {/* Quick-Jump Bar if any question is still missing an Answer Key */}
+            {missingKeyCount > 0 && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-semibold text-amber-900">
+                  Jump to question(s) needing Answer Key:
+                </span>
+                {questions.map((q, qIdx) => {
+                  const okKey = ['A', 'B', 'C', 'D'].includes(
+                    String(q.correctOptionId || '').toUpperCase()
+                  );
+                  if (okKey) return null;
+                  return (
+                    <button
+                      key={q.id || qIdx}
+                      type="button"
+                      onClick={() => {
+                        const el = document.getElementById(`live-quiz-qcard-${qIdx}`);
+                        if (el && typeof el.scrollIntoView === 'function') {
+                          el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-md font-bold bg-white border border-amber-300 text-amber-900 hover:bg-amber-100"
+                    >
+                      Q{qIdx + 1}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
 
             {questions.length === 0 ? (
               <p className="text-sm text-slate-500 py-8 text-center">
@@ -1382,18 +1416,18 @@ export default function LiveQuizStudio() {
             ) : (
               <div className="space-y-4">
                 {questions.map((q, qIdx) => {
-                  const hasValidKey = ['A', 'B', 'C', 'D'].includes(
-                    String(q.correctOptionId || '').toUpperCase()
-                  );
+                  const normalizedAns = String(q.correctOptionId || '').toUpperCase();
+                  const hasValidKey = ['A', 'B', 'C', 'D'].includes(normalizedAns);
                   return (
                     <div
+                      id={`live-quiz-qcard-${qIdx}`}
                       key={q.id || qIdx}
                       className={`rounded-xl border p-4 space-y-3 ${
                         hasValidKey ? 'border-slate-200 bg-white' : 'border-amber-300 bg-amber-50/30'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span className="px-2.5 py-0.5 rounded-md bg-blue-700 text-white text-xs font-bold">
                             Q{qIdx + 1}
                           </span>
@@ -1406,6 +1440,15 @@ export default function LiveQuizStudio() {
                             onChange={(e) => updateQuestionField(qIdx, 'marks', Number(e.target.value) || 1)}
                             className="w-16 border border-slate-300 rounded px-2 py-1 text-xs"
                           />
+                          {hasValidKey ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold">
+                              Answer: Option {normalizedAns}
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md bg-amber-100 border border-amber-300 text-amber-900 text-xs font-bold">
+                              Select Correct Option (A / B / C / D)
+                            </span>
+                          )}
                         </div>
                         <button
                           type="button"
@@ -1426,11 +1469,11 @@ export default function LiveQuizStudio() {
 
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
                         {(q.options || []).map((opt) => {
-                          const selected = String(q.correctOptionId || '').toUpperCase() === opt.id;
+                          const selected = normalizedAns === opt.id;
                           return (
                             <div
                               key={opt.id}
-                              className={`flex items-center gap-2 rounded-lg border p-2 ${
+                              className={`flex items-start gap-2 rounded-lg border p-2.5 ${
                                 selected ? 'border-emerald-400 bg-emerald-50/50' : 'border-slate-200 bg-white'
                               }`}
                             >
@@ -1438,7 +1481,7 @@ export default function LiveQuizStudio() {
                                 type="button"
                                 onClick={() => updateQuestionField(qIdx, 'correctOptionId', opt.id)}
                                 title={`Mark Option ${opt.id} as Correct Answer`}
-                                className={`w-7 h-7 rounded-md text-xs font-bold shrink-0 transition-colors ${
+                                className={`w-7 h-7 rounded-md text-xs font-bold shrink-0 mt-0.5 transition-colors ${
                                   selected
                                     ? 'bg-emerald-600 text-white'
                                     : 'bg-slate-100 text-slate-700 hover:bg-blue-100'
@@ -1446,12 +1489,12 @@ export default function LiveQuizStudio() {
                               >
                                 {opt.id}
                               </button>
-                              <input
-                                type="text"
+                              <textarea
+                                rows={opt.text && opt.text.length > 68 ? 2 : 1}
                                 value={opt.text}
                                 onChange={(e) => updateOptionText(qIdx, opt.id, e.target.value)}
                                 placeholder={`Option ${opt.id}`}
-                                className="flex-1 text-xs border-0 focus:ring-0 bg-transparent outline-none"
+                                className="flex-1 text-xs border-0 focus:ring-0 bg-transparent outline-none resize-y leading-relaxed"
                               />
                             </div>
                           );
@@ -1459,12 +1502,15 @@ export default function LiveQuizStudio() {
                       </div>
 
                       <div>
-                        <input
-                          type="text"
+                        <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                          Answer Explanation / Solution (locked for students until quiz window closes)
+                        </label>
+                        <textarea
+                          rows={q.explanation && q.explanation.length > 95 ? 2 : 1}
                           value={q.explanation || ''}
                           onChange={(e) => updateQuestionField(qIdx, 'explanation', e.target.value)}
-                          placeholder="Solution / Explanation (shown to students only after the quiz window ends)…"
-                          className="w-full border border-slate-200 rounded-lg px-3 py-1.5 text-xs bg-slate-50"
+                          placeholder="Optional explanation / reason from Answer PDF (or add your own)…"
+                          className="w-full border border-slate-200 rounded-lg px-3 py-2 text-xs bg-slate-50 resize-y leading-relaxed"
                         />
                       </div>
                     </div>
