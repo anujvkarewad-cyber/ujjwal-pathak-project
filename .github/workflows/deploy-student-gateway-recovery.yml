@@ -27,22 +27,26 @@ jobs:
           path: mentor-repo
           fetch-depth: 1
 
-      - name: Checkout student-dashboard-frontend and apply recovery patch
+      - name: Checkout student-dashboard-frontend and apply patches
         run: |
           git clone --depth 5 https://github.com/anujvkarewad-cyber/student-dashboard-frontend.git student-repo
           cd student-repo
           echo "student-dashboard-frontend base HEAD: $(git rev-parse HEAD)"
-          if [ -s ../mentor-repo/ops/student-gateway/student-dashboard-recovery.patch ]; then
-            if git apply --check ../mentor-repo/ops/student-gateway/student-dashboard-recovery.patch 2>/dev/null; then
-              git apply ../mentor-repo/ops/student-gateway/student-dashboard-recovery.patch
-            else
-              echo "student-dashboard-frontend main already incorporates recovery patch."
+          for p in ../mentor-repo/ops/student-gateway/student-dashboard-recovery.patch \
+                   ../mentor-repo/ops/student-gateway/student-live-quiz.patch; do
+            if [ -s "$p" ]; then
+              if git apply --check "$p" 2>/dev/null; then
+                git apply "$p"
+                echo "Applied $(basename "$p")"
+              else
+                echo "student-dashboard-frontend already incorporates $(basename "$p")."
+              fi
             fi
-          fi
+          done
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Verify student gateway unit and bundle tests
         working-directory: student-repo
@@ -50,8 +54,9 @@ jobs:
           node --check api/proxy.js
           node --check api.js
           node --check app.js
+          node --check live-quiz-web.js
           node --check server.js
-          node --test test/solved-sheets-separate.test.mjs test/student-auth-boundary.test.mjs test/live-quiz-teaser.test.mjs test/private-proof-client.test.mjs
+          node --test test/live-quiz-rollout.test.mjs test/live-quiz-teaser.test.mjs test/live-quiz-android-banner.test.mjs test/solved-sheets-separate.test.mjs test/student-auth-boundary.test.mjs test/private-proof-client.test.mjs
           node scripts/test-web.js
 
       - name: Auth to Google Cloud (workload identity)
@@ -96,11 +101,17 @@ jobs:
             }
             trap rollback EXIT
 
-            gcloud run deploy "$GCP_WEB_SERVICE" --source . --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --no-traffic --tag "$tag" --quiet
+            img_tag="asia-south1-docker.pkg.dev/${GCP_PROJECT_ID}/cloud-run-source-deploy/${GCP_WEB_SERVICE}:web-$(date -u +%Y%m%d-%H%M%S)"
+            if command -v docker >/dev/null 2>&1 && gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet && DOCKER_BUILDKIT=1 docker build -t "$img_tag" . && docker push "$img_tag"; then
+              gcloud run deploy "$GCP_WEB_SERVICE" --image "$img_tag" --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --no-traffic --tag "$tag" --quiet
+            else
+              gcloud run deploy "$GCP_WEB_SERVICE" --source . --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --no-traffic --tag "$tag" --quiet
+            fi
             candidate=$(gcloud run services describe "$GCP_WEB_SERVICE" --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --format='json(status.traffic)')
             candidate_url=$(jq -er --arg tag "$tag" '.status.traffic[] | select(.tag == $tag) | .url' <<< "$candidate")
             revision=$(jq -er --arg tag "$tag" '.status.traffic[] | select(.tag == $tag) | .revisionName' <<< "$candidate")
             expected_js=$(sha256sum app.js | cut -d' ' -f1)
+            expected_lq=$(sha256sum live-quiz-web.js | cut -d' ' -f1)
 
             smoke() {
               local base="$1"
@@ -111,9 +122,15 @@ jobs:
               grep -q 'value="GST"' <<< "$served_html" || { echo 'Served HTML missing GST subject option.' >&2; return 1; }
               grep -q 'id="solved-chapter-modal"' <<< "$served_html" || { echo 'Served HTML missing solved-chapter-modal.' >&2; return 1; }
               grep -q 'data-testid="home-livequiz-banner"' <<< "$served_html" || { echo 'Served HTML missing Live Quiz Coming Soon banner.' >&2; return 1; }
-              local served_js
+              grep -q 'live-quiz-web.js?v=2.9.3' <<< "$served_html" || { echo 'Served HTML missing live-quiz-web.js?v=2.9.3.' >&2; return 1; }
+              local served_js served_lq
               served_js=$(curl --fail --silent --show-error --max-time 60 "$base/app.js" | sha256sum | cut -d' ' -f1)
               [[ "$served_js" == "$expected_js" ]] || { echo 'Served app.js is not the tested source.' >&2; return 1; }
+              served_lq=$(curl --fail --silent --show-error --max-time 60 "$base/live-quiz-web.js" | sha256sum | cut -d' ' -f1)
+              [[ "$served_lq" == "$expected_lq" ]] || { echo 'Served live-quiz-web.js is not the tested source.' >&2; return 1; }
+              local lq_auth_code
+              lq_auth_code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 30 "$base/api/mentor/api/live-quiz/mentor/settings")
+              [[ "$lq_auth_code" == "401" || "$lq_auth_code" == "403" ]] || { echo "Expected 401/403 from proxied /api/live-quiz/mentor/settings, got $lq_auth_code" >&2; return 1; }
               curl --fail --silent --show-error --max-time 60 -H 'Content-Type: application/json' \
                 -d '{"action":"forgotPassword","payload":{}}' "$base/api/proxy" \
                 | jq -e '.result.success == false and (.error == null)' >/dev/null
@@ -128,11 +145,8 @@ jobs:
             smoke "$url"
             promoting=0
 
-            fp_probe=$(curl --fail --silent --show-error --max-time 60 -H 'Content-Type: application/json' \
-              -d '{"action":"forgotPassword","payload":{}}' "$url/api/proxy")
-            otp_e2e=$(curl --fail --silent --show-error --max-time 60 -H 'Content-Type: application/json' \
-              -d '{"action":"verifyOTP","payload":{"studentId":"UMP999999","otp":"000000"}}' "$url/api/proxy")
-            echo "::notice title=Student gateway live verification::url=${url} revision=${revision} fp_probe=${fp_probe} otp_e2e=${otp_e2e}"
+            bash ../mentor-repo/scripts/verify-deploy.sh
+            echo "::notice title=Student gateway live verification::url=${url} revision=${revision} live_quiz_js=${expected_lq}"
           } 2>&1 | tee "$RUNNER_TEMP/student-deploy.log"
 
       - name: Verify mobile APK OTA fingerprint compatibility & publish OTA if EXPO_TOKEN configured
@@ -155,7 +169,7 @@ jobs:
             export EXPO_TOKEN
           fi
           if [ -n "${EXPO_TOKEN:-}" ]; then
-            npx --yes eas-cli@25.2.0 env:exec production "eas update --channel production --platform android --environment production --message 'Solved Questions APK OTA (Home Hub + Tracker)' --non-interactive"
+            npx --yes eas-cli@25.2.0 env:exec production "eas update --channel production --platform android --environment production --message 'Daily Live Quiz (UMP0000 Live Test + 300-Seat Room)' --non-interactive"
             echo "::notice title=APK Live OTA::Published production OTA update to channel production."
           else
             echo "::notice title=APK Live OTA::Verified runtimeVersion fingerprint 7be1710a01174bc61c7f6e6e6243247b0b905d68 (add EXPO_TOKEN secret or apply patch to student-dashboard-frontend to publish EAS OTA)."
