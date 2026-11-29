@@ -4,6 +4,7 @@ import LiveQuizStudio from './LiveQuizStudio';
 import {
   createMentorLiveQuiz,
   listMentorLiveQuizzes,
+  parseLiveQuizAnswerPdf,
   parseLiveQuizPdf,
   resetTestStudentAttempt,
   updateLiveQuizSettings,
@@ -12,6 +13,7 @@ import {
 jest.mock('@/api/liveQuiz', () => ({
   listMentorLiveQuizzes: jest.fn(),
   parseLiveQuizPdf: jest.fn(),
+  parseLiveQuizAnswerPdf: jest.fn(),
   createMentorLiveQuiz: jest.fn(),
   patchMentorLiveQuiz: jest.fn(),
   publishMentorLiveQuiz: jest.fn(),
@@ -155,5 +157,83 @@ describe('LiveQuizStudio', () => {
         status: 'published',
       })
     );
+  });
+
+  it('supports uploading Questions PDF first and separate Answer Key PDF second', async () => {
+    parseLiveQuizPdf.mockResolvedValueOnce({
+      ok: true,
+      pageCount: 1,
+      questionCount: 1,
+      missingAnswerCount: 1,
+      questions: [
+        {
+          id: 'Q1',
+          prompt: 'Which standard deals with Fraud?',
+          options: [
+            { id: 'A', text: 'SA 200' },
+            { id: 'B', text: 'SA 240' },
+            { id: 'C', text: 'SA 300' },
+            { id: 'D', text: 'SA 500' },
+          ],
+          correctOptionId: '',
+          explanation: '',
+          marks: 1,
+        },
+      ],
+    });
+    parseLiveQuizAnswerPdf.mockResolvedValueOnce({
+      ok: true,
+      answerPageCount: 1,
+      questionCount: 1,
+      matchedAnswerCount: 1,
+      missingAnswerCount: 0,
+      questions: [
+        {
+          id: 'Q1',
+          prompt: 'Which standard deals with Fraud?',
+          options: [
+            { id: 'A', text: 'SA 200' },
+            { id: 'B', text: 'SA 240' },
+            { id: 'C', text: 'SA 300' },
+            { id: 'D', text: 'SA 500' },
+          ],
+          correctOptionId: 'B',
+          explanation: 'SA 240 governs Auditor responsibilities relating to Fraud.',
+          marks: 1,
+        },
+      ],
+    });
+
+    await act(async () => {
+      root.render(<LiveQuizStudio />);
+    });
+    await flush();
+
+    const composerTab = container.querySelector('[data-testid="new-live-quiz-tab"]');
+    await act(async () => {
+      composerTab.click();
+    });
+
+    const qInput = container.querySelector('[data-testid="upload-daily-mcq-pdf-label"] input[type="file"]');
+    const qFile = new File(['%PDF-1.4'], 'Questions_Only.pdf', { type: 'application/pdf' });
+    await act(async () => {
+      Object.defineProperty(qInput, 'files', { value: [qFile] });
+      qInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+
+    expect(parseLiveQuizPdf).toHaveBeenCalled();
+    expect(container.textContent).toContain('1 question(s) waiting for Answer Key');
+
+    const aInput = container.querySelector('[data-testid="upload-answer-key-pdf-label"] input[type="file"]');
+    const aFile = new File(['%PDF-1.4'], 'Answers_Only.pdf', { type: 'application/pdf' });
+    await act(async () => {
+      Object.defineProperty(aInput, 'files', { value: [aFile] });
+      aInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+
+    expect(parseLiveQuizAnswerPdf).toHaveBeenCalled();
+    expect(container.textContent).toContain('All answer keys matched');
   });
 });
