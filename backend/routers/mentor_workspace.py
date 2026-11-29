@@ -19,13 +19,44 @@ from pymongo.errors import DuplicateKeyError
 from auth import require_mentor
 from config import settings
 from db import STUDENT_ACCOUNTS, STUDENT_MESSAGES, get_db
-from routers.student_auth import _sheet_students_rows, ALLOWED_STUDENT_BATCHES, STUDENTS_SHEET_ROW_LIMIT
+from routers.student_auth import (
+    _drift_cache,
+    _sheet_students_rows,
+    ALLOWED_STUDENT_BATCHES,
+    STUDENTS_SHEET_ID,
+    STUDENTS_SHEET_ROW_LIMIT,
+)
 
 router = APIRouter(prefix="/api/mentor-workspace", tags=["mentor-workspace"])
 PLANS = "mentor_workspace_plans"
 ANNOUNCEMENTS = "mentor_workspace_announcements"
 LOCKS = "mentor_workspace_membership_locks"
+SHEET_OPS = "mentor_workspace_sheet_ops"
 GROUPS = {"group1": "Group 1", "group2": "Group 2", "both": "Both"}
+_NON_ENROLLMENT_BATCHES = {"workbook review", "all", "all batches", "unassigned", "fixture"}
+
+
+def _col_letter(index: int) -> str:
+    out, n = "", index + 1
+    while n:
+        n, rem = divmod(n - 1, 26)
+        out = chr(65 + rem) + out
+    return out
+
+
+def _has_direct_sheets_credentials() -> bool:
+    return bool(
+        (os.environ.get("NOTES_GOOGLE_SA_JSON") or os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON") or "").strip()
+    )
+
+
+def _valid_destination_batches(rows: list | None = None) -> set[str]:
+    valid = set(ALLOWED_STUDENT_BATCHES)
+    for r in rows or []:
+        b = str((r or {}).get("batch") or "").strip()
+        if b and b.lower() not in _NON_ENROLLMENT_BATCHES:
+            valid.add(b)
+    return valid
 
 
 def now():
@@ -127,6 +158,17 @@ async def get_roster(_mentor=Depends(require_mentor)):
 
 
 async def membership_bridge_ready():
+    if _has_direct_sheets_credentials():
+        try:
+            from routers.notes_inbox import _google_token
+
+            if _google_token():
+                return True
+        except Exception as exc:
+            raise HTTPException(
+                503,
+                "Google Sheets membership bridge credentials failed verification. No transfer write attempted.",
+            ) from exc
     url = str(getattr(settings, "student_admin_script_url", "") or "").strip()
     key = str(getattr(settings, "student_import_key", "") or "").strip()
     if not url or not key:
@@ -157,7 +199,7 @@ async def review(body: ReviewBody, mentor=Depends(require_mentor)):
     if body.kind == "transfer":
         if not body.studentIds or body.scopes or len(chosen) > 30 or not body.destination:
             raise HTTPException(400, "Transfer requires 1–30 explicit students and a destination.")
-        if body.destination.batch not in ALLOWED_STUDENT_BATCHES:
+        if body.destination.batch not in _valid_destination_batches(rows):
             raise HTTPException(400, "Destination batch must match enrollment labels.")
         if all(r["batch"] == body.destination.batch and r["groupKey"] == body.destination.group for r in chosen):
             raise HTTPException(400, "Destination is unchanged.")
@@ -198,7 +240,226 @@ _PRE_WRITE_REJECTION_CODES = {
 }
 
 
+def _locate_sheet_student_row(raw: list, sid: str) -> tuple[int, int, int, int, str, str]:
+    """Return (row_num_1based, id_col, batch_col, group_col, prev_batch, prev_group)."""
+    if not raw or len(raw) >= STUDENTS_SHEET_ROW_LIMIT:
+        raise _PreWriteSheetRejection(
+            "missing_students_tab",
+            "Students sheet empty or row limit reached before write. Nothing changed; lock released.",
+        )
+    header = [str(x or "").strip().lower() for x in raw[0]]
+
+    def find_col(*names: str) -> int:
+        for n in names:
+            if n in header:
+                return header.index(n)
+        return -1
+
+    id_col = find_col("student id", "studentid", "id")
+    batch_col = find_col("batch")
+    group_col = find_col("group", "groups")
+    if id_col < 0 or batch_col < 0 or group_col < 0:
+        raise _PreWriteSheetRejection(
+            "schema_mismatch",
+            "Students sheet header missing required membership column. Nothing changed; lock released.",
+        )
+
+    def cell(row: list, idx: int) -> str:
+        return str(row[idx] or "").strip() if idx < len(row) else ""
+
+    matches = [
+        (row_num, row)
+        for row_num, row in enumerate(raw[1:], start=2)
+        if cell(row, id_col).upper() == sid
+    ]
+    if len(matches) != 1:
+        raise _PreWriteSheetRejection(
+            "missing_or_duplicate_id",
+            f"Expected 1 row for {sid} in Students sheet, found {len(matches)}. Nothing changed; lock released.",
+        )
+    row_num, matched_row = matches[0]
+    return (
+        row_num,
+        id_col,
+        batch_col,
+        group_col,
+        cell(matched_row, batch_col),
+        cell(matched_row, group_col),
+    )
+
+
+async def _direct_sheet_membership_transfer(sid: str, old: dict, destination: dict, operation_id: str) -> dict:
+    """Authoritative Google Sheets API v4 Compare-And-Swap membership update.
+
+    Reads the live Students tab, verifies the unique row for `sid` still matches
+    `(expectedBatch, expectedGroup)`, records an idempotent operation marker in
+    Mongo, writes ONLY the Batch and Group cells on that row, and verifies the
+    written values via immediate readback. Avoids any dependency on stale
+    Apps Script `allowedBatches` lists while preserving every safety invariant.
+    """
+    sid_norm = str(sid or "").strip().upper()
+    target_batch = str((destination or {}).get("batch") or "").strip()
+    dest_group_key = str((destination or {}).get("group") or "").strip()
+    target_group = GROUPS.get(dest_group_key, "")
+    expected_batch = str((old or {}).get("batch") or "").strip()
+    expected_group = str((old or {}).get("group") or "").strip()
+    op = str(operation_id or "").strip()
+
+    if (
+        not re.fullmatch(r"UMP\d{4,}", sid_norm)
+        or sid_norm == "UMP0000"
+        or not target_batch
+        or target_batch.lower() in _NON_ENROLLMENT_BATCHES
+        or not target_group
+        or not re.fullmatch(r"[a-zA-Z0-9:-]{10,100}", op)
+    ):
+        raise _PreWriteSheetRejection(
+            "invalid_request",
+            "Invalid transfer request parameters before write. Nothing changed; lock released.",
+        )
+    if not expected_batch or not expected_group:
+        raise _PreWriteSheetRejection(
+            "expected_membership_required",
+            "Expected current membership is required before write. Nothing changed; lock released.",
+        )
+
+    db = get_db()
+    signature = [sid_norm, expected_batch, group_key(expected_group), target_batch, dest_group_key]
+    saved = await db[SHEET_OPS].find_one({"_id": op})
+    if saved:
+        if saved.get("signature") != signature:
+            raise _PreWriteSheetRejection(
+                "operation_conflict",
+                "Operation ID already bound to different transfer parameters. Nothing changed; lock released.",
+            )
+        if saved.get("state") == "completed" and isinstance(saved.get("result"), dict):
+            return saved["result"]
+        if saved.get("state") == "closed":
+            raise _PreWriteSheetRejection(
+                "operation_conflict",
+                "Operation was fenced before write. Nothing changed; lock released.",
+            )
+        raise HTTPException(
+            503,
+            "Protected Sheet membership write uncertain. Reconcile membership before a new transfer.",
+        )
+
+    try:
+        from routers.notes_inbox import _google_token
+
+        token = _google_token()
+    except Exception as exc:
+        raise _PreWriteSheetRejection(
+            "bridge_auth_failed",
+            "Google Sheets service credentials unavailable before write. Nothing changed; lock released.",
+        ) from exc
+
+    try:
+        raw = await _sheet_students_rows()
+    except Exception as exc:
+        raise _PreWriteSheetRejection(
+            "sheet_read_failed",
+            "Students sheet could not be read before write. Nothing changed; lock released.",
+        ) from exc
+
+    if target_batch not in _valid_destination_batches(
+        [{"batch": str(r[header_idx] or "").strip()} for r in raw[1:] for header_idx in [next((i for i, h in enumerate(raw[0]) if str(h or "").strip().lower() == "batch"), -1)] if header_idx >= 0 and header_idx < len(r)]
+    ):
+        raise _PreWriteSheetRejection(
+            "invalid_request",
+            "Destination batch is not in allowed enrollment batches. Nothing changed; lock released.",
+        )
+
+    row_num, id_col, batch_col, group_col, prev_batch, prev_group = _locate_sheet_student_row(raw, sid_norm)
+    if prev_batch != expected_batch or group_key(prev_group) != group_key(expected_group):
+        raise _PreWriteSheetRejection(
+            "membership_conflict",
+            "Student's Sheet batch/group changed before write. Refresh and review again; lock released.",
+        )
+
+    await db[SHEET_OPS].insert_one({"_id": op, "signature": signature, "state": "running", "at": now()})
+
+    id_cell = f"Students!{_col_letter(id_col)}{row_num}"
+    batch_cell = f"Students!{_col_letter(batch_col)}{row_num}"
+    group_cell = f"Students!{_col_letter(group_col)}{row_num}"
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    write_url = f"https://sheets.googleapis.com/v4/spreadsheets/{STUDENTS_SHEET_ID}/values:batchUpdate"
+    read_url = f"https://sheets.googleapis.com/v4/spreadsheets/{STUDENTS_SHEET_ID}/values:batchGet"
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
+            write_res = await client.post(
+                write_url,
+                headers=headers,
+                json={
+                    "valueInputOption": "RAW",
+                    "data": [
+                        {"range": batch_cell, "values": [[target_batch]]},
+                        {"range": group_cell, "values": [[target_group]]},
+                    ],
+                },
+            )
+            if write_res.status_code in {400, 401, 403, 404}:
+                await db[SHEET_OPS].delete_one({"_id": op, "state": "running"})
+                raise _PreWriteSheetRejection(
+                    f"http_{write_res.status_code}",
+                    f"Google Sheets rejected write before applying (HTTP {write_res.status_code}). Nothing changed; lock released.",
+                )
+            write_res.raise_for_status()
+            read_res = await client.get(
+                read_url,
+                headers={"Authorization": f"Bearer {token}"},
+                params=[
+                    ("ranges", id_cell),
+                    ("ranges", batch_cell),
+                    ("ranges", group_cell),
+                    ("valueRenderOption", "FORMATTED_VALUE"),
+                ],
+            )
+            read_res.raise_for_status()
+            vrs = read_res.json().get("valueRanges") or []
+    except _PreWriteSheetRejection:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            502,
+            "Sheet outcome is unknown; do not retry. Reconcile membership before a new transfer.",
+        ) from exc
+
+    def _vr_val(idx: int) -> str:
+        if idx >= len(vrs):
+            return ""
+        vals = vrs[idx].get("values") or []
+        return str(vals[0][0] or "").strip() if vals and vals[0] else ""
+
+    if (
+        _vr_val(0).upper() != sid_norm
+        or _vr_val(1) != target_batch
+        or group_key(_vr_val(2)) != dest_group_key
+    ):
+        raise HTTPException(502, "Sheet readback mismatch; manual reconciliation required.")
+
+    result = {
+        "success": True,
+        "studentId": sid_norm,
+        "previousBatch": prev_batch,
+        "previousGroup": prev_group,
+        "batch": target_batch,
+        "group": target_group,
+    }
+    await db[SHEET_OPS].update_one(
+        {"_id": op},
+        {"$set": {"state": "completed", "result": result, "completedAt": now()}},
+    )
+    _drift_cache["at"] = None
+    _drift_cache["payload"] = None
+    return result
+
+
 async def sheet_membership(sid, old, destination, operation_id):
+    if _has_direct_sheets_credentials():
+        return await _direct_sheet_membership_transfer(sid, old, destination, operation_id)
+
     url = str(getattr(settings, "student_admin_script_url", "") or "").strip()
     key = str(getattr(settings, "student_import_key", "") or "").strip()
     if not url or not key:
@@ -402,7 +663,65 @@ async def pin_announcement(announcement_id: str, _mentor=Depends(require_mentor)
     return {"ok":True, "id":announcement_id, "pinned":not bool(doc.get("pinned"))}
 
 
+async def _direct_sheet_membership_fence(plan: dict, row: dict) -> dict:
+    sid = str(row["id"]).strip().upper()
+    op = f"{plan['_id']}:{sid}"
+    dest = plan["body"]["destination"]
+    signature = [sid, str(row.get("batch") or "").strip(), group_key(row.get("group")), str(dest["batch"]).strip(), str(dest["group"]).strip()]
+
+    db = get_db()
+    saved = await db[SHEET_OPS].find_one({"_id": op})
+    if saved and saved.get("signature") != signature:
+        raise HTTPException(503, "Operation conflict while fencing Sheet operation; locks retained.")
+    if not saved:
+        await db[SHEET_OPS].insert_one({"_id": op, "signature": signature, "state": "closed", "closedAt": now()})
+    elif saved.get("state") != "completed":
+        await db[SHEET_OPS].update_one({"_id": op}, {"$set": {"state": "closed", "closedAt": now()}})
+
+    # Best-effort fence any pre-upgrade Apps Script receipt if configured.
+    key = str(getattr(settings, "student_import_key", "") or "").strip()
+    url = str(getattr(settings, "student_admin_script_url", "") or "").strip()
+    if key and url:
+        payload = {
+            "adminKey": key,
+            "studentId": sid,
+            "operationId": op,
+            "expectedBatch": row["batch"],
+            "expectedGroup": row["group"],
+            "batch": dest["batch"],
+            "group": GROUPS[dest["group"]],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+                reply = await client.post(url, json={"action": "mentorMembershipFence", "payload": payload})
+                if reply.status_code < 400:
+                    r_json = reply.json().get("result", {})
+                    if r_json.get("code") in {"busy", "operation_conflict"}:
+                        raise HTTPException(503, "Apps Script lock busy during fence; locks retained.")
+        except HTTPException:
+            raise
+        except Exception:
+            pass
+
+    try:
+        raw = await _sheet_students_rows()
+        _, _, _, _, current_batch, current_group = _locate_sheet_student_row(raw, sid)
+    except Exception as exc:
+        raise HTTPException(503, "Could not verify authoritative Students sheet during fence; locks retained.") from exc
+
+    return {
+        "success": True,
+        "operationClosed": True,
+        "studentId": sid,
+        "batch": current_batch,
+        "group": current_group,
+    }
+
+
 async def fence_membership(plan, row):
+    if _has_direct_sheets_credentials():
+        return await _direct_sheet_membership_fence(plan, row)
+
     key = str(getattr(settings, "student_import_key", "") or "").strip()
     url = str(getattr(settings, "student_admin_script_url", "") or "").strip()
     if not key or not url:
