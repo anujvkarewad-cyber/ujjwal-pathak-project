@@ -431,3 +431,185 @@ def test_explicit_resolve_syncs_mongo_when_sheet_completed_before_timeout(client
     acc = run(get_db()[STUDENT_ACCOUNTS].find_one({'studentId':'UMP0001'}))
     assert acc['batch'] == B2 and acc['group'] == 'Both' and acc['passwordHash'] == 'DO-NOT-TOUCH'
 
+
+def _install_fake_google_sheets(monkeypatch, sheet_rows):
+    """Wire fake Google OAuth token + in-memory Google Sheets v4 values:batchUpdate/batchGet."""
+    import re as _re
+    import httpx
+    from routers import notes_inbox
+
+    monkeypatch.setenv('MENTOR_WORKSPACE_TRANSFERS_ENABLED', '1')
+    monkeypatch.setenv('NOTES_GOOGLE_SA_JSON', '{"client_email":"sa@test.local","private_key":"k"}')
+    monkeypatch.setattr(notes_inbox, '_google_token', lambda: 'fake-oauth-token')
+
+    async def fake_sheet_rows():
+        return [list(r) for r in sheet_rows]
+
+    monkeypatch.setattr(ws, '_sheet_students_rows', fake_sheet_rows)
+    writes = []
+
+    def _parse_a1(rng):
+        m = _re.match(r'^Students!([A-Z]+)(\d+)$', rng)
+        assert m, f'Unexpected range: {rng}'
+        col_str, row_s = m.group(1), int(m.group(2))
+        col = 0
+        for ch in col_str:
+            col = col * 26 + (ord(ch) - 64)
+        return row_s - 1, col - 1
+
+    class FakeResponse:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f'HTTP {self.status_code}')
+
+        def json(self):
+            return self._payload
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, headers=None, json=None):
+            assert url.endswith('/values:batchUpdate'), f'Unexpected POST URL: {url}'
+            assert json['valueInputOption'] == 'RAW'
+            writes.append(json['data'])
+            for item in json['data']:
+                r_idx, c_idx = _parse_a1(item['range'])
+                sheet_rows[r_idx][c_idx] = item['values'][0][0]
+            return FakeResponse(200, {'totalUpdatedCells': len(json['data'])})
+
+        async def get(self, url, headers=None, params=None):
+            assert url.endswith('/values:batchGet'), f'Unexpected GET URL: {url}'
+            ranges = [v for k, v in (params or []) if k == 'ranges']
+            vrs = []
+            for rng in ranges:
+                r_idx, c_idx = _parse_a1(rng)
+                vrs.append({'range': rng, 'values': [[sheet_rows[r_idx][c_idx]]]})
+            return FakeResponse(200, {'valueRanges': vrs})
+
+    monkeypatch.setattr(httpx, 'AsyncClient', FakeAsyncClient)
+    return writes
+
+
+def test_direct_sheets_cas_transfer_supports_ump9986_super_30_and_ump9999(client, mentor_headers, monkeypatch):
+    sheet_rows = [
+        ['Student ID', 'Student Name', 'Email', 'CA Level', 'Group', 'Attempt', 'Batch', 'Passwords', 'Password Changed'],
+        ['UMP9986', 'Neha Sharma', 'neha@example.com', 'CA Inter', 'Both', 'May 2027', 'After Result Batch 2', 'keep-secret-1', 'TRUE'],
+        ['UMP9999', 'Aarav Patel', 'aarav@example.com', 'CA Inter', 'Group 1', 'May 2027', 'After Result Batch 1', 'keep-secret-2', 'FALSE'],
+    ]
+    writes = _install_fake_google_sheets(monkeypatch, sheet_rows)
+    run(get_db()[STUDENT_ACCOUNTS].insert_many([
+        {'studentId': 'UMP9986', 'batch': 'After Result Batch 2', 'group': 'Both', 'passwordHash': 'HASH-9986', 'hours': 42.5},
+        {'studentId': 'UMP9999', 'batch': 'After Result Batch 1', 'group': 'Group 1', 'passwordHash': 'HASH-9999', 'hours': 18.0},
+    ]))
+
+    r1 = review(client, mentor_headers, kind='transfer', studentIds=['UMP9986'], destination={'batch': 'Super 30', 'group': 'group1'})
+    assert r1.status_code == 200, r1.text
+    c1 = commit(client, mentor_headers, r1.json()['planId'])
+    assert c1.status_code == 200, c1.text
+    body1 = c1.json()
+    assert body1['state'] == 'completed'
+    assert body1['hasActiveLocks'] is False
+    assert body1['outcomes'] == [{'studentId': 'UMP9986', 'state': 'completed'}]
+
+    # Verify ONLY Batch (G2) and Group (E2) were written and other columns untouched
+    assert writes[0] == [
+        {'range': 'Students!G2', 'values': [['Super 30']]},
+        {'range': 'Students!E2', 'values': [['Group 1']]},
+    ]
+    assert sheet_rows[1] == ['UMP9986', 'Neha Sharma', 'neha@example.com', 'CA Inter', 'Group 1', 'May 2027', 'Super 30', 'keep-secret-1', 'TRUE']
+    acc1 = run(get_db()[STUDENT_ACCOUNTS].find_one({'studentId': 'UMP9986'}))
+    assert acc1['batch'] == 'Super 30' and acc1['group'] == 'Group 1' and acc1['passwordHash'] == 'HASH-9986'
+
+    # Also verify UMP9999 -> Last 25 days planner batch succeeds cleanly
+    r2 = review(client, mentor_headers, kind='transfer', studentIds=['UMP9999'], destination={'batch': 'Last 25 days planner batch', 'group': 'both'})
+    assert r2.status_code == 200, r2.text
+    c2 = commit(client, mentor_headers, r2.json()['planId']).json()
+    assert c2['state'] == 'completed' and c2['hasActiveLocks'] is False
+    assert sheet_rows[2][6] == 'Last 25 days planner batch' and sheet_rows[2][4] == 'Both'
+    assert sheet_rows[2][7] == 'keep-secret-2'
+
+    # Idempotent replay of completed operationId does not write a second time
+    op_id = f"{r1.json()['planId']}:UMP9986"
+    replay = run(ws._direct_sheet_membership_transfer(
+        'UMP9986',
+        {'batch': 'After Result Batch 2', 'group': 'Both'},
+        {'batch': 'Super 30', 'group': 'group1'},
+        op_id,
+    ))
+    assert replay['batch'] == 'Super 30' and replay['group'] == 'Group 1'
+    assert len(writes) == 2
+
+
+def test_direct_sheets_cas_conflict_releases_lock_without_writing(client, mentor_headers, monkeypatch):
+    sheet_rows = [
+        ['Student ID', 'Student Name', 'Email', 'CA Level', 'Group', 'Attempt', 'Batch', 'Passwords', 'Password Changed'],
+        ['UMP9986', 'Neha Sharma', 'neha@example.com', 'CA Inter', 'Both', 'May 2027', 'After Result Batch 2', 'keep-secret-1', 'TRUE'],
+    ]
+    writes = _install_fake_google_sheets(monkeypatch, sheet_rows)
+    run(get_db()[STUDENT_ACCOUNTS].insert_one(
+        {'studentId': 'UMP9986', 'batch': 'After Result Batch 2', 'group': 'Both', 'passwordHash': 'HASH-9986'}
+    ))
+    plan_id = review(
+        client, mentor_headers, kind='transfer', studentIds=['UMP9986'], destination={'batch': 'After Result Batch 1 With Classes', 'group': 'both'}
+    ).json()['planId']
+
+    # Simulate concurrent Sheet edit occurring right after commit() pre-flight roster() read,
+    # before _direct_sheet_membership_transfer() reads the Sheet row for CAS verification.
+    calls = {'n': 0}
+
+    async def racing_sheet_rows():
+        calls['n'] += 1
+        if calls['n'] >= 2:
+            sheet_rows[1][6] = 'Before Result Batch 2'
+        return [list(r) for r in sheet_rows]
+
+    monkeypatch.setattr(ws, '_sheet_students_rows', racing_sheet_rows)
+    res = commit(client, mentor_headers, plan_id).json()
+    assert res['state'] == 'partial'
+    assert res['hasActiveLocks'] is False
+    assert res['outcomes'][0]['state'] == 'conflict'
+    assert writes == []
+    assert run(get_db()[ws.LOCKS].count_documents({})) == 0
+
+
+def test_direct_sheets_fence_supports_reconcile_and_resolve(client, mentor_headers, monkeypatch):
+    sheet_rows = [
+        ['Student ID', 'Student Name', 'Email', 'CA Level', 'Group', 'Attempt', 'Batch', 'Passwords', 'Password Changed'],
+        ['UMP9986', 'Neha Sharma', 'neha@example.com', 'CA Inter', 'Both', 'May 2027', 'After Result Batch 2', 'keep-secret-1', 'TRUE'],
+    ]
+    _install_fake_google_sheets(monkeypatch, sheet_rows)
+    monkeypatch.setattr(ws.settings, 'student_admin_script_url', '')
+    run(get_db()[STUDENT_ACCOUNTS].insert_one(
+        {'studentId': 'UMP9986', 'batch': 'After Result Batch 2', 'group': 'Both', 'passwordHash': 'HASH-9986'}
+    ))
+    plan_id = review(
+        client, mentor_headers, kind='transfer', studentIds=['UMP9986'], destination={'batch': 'Super 30', 'group': 'both'}
+    ).json()['planId']
+
+    # Simulate interrupted Sheet write that succeeded on Sheet before network drop
+    async def interrupted_write(*args):
+        sheet_rows[1][6] = 'Super 30'
+        raise HTTPException(502, 'Interrupted after Sheet write')
+
+    monkeypatch.setattr(ws, '_direct_sheet_membership_transfer', interrupted_write)
+    c = commit(client, mentor_headers, plan_id).json()
+    assert c['hasActiveLocks'] is True
+
+    resolved = client.post(f'/api/mentor-workspace/plans/{plan_id}/resolve', headers=mentor_headers, json={'confirm': 'RESOLVE'}).json()
+    assert resolved['state'] == 'completed' and resolved['hasActiveLocks'] is False
+    assert run(get_db()[ws.LOCKS].count_documents({})) == 0
+    acc = run(get_db()[STUDENT_ACCOUNTS].find_one({'studentId': 'UMP9986'}))
+    assert acc['batch'] == 'Super 30' and acc['group'] == 'Both'
+
+
