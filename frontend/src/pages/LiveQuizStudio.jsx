@@ -23,6 +23,7 @@ import {
   getMentorLiveQuiz,
   getMentorLiveQuizResults,
   listMentorLiveQuizzes,
+  parseLiveQuizAnswerPdf,
   parseLiveQuizPdf,
   patchMentorLiveQuiz,
   publishMentorLiveQuiz,
@@ -133,9 +134,14 @@ export default function LiveQuizStudio() {
   const [visibility, setVisibility] = useState('follow_global');
   const [defaultMarks, setDefaultMarks] = useState(1);
   const [sourceFileName, setSourceFileName] = useState('');
+  const [answerFileName, setAnswerFileName] = useState('');
+  const [pendingAnswerFile, setPendingAnswerFile] = useState(null);
   const [rawPasteText, setRawPasteText] = useState('');
+  const [rawAnswerPasteText, setRawAnswerPasteText] = useState('');
   const [showPasteBox, setShowPasteBox] = useState(false);
+  const [showAnswerPasteBox, setShowAnswerPasteBox] = useState(false);
   const [parsingPdf, setParsingPdf] = useState(false);
+  const [parsingAnswerPdf, setParsingAnswerPdf] = useState(false);
   const [parseReport, setParseReport] = useState(null);
   const [questions, setQuestions] = useState([]);
   const [savingQuiz, setSavingQuiz] = useState(false);
@@ -192,7 +198,10 @@ export default function LiveQuizStudio() {
     setMaxParticipants(settings.defaultMaxParticipants || 300);
     setVisibility('follow_global');
     setSourceFileName('');
+    setAnswerFileName('');
+    setPendingAnswerFile(null);
     setRawPasteText('');
+    setRawAnswerPasteText('');
     setParseReport(null);
     setQuestions([]);
   }, [initialGroupParam, settings.defaultMaxParticipants]);
@@ -204,27 +213,51 @@ export default function LiveQuizStudio() {
     setParsingPdf(true);
     setNotice(null);
     try {
-      const res = await parseLiveQuizPdf(file, { defaultMarks });
+      const queuedAnswer = pendingAnswerFile;
+      const res = await parseLiveQuizPdf(file, {
+        defaultMarks,
+        answerFile: queuedAnswer || null,
+      });
       setSourceFileName(file.name);
+      if (queuedAnswer) {
+        setAnswerFileName(queuedAnswer.name);
+        setPendingAnswerFile(null);
+      }
       if (!title.trim()) {
         const cleanName = file.name.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim();
         setTitle(cleanName || `Daily MCQ Live Quiz — ${new Date().toLocaleDateString('en-IN')}`);
       }
       const extracted = Array.isArray(res?.questions) ? res.questions : [];
+      const missingCnt = res?.missingAnswerCount ?? extracted.filter((q) => !q.correctOptionId).length;
       setQuestions(extracted);
       setParseReport({
         fileName: file.name,
+        answerFileName: queuedAnswer ? queuedAnswer.name : answerFileName,
         pageCount: res?.pageCount || 1,
+        answerPageCount: res?.answerPageCount || 0,
         questionCount: extracted.length,
-        missingCount: res?.missingAnswerCount ?? 0,
+        matchedAnswerCount: res?.matchedAnswerCount || (extracted.length - missingCnt),
+        missingCount: missingCnt,
         warnings: res?.warnings || [],
         method: res?.extractionMethod || 'deterministic',
       });
       if (extracted.length > 0) {
-        showCalmNotice(
-          'success',
-          `Extracted ${extracted.length} MCQ(s) from "${file.name}". Review questions & answers below before publishing.`
-        );
+        if (missingCnt === extracted.length && !queuedAnswer) {
+          showCalmNotice(
+            'success',
+            `Extracted ${extracted.length} MCQ(s) from "${file.name}". Now upload your separate Answer Key / Solutions PDF in Step 1B!`
+          );
+        } else if (missingCnt === 0) {
+          showCalmNotice(
+            'success',
+            `Extracted ${extracted.length} MCQ(s) with all Answer Keys matched! Review below before publishing.`
+          );
+        } else {
+          showCalmNotice(
+            'success',
+            `Extracted ${extracted.length} MCQ(s) (${extracted.length - missingCnt} answers matched, ${missingCnt} remaining — upload Answer PDF in Step 1B or click A/B/C/D below).`
+          );
+        }
       } else {
         showCalmNotice(
           'warning',
@@ -232,9 +265,107 @@ export default function LiveQuizStudio() {
         );
       }
     } catch (err) {
-      showCalmNotice('error', err.message || 'Could not parse PDF.');
+      showCalmNotice('error', err.message || 'Could not parse Questions PDF.');
     } finally {
       setParsingPdf(false);
+    }
+  };
+
+  const handleAnswerPdfUpload = async (e) => {
+    const ansFile = e.target.files?.[0];
+    e.target.value = '';
+    if (!ansFile) return;
+
+    // If Mentor selected Answer PDF before Questions PDF, queue it and auto-pair when Questions PDF is chosen!
+    if (questions.length === 0) {
+      setPendingAnswerFile(ansFile);
+      setAnswerFileName(ansFile.name);
+      showCalmNotice(
+        'success',
+        `Answer Key PDF "${ansFile.name}" ready! Now upload your Questions PDF in Step 1A to extract & match automatically.`
+      );
+      return;
+    }
+
+    setParsingAnswerPdf(true);
+    setNotice(null);
+    try {
+      const res = await parseLiveQuizAnswerPdf(ansFile, { questions });
+      setAnswerFileName(ansFile.name);
+      setPendingAnswerFile(null);
+      const updated = Array.isArray(res?.questions) ? res.questions : questions;
+      const matchedCnt = res?.matchedAnswerCount ?? 0;
+      const missingCnt = res?.missingAnswerCount ?? updated.filter((q) => !q.correctOptionId).length;
+      setQuestions(updated);
+      setParseReport((prev) => ({
+        ...(prev || { fileName: sourceFileName || 'Questions', pageCount: 1 }),
+        answerFileName: ansFile.name,
+        answerPageCount: res?.answerPageCount || 1,
+        questionCount: updated.length,
+        matchedAnswerCount: matchedCnt,
+        missingCount: missingCnt,
+        warnings: res?.warnings || [],
+        method: res?.extractionMethod || 'deterministic',
+      }));
+      if (matchedCnt > 0 && missingCnt === 0) {
+        showCalmNotice(
+          'success',
+          `Matched all ${matchedCnt}/${updated.length} Answer Keys & Solutions from "${ansFile.name}"!`
+        );
+      } else if (matchedCnt > 0) {
+        showCalmNotice(
+          'success',
+          `Matched ${matchedCnt}/${updated.length} Answer Keys from "${ansFile.name}". Please select A/B/C/D for the remaining ${missingCnt} question(s) below.`
+        );
+      } else {
+        showCalmNotice(
+          'warning',
+          res?.warnings?.[0] || `Could not auto-match answers from "${ansFile.name}". You can paste Answer Key text or click A/B/C/D below.`
+        );
+      }
+    } catch (err) {
+      showCalmNotice('error', err.message || 'Could not parse Answer Key PDF.');
+    } finally {
+      setParsingAnswerPdf(false);
+    }
+  };
+
+  const handleParseAnswerText = async () => {
+    if (!rawAnswerPasteText.trim()) return;
+    if (questions.length === 0) {
+      showCalmNotice('warning', 'Please upload your Questions PDF (or paste questions) in Step 1A first.');
+      return;
+    }
+    setParsingAnswerPdf(true);
+    setNotice(null);
+    try {
+      const res = await parseLiveQuizAnswerPdf(null, {
+        questions,
+        rawText: rawAnswerPasteText,
+      });
+      const updated = Array.isArray(res?.questions) ? res.questions : questions;
+      const matchedCnt = res?.matchedAnswerCount ?? 0;
+      const missingCnt = res?.missingAnswerCount ?? updated.filter((q) => !q.correctOptionId).length;
+      setQuestions(updated);
+      setAnswerFileName('Pasted Answer Key');
+      setParseReport((prev) => ({
+        ...(prev || { fileName: sourceFileName || 'Questions', pageCount: 1 }),
+        answerFileName: 'Pasted Answer Key',
+        answerPageCount: 1,
+        questionCount: updated.length,
+        matchedAnswerCount: matchedCnt,
+        missingCount: missingCnt,
+        warnings: res?.warnings || [],
+      }));
+      if (matchedCnt > 0) {
+        showCalmNotice('success', `Matched ${matchedCnt}/${updated.length} Answer Keys & Solutions!`);
+      } else {
+        showCalmNotice('warning', res?.warnings?.[0] || 'Could not match numbered answers from pasted text.');
+      }
+    } catch (err) {
+      showCalmNotice('error', err.message || 'Could not parse Answer Key text.');
+    } finally {
+      setParsingAnswerPdf(false);
     }
   };
 
@@ -882,15 +1013,16 @@ export default function LiveQuizStudio() {
       {/* TAB 2: UPLOAD DAILY MCQ PDF & REVIEW COMPOSER */}
       {activeTab === 'composer' && (
         <div className="space-y-6">
-          {/* Step 1: Upload Daily MCQ PDF */}
+          {/* Step 1: Upload Questions PDF + Separate Answer Key / Solutions PDF */}
           <div className="bg-white border border-slate-200 rounded-xl p-5 shadow-sm space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
               <div>
                 <h3 className="text-base font-bold text-slate-900">
-                  1. Upload Daily MCQ PDF (Questions + Answer Key)
+                  1. Upload Questions PDF & Separate Answer Key / Solutions PDF
                 </h3>
                 <p className="text-xs text-slate-600 mt-0.5">
-                  Upload a single PDF containing A/B/C/D questions and the Answer Key / Solutions. Questions, keys, and explanations are extracted automatically for your review.
+                  Upload your <strong>MCQ Questions PDF</strong> in Step 1A and your separate{' '}
+                  <strong>Answer Key / Solutions PDF</strong> in Step 1B — we automatically match every question with its correct option (A/B/C/D) & explanation. (Single combined PDFs also work!)
                 </p>
               </div>
               <div className="flex items-center gap-2 shrink-0">
@@ -906,77 +1038,195 @@ export default function LiveQuizStudio() {
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3">
-              <label
-                data-testid="upload-daily-mcq-pdf-label"
-                className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-sm font-semibold cursor-pointer transition-colors ${
-                  parsingPdf
-                    ? 'bg-slate-200 text-slate-600 cursor-wait'
-                    : 'bg-blue-700 hover:bg-blue-800 text-white'
-                }`}
-              >
-                <Upload className="w-4 h-4" />
-                {parsingPdf ? 'Extracting Questions & Answer Key…' : 'Choose Daily MCQ PDF'}
-                <input
-                  type="file"
-                  accept="application/pdf,.pdf"
-                  disabled={parsingPdf}
-                  onChange={handlePdfUpload}
-                  className="hidden"
-                />
-              </label>
+            {/* Two Side-by-Side Upload Cards: 1A Questions PDF + 1B Answer Key / Solutions PDF */}
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {/* 1A: Questions PDF */}
+              <div className="border border-blue-200 bg-blue-50/40 rounded-xl p-4 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <span className="inline-block text-[11px] font-bold uppercase tracking-wider text-blue-700 bg-blue-100 px-2 py-0.5 rounded">
+                      Step 1A · Questions PDF
+                    </span>
+                    <h4 className="text-sm font-bold text-slate-900 mt-1">
+                      MCQ Questions Paper PDF
+                    </h4>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Extracts all numbered questions & options (A/B/C/D).
+                    </p>
+                  </div>
+                  {sourceFileName && (
+                    <span className="text-[11px] font-semibold px-2 py-1 rounded bg-white border border-blue-200 text-blue-800 max-w-[160px] truncate">
+                      {sourceFileName}
+                    </span>
+                  )}
+                </div>
 
-              <button
-                type="button"
-                onClick={() => setShowPasteBox((v) => !v)}
-                className="px-3.5 py-2.5 rounded-lg text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50"
-              >
-                {showPasteBox ? 'Hide Paste Text Box' : 'Or Paste MCQ Text'}
-              </button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <label
+                    data-testid="upload-daily-mcq-pdf-label"
+                    className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs sm:text-sm font-semibold cursor-pointer transition-colors ${
+                      parsingPdf
+                        ? 'bg-slate-200 text-slate-600 cursor-wait'
+                        : 'bg-blue-700 hover:bg-blue-800 text-white'
+                    }`}
+                  >
+                    <Upload className="w-4 h-4" />
+                    {parsingPdf
+                      ? 'Extracting Questions…'
+                      : sourceFileName
+                      ? 'Replace Questions PDF'
+                      : 'Upload Questions PDF'}
+                    <input
+                      type="file"
+                      accept="application/pdf,.pdf"
+                      disabled={parsingPdf || parsingAnswerPdf}
+                      onChange={handlePdfUpload}
+                      className="hidden"
+                    />
+                  </label>
 
+                  <button
+                    type="button"
+                    onClick={() => setShowPasteBox((v) => !v)}
+                    className="px-3 py-2 rounded-lg text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50"
+                  >
+                    {showPasteBox ? 'Hide Paste Box' : 'Or Paste Questions'}
+                  </button>
+                </div>
+
+                {showPasteBox && (
+                  <div className="space-y-2 pt-1">
+                    <textarea
+                      rows={4}
+                      value={rawPasteText}
+                      onChange={(e) => setRawPasteText(e.target.value)}
+                      placeholder="Paste numbered MCQs (1. ... (A) ... (B) ... (C) ... (D) ...)"
+                      className="w-full border border-slate-300 rounded-lg p-2.5 text-xs font-mono bg-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={parsingPdf || !rawPasteText.trim()}
+                      onClick={handleParseText}
+                      className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-700 text-white disabled:opacity-50"
+                    >
+                      Extract Pasted Questions
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* 1B: Separate Answer Key / Solutions PDF */}
+              <div className="border border-blue-200 bg-slate-50 rounded-xl p-4 space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div>
+                    <span className="inline-block text-[11px] font-bold uppercase tracking-wider text-blue-700 bg-blue-100 px-2 py-0.5 rounded">
+                      Step 1B · Answer Key / Solutions PDF
+                    </span>
+                    <h4 className="text-sm font-bold text-slate-900 mt-1">
+                      Separate Answers & Explanations PDF
+                    </h4>
+                    <p className="text-xs text-slate-600 mt-0.5">
+                      Auto-matches correct options (A/B/C/D) & solutions to Q1…QN.
+                    </p>
+                  </div>
+                  {answerFileName && (
+                    <span className="text-[11px] font-semibold px-2 py-1 rounded bg-white border border-emerald-200 text-emerald-800 max-w-[160px] truncate">
+                      {answerFileName}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <label
+                    data-testid="upload-answer-key-pdf-label"
+                    className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg text-xs sm:text-sm font-semibold cursor-pointer transition-colors ${
+                      parsingAnswerPdf
+                        ? 'bg-slate-200 text-slate-600 cursor-wait'
+                        : 'bg-blue-700 hover:bg-blue-800 text-white'
+                    }`}
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    {parsingAnswerPdf
+                      ? 'Matching Answer Keys…'
+                      : answerFileName
+                      ? 'Replace Answer PDF'
+                      : 'Upload Answer / Solutions PDF'}
+                    <input
+                      type="file"
+                      accept="application/pdf,.pdf"
+                      disabled={parsingPdf || parsingAnswerPdf}
+                      onChange={handleAnswerPdfUpload}
+                      className="hidden"
+                    />
+                  </label>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowAnswerPasteBox((v) => !v)}
+                    className="px-3 py-2 rounded-lg text-xs font-semibold bg-white border border-slate-200 text-slate-700 hover:bg-slate-50"
+                  >
+                    {showAnswerPasteBox ? 'Hide Answer Box' : 'Or Paste Answers'}
+                  </button>
+                </div>
+
+                {showAnswerPasteBox && (
+                  <div className="space-y-2 pt-1">
+                    <textarea
+                      rows={4}
+                      value={rawAnswerPasteText}
+                      onChange={(e) => setRawAnswerPasteText(e.target.value)}
+                      placeholder="Paste Answer Key / Solutions (e.g. 1. (B) - Explanation..., 2. (C) ...)"
+                      className="w-full border border-slate-300 rounded-lg p-2.5 text-xs font-mono bg-white"
+                    />
+                    <button
+                      type="button"
+                      disabled={parsingAnswerPdf || !rawAnswerPasteText.trim()}
+                      onClick={handleParseAnswerText}
+                      className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-blue-700 text-white disabled:opacity-50"
+                    >
+                      Match Pasted Answers
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <button
                 type="button"
                 onClick={addManualQuestion}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg text-xs font-semibold bg-blue-50 border border-blue-200 text-blue-700 hover:bg-blue-100"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-blue-50 border border-blue-200 text-blue-700 hover:bg-blue-100"
               >
                 <Plus className="w-3.5 h-3.5" />
                 Add Question Manually
               </button>
-            </div>
 
-            {showPasteBox && (
-              <div className="space-y-2 pt-2">
-                <textarea
-                  rows={5}
-                  value={rawPasteText}
-                  onChange={(e) => setRawPasteText(e.target.value)}
-                  placeholder="Paste numbered MCQs (1. ... (A) ... (B) ... (C) ... (D) ...) followed by ANSWER KEY (1. B, 2. C ...)"
-                  className="w-full border border-slate-300 rounded-lg p-3 text-xs font-mono"
-                />
-                <button
-                  type="button"
-                  disabled={parsingPdf || !rawPasteText.trim()}
-                  onClick={handleParseText}
-                  className="px-4 py-2 rounded-lg text-xs font-semibold bg-blue-700 text-white disabled:opacity-50"
-                >
-                  Extract from Pasted Text
-                </button>
-              </div>
-            )}
+              {pendingAnswerFile && questions.length === 0 && (
+                <span className="text-xs font-semibold text-blue-700">
+                  Answer Key PDF "{pendingAnswerFile.name}" queued — upload Questions PDF in Step 1A to match!
+                </span>
+              )}
+            </div>
 
             {parseReport && (
               <div className="bg-slate-50 border border-slate-200 rounded-lg p-3.5 text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <span className="font-bold text-slate-900">{parseReport.fileName}</span> ·{' '}
-                  {parseReport.pageCount} page(s) · Extracted{' '}
-                  <span className="font-bold text-blue-700">{parseReport.questionCount} MCQs</span>
-                  {parseReport.missingCount > 0 ? (
+                  <span className="font-bold text-slate-900">{parseReport.fileName}</span> ({parseReport.pageCount} page
+                  {parseReport.pageCount === 1 ? '' : 's'})
+                  {parseReport.answerFileName ? (
+                    <>
+                      {' '}
+                      + <span className="font-bold text-slate-900">{parseReport.answerFileName}</span>
+                    </>
+                  ) : null}{' '}
+                  · Extracted <span className="font-bold text-blue-700">{parseReport.questionCount} MCQs</span>
+                  {missingKeyCount > 0 ? (
                     <span className="text-amber-700 font-semibold">
                       {' '}
-                      · {parseReport.missingCount} question(s) need answer key selection below
+                      · {missingKeyCount} question(s) waiting for Answer Key (upload Answer PDF in Step 1B or click A/B/C/D below)
                     </span>
                   ) : (
-                    <span className="text-emerald-700 font-semibold"> · All answer keys matched</span>
+                    <span className="text-emerald-700 font-semibold"> · All {questions.length} Answer Keys matched!</span>
                   )}
                 </div>
               </div>

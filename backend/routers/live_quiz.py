@@ -22,6 +22,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import logging
 import os
 import secrets
@@ -45,7 +46,11 @@ from db import (
     STUDENT_MCQ_ATTEMPTS,
     get_db,
 )
-from live_quiz_pdf import VALID_LETTERS, extract_daily_mcqs
+from live_quiz_pdf import (
+    VALID_LETTERS,
+    apply_answer_key_pdf_to_questions,
+    extract_daily_mcqs,
+)
 import push as push_service
 
 logger = logging.getLogger(__name__)
@@ -321,7 +326,18 @@ class ParsePdfJsonBody(BaseModel):
     fileName: str = Field(default="daily-mcq.pdf", max_length=240)
     pdfBase64: Optional[str] = None
     rawText: Optional[str] = Field(default=None, max_length=200_000)
+    answerFileName: str = Field(default="", max_length=240)
+    answerPdfBase64: Optional[str] = None
+    answerRawText: Optional[str] = Field(default=None, max_length=200_000)
     defaultMarks: int = Field(default=1, ge=1, le=20)
+
+
+class ParseAnswerPdfJsonBody(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    fileName: str = Field(default="answer-key.pdf", max_length=240)
+    pdfBase64: Optional[str] = None
+    rawText: Optional[str] = Field(default=None, max_length=200_000)
+    questions: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
 
 
 class CreateLiveQuizBody(BaseModel):
@@ -526,12 +542,17 @@ async def _sorted_submitted_rows(
 # ══════════════════════════════════════════════════════════════════════════════
 @router.get("/pdf-health")
 async def live_quiz_pdf_health():
-    """Verify PyMuPDF + pypdf are installed and extract a real MCQ PDF in-memory."""
-    from live_quiz_pdf import extract_pdf_pages_text, parse_mcqs_from_text
+    """Verify PyMuPDF + pypdf are installed and extract both 1-PDF and 2-PDF (Questions + separate Answer PDF) in-memory."""
+    from live_quiz_pdf import (
+        extract_pdf_pages_text,
+        parse_answer_key_from_text,
+        parse_mcqs_from_text,
+    )
 
     has_pymupdf = False
     has_pypdf = False
     extracted_count = 0
+    separate_pdf_ok = False
     try:
         import pymupdf
         import pypdf  # noqa: F401
@@ -548,20 +569,44 @@ async def live_quiz_pdf_health():
         pages, _ = extract_pdf_pages_text(sample_bytes)
         parsed = parse_mcqs_from_text("\n".join(pages))
         extracted_count = len(parsed) if parsed and parsed[0].get("correctOptionId") == "B" else 0
+
+        # Separate Questions PDF + Separate Answer Key PDF self-test
+        with pymupdf.open() as q_doc:
+            qp = q_doc.new_page()
+            qp.insert_text(
+                (50, 72),
+                "1. Fraud standard is:\n(A) SA 200\n(B) SA 230\n(C) SA 240\n(D) SA 315",
+            )
+            q_bytes = q_doc.tobytes()
+        with pymupdf.open() as a_doc:
+            ap = a_doc.new_page()
+            ap.insert_text((50, 72), "1. (C) - SA 240 deals with fraud.")
+            a_bytes = a_doc.tobytes()
+        q_pages, _ = extract_pdf_pages_text(q_bytes)
+        a_pages, _ = extract_pdf_pages_text(a_bytes)
+        qs_only = parse_mcqs_from_text("\n".join(q_pages))
+        ans_map = parse_answer_key_from_text("\n".join(a_pages), existing_questions=qs_only)
+        separate_pdf_ok = bool(
+            len(qs_only) == 1
+            and ans_map.get(1, {}).get("answer") == "C"
+            and "sa 240" in (ans_map.get(1, {}).get("explanation") or "").lower()
+        )
     except Exception as exc:
         return {
             "ok": False,
             "pymupdf": has_pymupdf,
             "pypdf": has_pypdf,
             "extractedQuestions": extracted_count,
+            "separatePdfSelfTestOk": separate_pdf_ok,
             "error": type(exc).__name__,
         }
 
     return {
-        "ok": bool(has_pymupdf and has_pypdf and extracted_count == 1),
+        "ok": bool(has_pymupdf and has_pypdf and extracted_count == 1 and separate_pdf_ok),
         "pymupdf": has_pymupdf,
         "pypdf": has_pypdf,
         "extractedQuestions": extracted_count,
+        "separatePdfSelfTestOk": separate_pdf_ok,
     }
 
 
@@ -600,16 +645,32 @@ async def mentor_update_settings(body: PatchSettingsBody, _mentor=Depends(requir
     return {"ok": True, "settings": await _get_settings(db)}
 
 
+def _decode_b64_pdf(raw_b64: str) -> bytes:
+    b64 = raw_b64.strip()
+    if "," in b64 and b64.lower().startswith("data:"):
+        b64 = b64.split(",", 1)[1]
+    try:
+        data = base64.b64decode(b64, validate=False)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid base64 PDF payload.") from None
+    if len(data) > PDF_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="PDF must be under 15 MB.")
+    return data
+
+
 @router.post("/mentor/parse-pdf")
 async def mentor_parse_pdf_json(
     request: Request,
     _mentor=Depends(require_mentor),
 ):
-    """Parse a Daily MCQ PDF (multipart UploadFile OR JSON base64/rawText)."""
+    """Parse a Questions MCQ PDF + optional separate Answer Key / Solutions PDF."""
     content_type = (request.headers.get("content-type") or "").lower()
     pdf_bytes: Optional[bytes] = None
     raw_text: Optional[str] = None
+    answer_pdf_bytes: Optional[bytes] = None
+    answer_raw_text: Optional[str] = None
     file_name = "daily-mcq.pdf"
+    answer_file_name = ""
     default_marks = 1
 
     if "multipart/form-data" in content_type:
@@ -619,10 +680,19 @@ async def mentor_parse_pdf_json(
             file_name = str(getattr(upload, "filename", "") or file_name)
             pdf_bytes = await upload.read()
             if len(pdf_bytes) > PDF_MAX_BYTES:
-                raise HTTPException(status_code=413, detail="PDF must be under 15 MB.")
+                raise HTTPException(status_code=413, detail="Questions PDF must be under 15 MB.")
+        ans_upload = form.get("answerFile")
+        if ans_upload is not None and hasattr(ans_upload, "read"):
+            answer_file_name = str(getattr(ans_upload, "filename", "") or "answer-key.pdf")
+            answer_pdf_bytes = await ans_upload.read()
+            if len(answer_pdf_bytes) > PDF_MAX_BYTES:
+                raise HTTPException(status_code=413, detail="Answer Key PDF must be under 15 MB.")
         raw_text_val = form.get("rawText")
         if raw_text_val:
             raw_text = str(raw_text_val)
+        ans_raw_val = form.get("answerRawText")
+        if ans_raw_val:
+            answer_raw_text = str(ans_raw_val)
         dm_val = form.get("defaultMarks")
         if dm_val:
             try:
@@ -632,32 +702,89 @@ async def mentor_parse_pdf_json(
     else:
         payload = ParsePdfJsonBody(**(await request.json()))
         file_name = payload.fileName or file_name
+        answer_file_name = payload.answerFileName or ""
         default_marks = payload.defaultMarks
         raw_text = payload.rawText
+        answer_raw_text = payload.answerRawText
         if payload.pdfBase64:
-            b64 = payload.pdfBase64.strip()
-            if "," in b64 and b64.lower().startswith("data:"):
-                b64 = b64.split(",", 1)[1]
-            try:
-                pdf_bytes = base64.b64decode(b64, validate=False)
-            except Exception:
-                raise HTTPException(status_code=400, detail="Invalid base64 PDF payload.") from None
-            if len(pdf_bytes) > PDF_MAX_BYTES:
-                raise HTTPException(status_code=413, detail="PDF must be under 15 MB.")
+            pdf_bytes = _decode_b64_pdf(payload.pdfBase64)
+        if payload.answerPdfBase64:
+            answer_pdf_bytes = _decode_b64_pdf(payload.answerPdfBase64)
 
     if not pdf_bytes and not (raw_text and raw_text.strip()):
-        raise HTTPException(status_code=400, detail="Upload a PDF file or paste MCQ text.")
+        raise HTTPException(status_code=400, detail="Upload a Questions PDF file or paste MCQ text.")
 
     try:
         result = await extract_daily_mcqs(
             pdf_bytes=pdf_bytes,
             raw_text=raw_text,
+            answer_pdf_bytes=answer_pdf_bytes,
+            answer_raw_text=answer_raw_text,
             default_marks=default_marks,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
 
-    return {"fileName": file_name, **result}
+    return {"fileName": file_name, "answerFileName": answer_file_name, **result}
+
+
+@router.post("/mentor/parse-answer-pdf")
+async def mentor_parse_answer_pdf(
+    request: Request,
+    _mentor=Depends(require_mentor),
+):
+    """Parse a separate Answer Key / Solutions PDF (or text) and match it to already-extracted MCQs."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    answer_pdf_bytes: Optional[bytes] = None
+    answer_raw_text: Optional[str] = None
+    answer_file_name = "answer-key.pdf"
+    existing_questions: list[dict[str, Any]] = []
+
+    if "multipart/form-data" in content_type:
+        form = await request.form()
+        upload = form.get("file") or form.get("answerFile")
+        if upload is not None and hasattr(upload, "read"):
+            answer_file_name = str(getattr(upload, "filename", "") or answer_file_name)
+            answer_pdf_bytes = await upload.read()
+            if len(answer_pdf_bytes) > PDF_MAX_BYTES:
+                raise HTTPException(status_code=413, detail="Answer Key PDF must be under 15 MB.")
+        raw_text_val = form.get("rawText") or form.get("answerRawText")
+        if raw_text_val:
+            answer_raw_text = str(raw_text_val)
+        q_json_val = form.get("questions")
+        if q_json_val:
+            try:
+                parsed_q = json.loads(str(q_json_val))
+                if isinstance(parsed_q, list):
+                    existing_questions = [q for q in parsed_q if isinstance(q, dict)]
+            except Exception:
+                raise HTTPException(status_code=400, detail="Invalid questions JSON payload.") from None
+    else:
+        payload = ParseAnswerPdfJsonBody(**(await request.json()))
+        answer_file_name = payload.fileName or answer_file_name
+        answer_raw_text = payload.rawText
+        existing_questions = [q for q in payload.questions if isinstance(q, dict)]
+        if payload.pdfBase64:
+            answer_pdf_bytes = _decode_b64_pdf(payload.pdfBase64)
+
+    if not existing_questions:
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload the Questions PDF first so Answer Keys can be matched to each MCQ.",
+        )
+    if not answer_pdf_bytes and not (answer_raw_text and answer_raw_text.strip()):
+        raise HTTPException(status_code=400, detail="Upload an Answer Key / Solutions PDF or paste answer text.")
+
+    try:
+        result = await apply_answer_key_pdf_to_questions(
+            existing_questions=existing_questions,
+            answer_pdf_bytes=answer_pdf_bytes,
+            answer_raw_text=answer_raw_text,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+    return {"answerFileName": answer_file_name, **result}
 
 
 @router.get("/mentor/quizzes")

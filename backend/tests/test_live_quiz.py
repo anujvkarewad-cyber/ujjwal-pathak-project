@@ -252,6 +252,107 @@ def test_pdf_health_and_pymupdf_multi_page_extraction(client, mentor_headers, mo
     assert ocr_json["questions"][0]["correctOptionId"] == "B"
 
 
+def test_separate_questions_pdf_and_answer_key_pdf_matching(client, mentor_headers):
+    import json as _json
+    import pymupdf
+
+    # 1. Generate Questions-ONLY PDF (zero answers inside)
+    with pymupdf.open() as q_doc:
+        qp = q_doc.new_page()
+        qp.insert_text(
+            (45, 60),
+            "1. Under SA 200, the overall objective of the independent auditor is:\n"
+            "(A) Absolute assurance\n"
+            "(B) Reasonable assurance\n"
+            "(C) Guarantee of zero misstatement\n"
+            "(D) Statutory certification\n\n"
+            "2. Casual vacancy in the office of auditor (other than resignation) is filled by:\n"
+            "(A) Shareholders in EGM\n"
+            "(B) Central Government\n"
+            "(C) Board of Directors within 30 days\n"
+            "(D) Audit Committee\n\n"
+            "3. Fraud reporting to Central Government in Form ADT-4 applies at or above:\n"
+            "(A) Rs. 1 Crore\n"
+            "(B) Rs. 50 Lakhs\n"
+            "(C) Rs. 5 Crore\n"
+            "(D) Rs. 10 Lakhs\n\n"
+            "4. Standard on Quality Control is:\n"
+            "(A) SA 220\n"
+            "(B) SA 230\n"
+            "(C) SA 240\n"
+            "(D) SQC 1",
+        )
+        questions_pdf = q_doc.tobytes()
+
+    # 2. Generate Separate Answer Key / Solutions PDF using mixed real-world ICAI styles
+    #    - Q1: "1. (B) - Explanation..."
+    #    - Q2: "Q2: Correct Option: (c) — Section 139(8)(i)..."
+    #    - Q3: Option-text only without letter ("3. Rs. 1 Crore — Rule 13 prescribes...")
+    #    - Q4: Table style ("4 | D")
+    with pymupdf.open() as a_doc:
+        ap = a_doc.new_page()
+        ap.insert_text(
+            (45, 60),
+            "1. (B) - SA 200 requires reasonable assurance.\n"
+            "Q2. Correct Answer: (c) - Section 139(8)(i) empowers the Board within 30 days.\n"
+            "3. Rs. 1 Crore - Rule 13 fixes the threshold at Rs. 1 Crore.\n"
+            "4 | D",
+        )
+        answers_pdf = a_doc.tobytes()
+
+    # Step 1A: Upload Questions PDF first
+    q_res = client.post(
+        "/api/live-quiz/mentor/parse-pdf",
+        headers=mentor_headers,
+        files={"file": ("Audit_Questions.pdf", questions_pdf, "application/pdf")},
+        data={"defaultMarks": "1"},
+    )
+    assert q_res.status_code == 200, q_res.text
+    q_payload = q_res.json()
+    assert q_payload["ok"] is True
+    assert q_payload["questionCount"] == 4
+    assert q_payload["missingAnswerCount"] == 4
+
+    # Step 1B: Upload Separate Answer Key / Solutions PDF next
+    a_res = client.post(
+        "/api/live-quiz/mentor/parse-answer-pdf",
+        headers=mentor_headers,
+        files={"file": ("Audit_Answers.pdf", answers_pdf, "application/pdf")},
+        data={"questions": _json.dumps(q_payload["questions"])},
+    )
+    assert a_res.status_code == 200, a_res.text
+    a_payload = a_res.json()
+    assert a_payload["ok"] is True
+    assert a_payload["matchedAnswerCount"] == 4
+    assert a_payload["missingAnswerCount"] == 0
+    mq1, mq2, mq3, mq4 = a_payload["questions"]
+    assert mq1["correctOptionId"] == "B"
+    assert "reasonable assurance" in mq1["explanation"].lower()
+    assert mq2["correctOptionId"] == "C"
+    assert "139(8)" in mq2["explanation"]
+    assert mq3["correctOptionId"] == "A"
+    assert "rule 13" in mq3["explanation"].lower()
+    assert mq4["correctOptionId"] == "D"
+
+    # Also verify simultaneous 2-PDF upload (`file` + `answerFile` together)
+    both_res = client.post(
+        "/api/live-quiz/mentor/parse-pdf",
+        headers=mentor_headers,
+        files={
+            "file": ("Audit_Questions.pdf", questions_pdf, "application/pdf"),
+            "answerFile": ("Audit_Answers.pdf", answers_pdf, "application/pdf"),
+        },
+        data={"defaultMarks": "2"},
+    )
+    assert both_res.status_code == 200, both_res.text
+    both_payload = both_res.json()
+    assert both_payload["ok"] is True
+    assert both_payload["questionCount"] == 4
+    assert both_payload["matchedAnswerCount"] == 4
+    assert both_payload["missingAnswerCount"] == 0
+    assert [q["correctOptionId"] for q in both_payload["questions"]] == ["B", "C", "A", "D"]
+
+
 def test_ump0000_rollout_gate_and_group_targeting(client, mentor_headers):
     _run(_seed_students())
     now = datetime.now(IST)

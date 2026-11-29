@@ -630,13 +630,486 @@ async def parse_scanned_pdf_with_vision(
     return list(deduped_by_prompt.values()) or None
 
 
+def _clean_explanation_tail(raw_tail: str, matched_opt_text: str = "") -> str:
+    """Strip echoed option text and 'Reason:'/'Explanation:' prefixes from an answer block."""
+    rest = (raw_tail or "").strip()
+    if matched_opt_text:
+        esc = re.escape(matched_opt_text.strip())
+        if esc:
+            rest = re.sub(
+                rf"(?is)^[\-\–\—\:\.\)\s]*{esc}(?=$|\s*[\-\–\—\:\.\n\|])[\-\–\—\:\.\)\s]*",
+                "",
+                rest,
+            ).strip()
+    rest = re.sub(
+        r"(?is)^(?:[^\n]{0,70}?\b(?:explanation|reason|solution|working\s*note|hint)\s*[:\-]\s*)",
+        "",
+        rest,
+    ).strip()
+    rest = re.sub(r"^[\-\–\—\:\.\)\|]+\s*", "", rest).strip()
+    return rest[:1500] if len(rest) >= 3 else ""
+
+
+def parse_answer_key_from_text(
+    raw_text: str,
+    existing_questions: Optional[list[dict[str, Any]]] = None,
+) -> dict[int, dict[str, str]]:
+    """Extract {question_number: {'answer': 'A'|'B'|'C'|'D', 'explanation': '...'}} from a
+    dedicated Answer Key / Solutions PDF (or pasted answer text)."""
+    cleaned = _clean_text(raw_text)
+    if not cleaned:
+        return {}
+
+    key_map: dict[int, dict[str, str]] = {}
+    questions_by_num: dict[int, dict[str, Any]] = {}
+    if existing_questions:
+        for idx, q in enumerate(existing_questions, start=1):
+            qnum = int(q.get("number") or idx) if str(q.get("number") or "").isdigit() else idx
+            questions_by_num[qnum] = q
+            questions_by_num.setdefault(idx, q)
+
+    # Case 1: The Answer PDF reprints full MCQs along with inline/trailing answers & solutions
+    reprinted_mcqs = parse_mcqs_from_text(cleaned)
+    for idx, rq in enumerate(reprinted_mcqs, start=1):
+        qnum = int(rq.get("number") or idx)
+        ans = _normalize_letter(rq.get("correctOptionId"))
+        exp = (rq.get("explanation") or "").strip()
+        if ans or exp:
+            entry = key_map.setdefault(qnum, {})
+            if ans:
+                entry["answer"] = ans
+            if exp:
+                entry["explanation"] = exp[:1500]
+
+    # Also run trailing answer-section extractor in case there is an Answer Key heading inside the doc
+    _, sec_map = _extract_answer_key_section("QUESTION PLACEHOLDER FOR OFFSET PADDING\n" + cleaned)
+    for qnum, val in sec_map.items():
+        entry = key_map.setdefault(qnum, {})
+        if val.get("answer") and not entry.get("answer"):
+            entry["answer"] = val["answer"]
+        if val.get("explanation") and not entry.get("explanation"):
+            entry["explanation"] = val["explanation"]
+
+    # Case 2: Standalone numbered Answer / Solution blocks
+    # Split on lines starting with Q1 / Question 1 / Ans 1 / Answer 1 / Solution 1 / 1. / 1) / 1: / 1 - / 1 |
+    block_split_re = re.compile(
+        r"(?m)(?=^\s*(?:(?:Q(?:uestion)?|Ans(?:wer)?|Sol(?:ution)?)\s*\.?\s*\d{1,3}\b|\d{1,3}\s*(?:[\.\)\:\-\–\—\|]|\s+(?:Option\s*)?\(?[ABCDabcd]\)(?=$|[\s\.\,\;\:\-\–\—\|]))))"
+    )
+    blocks = block_split_re.split(cleaned)
+
+    has_four_options_re = re.compile(
+        r"(?is)(?:^|\n|\s{2,})(?:\(A\)|A[\.\)])\s+.+?(?:\(B\)|B[\.\)])\s+.+?(?:\(C\)|C[\.\)])\s+",
+    )
+
+    for raw_blk in blocks:
+        blk = raw_blk.strip()
+        if not blk:
+            continue
+        hdr_m = re.match(
+            r"(?is)^(?:(?:Q(?:uestion)?|Ans(?:wer)?|Sol(?:ution)?)\s*\.?\s*(\d{1,3})\s*[\.\)\:\-\–\—\|]?|(\d{1,3})\s*(?:[\.\)\:\-\–\—\|]|\s+))(.*)$",
+            blk,
+        )
+        if not hdr_m:
+            continue
+        qnum = int(hdr_m.group(1) or hdr_m.group(2))
+        if not (1 <= qnum <= 300):
+            continue
+        body = (hdr_m.group(3) or "").strip()
+        is_full_q_block = bool(has_four_options_re.search(body))
+
+        found_ans: Optional[str] = None
+        found_exp = ""
+
+        # 2a. Explicit "Answer: (B)" / "Correct Option: C" / "Ans - (a)" anywhere in block
+        explicit_m = re.search(
+            r"(?is)\b(?:correct\s*(?:answer|option|choice)|ans(?:wer)?|key)\s*(?:is)?\s*[:\-\=\–\—]?\s*(?:option\s*)?\(?([ABCD])\)?(?=$|[\s\.\,\;\:\-\–\—\|\)])(.*)$",
+            body,
+        )
+        if explicit_m:
+            found_ans = _normalize_letter(explicit_m.group(1))
+            trailing = explicit_m.group(2) or ""
+            q_ref = questions_by_num.get(qnum)
+            opt_txt = ""
+            if q_ref and found_ans:
+                for o in q_ref.get("options") or []:
+                    if o.get("id") == found_ans:
+                        opt_txt = o.get("text") or ""
+                        break
+            found_exp = _clean_explanation_tail(trailing, opt_txt)
+
+        # 2b. Immediate answer letter right after the question number (only when NOT a 4-option question stem)
+        if not found_ans and not is_full_q_block:
+            direct_m = re.match(
+                r"(?is)^(?:is\s+|[:\-\=\–\—\|]+\s*)?(?:option\s*)?(?:\(([ABCD])\)|([ABCD])(?=$|[\s\.\,\;\:\-\–\—\|\)]))(?:[\)\.\:\-\–\—\|]*)(.*)$",
+                body,
+            )
+            if direct_m:
+                found_ans = _normalize_letter(direct_m.group(1) or direct_m.group(2))
+                trailing = direct_m.group(3) or ""
+                # Guard against blocks that are actually multi-compact pairs like "1. (B)  2. (C)  3. (A)"
+                if re.search(r"\b\d{1,3}\s*[\.\)\:\-]\s*\(?[ABCD]\)", trailing, re.I):
+                    trailing = ""
+                q_ref = questions_by_num.get(qnum)
+                opt_txt = ""
+                if q_ref and found_ans:
+                    for o in q_ref.get("options") or []:
+                        if o.get("id") == found_ans:
+                            opt_txt = o.get("text") or ""
+                            break
+                found_exp = _clean_explanation_tail(trailing, opt_txt)
+
+        # 2c. Option-text fallback when Answer PDF states the answer phrase without A/B/C/D letter
+        if not found_ans and not is_full_q_block and qnum in questions_by_num:
+            q_ref = questions_by_num[qnum]
+            norm_body = re.sub(r"\s+", " ", body).strip().lower()
+            matched_letters: list[tuple[str, str]] = []
+            for o in q_ref.get("options") or []:
+                otxt = str(o.get("text") or "").strip()
+                norm_opt = re.sub(r"\s+", " ", otxt).strip().lower()
+                if len(norm_opt) >= 3 and (
+                    norm_body.startswith(norm_opt)
+                    or re.match(rf"^(?:ans(?:wer)?\s*[:\-]?\s*)?{re.escape(norm_opt)}(?=$|[\s\.\,\;\-\–\—\:])", norm_body)
+                ):
+                    matched_letters.append((str(o.get("id") or ""), otxt))
+            if len(matched_letters) == 1 and matched_letters[0][0] in VALID_LETTERS:
+                found_ans, m_txt = matched_letters[0]
+                found_exp = _clean_explanation_tail(body, m_txt)
+
+        # Also extract standalone Reason/Explanation line if present and found_exp still empty
+        if not found_exp:
+            exp_line_m = re.search(
+                r"(?im)^\s*(?:explanation|reason|solution|working\s*note|hint)\s*[:\-]\s*(.+)$",
+                body,
+                re.DOTALL,
+            )
+            if exp_line_m:
+                found_exp = exp_line_m.group(1).strip()[:1500]
+
+        if found_ans:
+            entry = key_map.setdefault(qnum, {})
+            entry.setdefault("answer", found_ans)
+            if found_exp and not entry.get("explanation"):
+                entry["explanation"] = found_exp
+
+    # Case 3: Compact multi-column / inline / table pairs anywhere in the Answer PDF
+    # (only scan lines that don't look like "(A) ... (B) ... (C) ..." option lists)
+    non_option_lines = [
+        ln for ln in cleaned.splitlines() if not re.match(r"^\s*(?:\([ABCDabcd]\)|[ABCDabcd][\.\)])\s+\S", ln)
+    ]
+    compact_target = "\n".join(non_option_lines)
+    compact_pair_re = re.compile(
+        r"(?i)(?:^|[\s,;|])(?:Q(?:uestion)?\.?\s*|Ans(?:wer)?\.?\s*)?(\d{1,3})\s*(?:[\.\)\:\-\–\—\=\|]+|\s+)\s*(?:Option\s*)?\(?([ABCD])\)(?=$|[\s,;|.\-\–\—\:])"
+    )
+    for m in compact_pair_re.finditer(compact_target):
+        qnum = int(m.group(1))
+        ans = _normalize_letter(m.group(2))
+        if 1 <= qnum <= 300 and ans:
+            key_map.setdefault(qnum, {}).setdefault("answer", ans)
+
+    # Also match unparenthesized table/grid pairs like "1 - B", "1 | C", "1: A", "1. D"
+    table_pair_re = re.compile(
+        r"(?im)(?:^|[\s,;|])(?:Q\.?\s*)?(\d{1,3})\s*[\-\:\=\|]\s*([ABCD])(?=$|[\s,;|])"
+    )
+    for m in table_pair_re.finditer(compact_target):
+        qnum = int(m.group(1))
+        ans = _normalize_letter(m.group(2))
+        if 1 <= qnum <= 300 and ans:
+            key_map.setdefault(qnum, {}).setdefault("answer", ans)
+
+    return key_map
+
+
+async def match_answer_key_with_ai(
+    answer_text: str,
+    existing_questions: list[dict[str, Any]],
+) -> dict[int, dict[str, str]]:
+    """Use Groq models to match an Answer Key / Solutions PDF text against extracted MCQs."""
+    api_key = (os.environ.get("GROQ_API_KEY") or "").strip()
+    if not api_key or not answer_text.strip() or not existing_questions:
+        return {}
+    try:
+        import httpx
+    except Exception:
+        return {}
+
+    q_summary_lines: list[str] = []
+    for idx, q in enumerate(existing_questions, start=1):
+        qnum = int(q.get("number") or idx) if str(q.get("number") or "").isdigit() else idx
+        opts_str = " | ".join(
+            f"({o.get('id')}): {str(o.get('text') or '')[:120]}" for o in (q.get("options") or [])
+        )
+        q_summary_lines.append(f"Q{qnum} (index {idx}): {str(q.get('prompt') or '')[:220]} -> {opts_str}")
+
+    system_prompt = (
+        "You are an expert CA / ICAI exam evaluator. You are given a list of numbered MCQ questions "
+        "and the text extracted from a separate Answer Key / Solutions PDF. "
+        "Match each question to its correct option letter (A, B, C, or D) and concise explanation/solution "
+        "from the Answer PDF (even if the Answer PDF states the answer text instead of the option letter). "
+        "Return strict JSON ONLY with top-level key \"answers\": an array of objects with keys "
+        "\"index\" (1-based question index), \"number\" (question number), "
+        "\"correctOptionId\" (\"A\"|\"B\"|\"C\"|\"D\"|\"\"), and \"explanation\" (string)."
+    )
+    user_prompt = (
+        "QUESTIONS:\n"
+        + "\n".join(q_summary_lines[:100])
+        + "\n\nSEPARATE ANSWER KEY / SOLUTIONS PDF TEXT:\n"
+        + answer_text[:24_000]
+    )
+
+    out_map: dict[int, dict[str, str]] = {}
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        for model in GROQ_PARSE_MODELS:
+            for use_json_mode in (True, False):
+                try:
+                    payload: dict[str, Any] = {
+                        "model": model,
+                        "temperature": 0,
+                        "max_completion_tokens": 5000,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                    }
+                    if use_json_mode:
+                        payload["response_format"] = {"type": "json_object"}
+                    resp = await client.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {api_key}"},
+                        json=payload,
+                    )
+                    if resp.status_code != 200:
+                        continue
+                    data = _extract_json_dict(resp.json()["choices"][0]["message"]["content"])
+                    items = data.get("answers") if isinstance(data, dict) else None
+                    if isinstance(items, list) and items:
+                        for item in items:
+                            if not isinstance(item, dict):
+                                continue
+                            ans = _normalize_letter(
+                                item.get("correctOptionId") or item.get("answer")
+                            )
+                            exp = _clean_text(str(item.get("explanation") or item.get("solution") or ""))[:1500]
+                            for key_field in ("number", "index"):
+                                raw_n = item.get(key_field)
+                                if raw_n is not None and str(raw_n).isdigit():
+                                    n = int(raw_n)
+                                    if ans or exp:
+                                        entry = out_map.setdefault(n, {})
+                                        if ans:
+                                            entry["answer"] = ans
+                                        if exp:
+                                            entry["explanation"] = exp
+                        if out_map:
+                            return out_map
+                except Exception as exc:
+                    logger.warning("[live-quiz-pdf] AI answer match %s skipped: %s", model, type(exc).__name__)
+    return out_map
+
+
+async def parse_scanned_answer_pdf_with_vision(
+    answer_pdf_bytes: bytes,
+    existing_questions: list[dict[str, Any]],
+) -> dict[int, dict[str, str]]:
+    """OCR + match a scanned/image Answer Key PDF against existing questions via Groq Vision."""
+    api_key = (os.environ.get("GROQ_API_KEY") or "").strip()
+    if not api_key or not answer_pdf_bytes:
+        return {}
+    try:
+        import base64
+        import httpx
+        import pymupdf
+    except Exception:
+        return {}
+
+    page_urls: list[str] = []
+    try:
+        with pymupdf.open(stream=answer_pdf_bytes, filetype="pdf") as doc:
+            for page in list(doc)[:6]:
+                pix = page.get_pixmap(dpi=130, colorspace=pymupdf.csRGB, alpha=False)
+                b64 = base64.b64encode(pix.tobytes("jpeg", jpg_quality=72)).decode("ascii")
+                page_urls.append(f"data:image/jpeg;base64,{b64}")
+    except Exception:
+        return {}
+
+    if not page_urls:
+        return {}
+
+    q_brief = "\n".join(
+        f"Q{idx}: {str(q.get('prompt') or '')[:140]} | "
+        + " / ".join(f"{o.get('id')}={str(o.get('text') or '')[:60]}" for o in (q.get("options") or []))
+        for idx, q in enumerate(existing_questions[:60], start=1)
+    )
+    prompt = (
+        "Read the Answer Key / Solutions shown in these PDF page images and match each question to A, B, C, or D "
+        "plus any explanation/reason. Return strict JSON ONLY: "
+        "{\"answers\": [{\"number\": 1, \"correctOptionId\": \"B\", \"explanation\": \"...\"}]}.\n\n"
+        f"QUESTIONS:\n{q_brief}"
+    )
+
+    out_map: dict[int, dict[str, str]] = {}
+    async with httpx.AsyncClient(timeout=55.0) as client:
+        for i in range(0, len(page_urls), 3):
+            content_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+            for u in page_urls[i : i + 3]:
+                content_blocks.append({"type": "image_url", "image_url": {"url": u}})
+            try:
+                resp = await client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json={
+                        "model": GROQ_VISION_MODEL,
+                        "temperature": 0,
+                        "max_completion_tokens": 4500,
+                        "messages": [{"role": "user", "content": content_blocks}],
+                    },
+                )
+                if resp.status_code != 200:
+                    continue
+                parsed = _extract_json_dict(resp.json()["choices"][0]["message"]["content"])
+                items = parsed.get("answers") if isinstance(parsed, dict) else None
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        raw_n = item.get("number") or item.get("index")
+                        ans = _normalize_letter(item.get("correctOptionId") or item.get("answer"))
+                        exp = _clean_text(str(item.get("explanation") or ""))[:1500]
+                        if raw_n is not None and str(raw_n).isdigit() and (ans or exp):
+                            entry = out_map.setdefault(int(raw_n), {})
+                            if ans:
+                                entry["answer"] = ans
+                            if exp:
+                                entry["explanation"] = exp
+            except Exception as exc:
+                logger.warning("[live-quiz-pdf] Vision answer OCR skipped: %s", type(exc).__name__)
+    return out_map
+
+
+async def apply_answer_key_pdf_to_questions(
+    *,
+    existing_questions: list[dict[str, Any]],
+    answer_pdf_bytes: Optional[bytes] = None,
+    answer_raw_text: Optional[str] = None,
+) -> dict[str, Any]:
+    """Parse a separate Answer Key / Solutions PDF (or text) and merge keys + explanations
+    into an already-extracted list of MCQ questions."""
+    warnings: list[str] = []
+    answer_page_count = 0
+    combined_ans_text = ""
+
+    if answer_pdf_bytes:
+        pages, pdf_warnings = extract_pdf_pages_text(answer_pdf_bytes)
+        warnings.extend(pdf_warnings)
+        answer_page_count = len(pages)
+        combined_ans_text = "\n\n".join(p for p in pages if p and p.strip())
+
+    if answer_raw_text and answer_raw_text.strip():
+        combined_ans_text = (combined_ans_text + "\n\n" + answer_raw_text.strip()).strip()
+
+    cleaned_ans = _clean_text(combined_ans_text)
+    method = "deterministic"
+    key_map: dict[int, dict[str, str]] = {}
+
+    if len(cleaned_ans) >= 3:
+        key_map = parse_answer_key_from_text(cleaned_ans, existing_questions=existing_questions)
+        # Run AI answer matcher if GROQ_API_KEY is available and deterministic missed any question or explanation
+        need_ai = any(
+            (int(q.get("number") or idx) not in key_map or not key_map[int(q.get("number") or idx)].get("answer"))
+            for idx, q in enumerate(existing_questions, start=1)
+        )
+        if need_ai and existing_questions:
+            ai_map = await match_answer_key_with_ai(cleaned_ans, existing_questions)
+            if ai_map:
+                method = "deterministic+ai" if key_map else "ai"
+                for qnum, val in ai_map.items():
+                    entry = key_map.setdefault(qnum, {})
+                    if val.get("answer") and not entry.get("answer"):
+                        entry["answer"] = val["answer"]
+                    if val.get("explanation") and not entry.get("explanation"):
+                        entry["explanation"] = val["explanation"]
+    elif answer_pdf_bytes:
+        vision_map = await parse_scanned_answer_pdf_with_vision(answer_pdf_bytes, existing_questions)
+        if vision_map:
+            key_map = vision_map
+            method = "vision_ocr"
+            warnings.append("Extracted Answer Key from scanned/image PDF via Vision OCR — please verify keys below.")
+
+    if not key_map and len(cleaned_ans) < 3:
+        return {
+            "ok": False,
+            "answerPageCount": answer_page_count,
+            "extractionMethod": "none",
+            "questionCount": len(existing_questions),
+            "matchedAnswerCount": 0,
+            "missingAnswerKeyCount": sum(
+                1 for q in existing_questions if q.get("correctOptionId") not in VALID_LETTERS
+            ),
+            "missingAnswerCount": sum(
+                1 for q in existing_questions if q.get("correctOptionId") not in VALID_LETTERS
+            ),
+            "questions": existing_questions,
+            "warnings": warnings + [
+                "Could not extract readable answers from the Answer PDF. Please upload a text-selectable PDF, paste the answer key, or click A/B/C/D manually."
+            ],
+        }
+
+    updated_questions: list[dict[str, Any]] = []
+    matched_count = 0
+    missing_count = 0
+
+    for idx, orig_q in enumerate(existing_questions, start=1):
+        q = dict(orig_q)
+        raw_num = q.get("number")
+        qnum = int(raw_num) if raw_num is not None and str(raw_num).isdigit() else idx
+        hit = key_map.get(qnum) or key_map.get(idx) or {}
+        ans = _normalize_letter(hit.get("answer"))
+        exp = (hit.get("explanation") or "").strip()
+
+        if ans in VALID_LETTERS:
+            q["correctOptionId"] = ans
+            matched_count += 1
+        elif q.get("correctOptionId") not in VALID_LETTERS:
+            q["correctOptionId"] = ""
+
+        if exp:
+            q["explanation"] = exp[:1500]
+
+        q["id"] = f"Q{idx}"
+        if q.get("correctOptionId") not in VALID_LETTERS:
+            missing_count += 1
+        updated_questions.append(q)
+
+    if matched_count == 0:
+        warnings.append(
+            "No matching question numbers (1, 2, 3...) were detected in the Answer PDF — please check numbering or click A/B/C/D below."
+        )
+    elif missing_count > 0:
+        warnings.append(
+            f"Matched {matched_count}/{len(updated_questions)} answers from Answer PDF — {missing_count} question(s) still need A/B/C/D selected below."
+        )
+
+    return {
+        "ok": matched_count > 0,
+        "answerPageCount": answer_page_count,
+        "extractionMethod": method,
+        "questionCount": len(updated_questions),
+        "matchedAnswerCount": matched_count,
+        "missingAnswerKeyCount": missing_count,
+        "missingAnswerCount": missing_count,
+        "questions": updated_questions,
+        "warnings": warnings,
+    }
+
+
 async def extract_daily_mcqs(
     *,
     pdf_bytes: Optional[bytes] = None,
     raw_text: Optional[str] = None,
+    answer_pdf_bytes: Optional[bytes] = None,
+    answer_raw_text: Optional[str] = None,
     default_marks: int = 1,
 ) -> dict[str, Any]:
-    """Main entry point: parse PDF bytes (and/or pasted text) into Live Quiz questions."""
+    """Main entry point: parse Questions PDF (and optional separate Answer Key PDF) into Live Quiz questions."""
     warnings: list[str] = []
     page_count = 0
     combined_text = ""
@@ -655,6 +1128,14 @@ async def extract_daily_mcqs(
         if pdf_bytes:
             vision_qs = await parse_scanned_pdf_with_vision(pdf_bytes, default_marks=default_marks)
             if vision_qs:
+                if answer_pdf_bytes or (answer_raw_text and answer_raw_text.strip()):
+                    merged_v = await apply_answer_key_pdf_to_questions(
+                        existing_questions=vision_qs,
+                        answer_pdf_bytes=answer_pdf_bytes,
+                        answer_raw_text=answer_raw_text,
+                    )
+                    vision_qs = merged_v["questions"]
+                    warnings.extend(merged_v.get("warnings") or [])
                 missing_v = 0
                 for idx, q in enumerate(vision_qs, start=1):
                     q["id"] = f"Q{idx}"
@@ -719,6 +1200,19 @@ async def extract_daily_mcqs(
             final_questions = regex_questions
             method = "deterministic+ai"
 
+    answer_page_count = 0
+    matched_answer_count = 0
+    if final_questions and (answer_pdf_bytes or (answer_raw_text and answer_raw_text.strip())):
+        ans_res = await apply_answer_key_pdf_to_questions(
+            existing_questions=final_questions,
+            answer_pdf_bytes=answer_pdf_bytes,
+            answer_raw_text=answer_raw_text,
+        )
+        final_questions = ans_res["questions"]
+        answer_page_count = ans_res.get("answerPageCount") or 0
+        matched_answer_count = ans_res.get("matchedAnswerCount") or 0
+        warnings.extend(ans_res.get("warnings") or [])
+
     # Re-index clean IDs Q1..QN
     missing_keys = 0
     for idx, q in enumerate(final_questions, start=1):
@@ -731,14 +1225,21 @@ async def extract_daily_mcqs(
         warnings.append(
             "No standard A/B/C/D multiple-choice questions were detected. You can add or paste questions manually below."
         )
-    elif missing_keys > 0:
-        warnings.append(
-            f"{missing_keys} question(s) did not have a clear Answer Key in the PDF — please click A/B/C/D on those highlighted questions before publishing."
-        )
+    elif missing_keys > 0 and not (answer_pdf_bytes or (answer_raw_text and answer_raw_text.strip())):
+        if missing_keys == len(final_questions):
+            warnings.append(
+                "Questions extracted! Now upload your separate Answer Key / Solutions PDF (Step 1B) to auto-fill all answers & explanations, or select A/B/C/D below."
+            )
+        else:
+            warnings.append(
+                f"{missing_keys} question(s) still need an Answer Key — upload a separate Answer Key PDF or click A/B/C/D on those highlighted questions."
+            )
 
     return {
         "ok": len(final_questions) > 0,
         "pageCount": page_count,
+        "answerPageCount": answer_page_count,
+        "matchedAnswerCount": matched_answer_count,
         "extractionMethod": method,
         "questionCount": len(final_questions),
         "missingAnswerKeyCount": missing_keys,
