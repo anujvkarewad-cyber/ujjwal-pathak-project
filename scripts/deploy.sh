@@ -106,7 +106,35 @@ PY
   echo "== ready revision $DEPLOYED_REVISION (no production traffic)"
 }
 
-if [[ "$WHAT" == "frontend" || "$WHAT" == "both" ]]; then
+if [[ "$WHAT" == "both" ]]; then
+  BASE_REVISION="$(gcloud run services describe "$SERVICE" --region="$REGION" --project="$PROJECT" --format='value(status.latestReadyRevisionName)')"
+  [[ -n "$BASE_REVISION" ]] || die "Cloud Run has no ready revision to use as base"
+  BASE_IMAGE="$(revision_image "$BASE_REVISION")"
+  BASE_REPO="${BASE_IMAGE%%[@:]*}"
+  BASE="$(revision_digest "$BASE_REVISION")"
+  echo "== combined frontend+backend base revision $BASE_REVISION repo $BASE_REPO digest $BASE"
+  CTX="$(mktemp -d)"
+  mkdir -p "$CTX/fe_src" "$CTX/be_src"
+  git -C "$ROOT" archive HEAD frontend | tar -x -C "$CTX/fe_src" --strip-components=1
+  git -C "$ROOT" archive HEAD backend | tar -x -C "$CTX/be_src" --strip-components=1
+  rm -rf "$CTX/be_src/tests"
+  cat > "$CTX/Dockerfile" <<EOF
+FROM node:20-bookworm-slim AS fe
+WORKDIR /fe
+COPY fe_src/ .
+RUN npm ci --no-audit --no-fund && CI=false GENERATE_SOURCEMAP=false npx craco build
+
+FROM ${BASE_REPO}@$BASE
+USER root
+RUN rm -rf /app/frontend/build /app/backend/routers /app/pool && rm -f /app/backend/*.py
+COPY --from=fe /fe/build /app/frontend/build
+COPY be_src/ /app/backend/
+RUN chown -R appuser:appuser /app/frontend /app/backend && chmod -R u+rwX,go+rX /app/frontend /app/backend
+USER appuser
+EOF
+  build_and_deploy both "$CTX"
+  rm -rf "$CTX"
+elif [[ "$WHAT" == "frontend" ]]; then
   BASE_REVISION="$(gcloud run services describe "$SERVICE" --region="$REGION" --project="$PROJECT" --format='value(status.latestReadyRevisionName)')"
   [[ -n "$BASE_REVISION" ]] || die "Cloud Run has no ready revision to use as frontend base"
   BASE_IMAGE="$(revision_image "$BASE_REVISION")"
@@ -131,30 +159,23 @@ USER appuser
 EOF
   build_and_deploy frontend "$CTX"
   rm -rf "$CTX"
-fi
-
-if [[ "$WHAT" == "backend" || "$WHAT" == "both" ]]; then
-  if [[ -n "${LAST_DEPLOYED_REVISION:-}" ]]; then
-    # In a both-target deploy, layer backend changes on the exact frontend
-    # revision this run just created, not whichever revision happens to be LATEST.
-    BASE_REVISION="$LAST_DEPLOYED_REVISION"
-  else
-    BASE_REVISION="$(gcloud run services describe "$SERVICE" --region="$REGION" --project="$PROJECT" --format='value(status.latestReadyRevisionName)')"
-  fi
+elif [[ "$WHAT" == "backend" ]]; then
+  BASE_REVISION="$(gcloud run services describe "$SERVICE" --region="$REGION" --project="$PROJECT" --format='value(status.latestReadyRevisionName)')"
   [[ -n "$BASE_REVISION" ]] || die "Cloud Run has no ready revision to use as backend base"
   BASE_IMAGE="$(revision_image "$BASE_REVISION")"
   BASE_REPO="${BASE_IMAGE%%[@:]*}"
   BASE="$(revision_digest "$BASE_REVISION")"
   echo "== backend base revision $BASE_REVISION repo $BASE_REPO digest $BASE"
   CTX="$(mktemp -d)"
-  git -C "$ROOT" archive HEAD backend | tar -x -C "$CTX" --strip-components=1
+  mkdir -p "$CTX/be_src"
+  git -C "$ROOT" archive HEAD backend | tar -x -C "$CTX/be_src" --strip-components=1
+  rm -rf "$CTX/be_src/tests"
   cat > "$CTX/Dockerfile" <<EOF
 FROM ${BASE_REPO}@$BASE
 USER root
 RUN rm -rf /app/backend/routers /app/pool && rm -f /app/backend/*.py
-COPY routers/ /app/backend/routers/
-COPY *.py *.json /app/backend/
-RUN find /app/backend -type d -exec chmod 0755 {} + && find /app/backend -type f \( -name '*.py' -o -name '*.json' \) -exec chmod 0644 {} + && chown -R appuser:appuser /app/backend
+COPY be_src/ /app/backend/
+RUN chown -R appuser:appuser /app/backend && chmod -R u+rwX,go+rX /app/backend
 USER appuser
 EOF
   build_and_deploy backend "$CTX"

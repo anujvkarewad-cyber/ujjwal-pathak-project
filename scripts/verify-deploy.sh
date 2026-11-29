@@ -91,7 +91,8 @@ if [[ -z "$spec" ]]; then
   bad "openapi.json unavailable"
 else
   for path in /api/mentor-workspace/send /api/mentor-workspace/review /api/notes-inbox \
-              /api/notes-inbox/skip /api/notes-inbox/unskip /api/messages/send /api/messages/reply /api/student-targets/all-progress; do
+              /api/notes-inbox/skip /api/notes-inbox/unskip /api/messages/send /api/messages/reply \
+              /api/student-targets/all-progress /api/student-dashboard/solved-question-chapters; do
     if printf '%s' "$spec" | grep -q "\"$path\""; then ok "route $path deployed"; else bad "route $path NOT deployed"; fi
   done
   if printf '%s' "$spec" | python3 -c 'import json,sys; schema=json.load(sys.stdin)["components"]["schemas"]["TestCreate"]; required=schema.get("required", []); sys.exit(0 if "chapters" in required and "title" not in required else 1)'; then
