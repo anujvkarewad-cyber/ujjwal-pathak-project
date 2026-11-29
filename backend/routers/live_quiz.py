@@ -423,8 +423,10 @@ class CreateLiveQuizBody(BaseModel):
     subject: str = Field(default="Mixed / Daily MCQ", max_length=80)
     windowStart: str = Field(min_length=8, max_length=48)
     windowEnd: Optional[str] = Field(default=None, max_length=48)
-    durationMinutes: int = Field(default=30, ge=1, le=240)
+    durationMinutes: Optional[int] = Field(default=None, ge=1, le=240)
     questionTimeSeconds: int = Field(default=0, ge=0, le=1800)
+    lobbyMinutes: int = Field(default=5, ge=0, le=120)
+    answerReleaseMode: Literal["on_quiz_end", "instant_on_submit", "on_window_close"] = "on_quiz_end"
     maxParticipants: int = Field(default=DEFAULT_MAX_PARTICIPANTS, ge=1, le=MAX_ALLOWED_PARTICIPANTS)
     visibility: Literal["follow_global", "ump0000_only", "all"] = "follow_global"
     status: Literal["draft", "published"] = "draft"
@@ -442,6 +444,8 @@ class PatchLiveQuizBody(BaseModel):
     windowEnd: Optional[str] = Field(default=None, max_length=48)
     durationMinutes: Optional[int] = Field(default=None, ge=1, le=240)
     questionTimeSeconds: Optional[int] = Field(default=None, ge=0, le=1800)
+    lobbyMinutes: Optional[int] = Field(default=None, ge=0, le=120)
+    answerReleaseMode: Optional[Literal["on_quiz_end", "instant_on_submit", "on_window_close"]] = None
     maxParticipants: Optional[int] = Field(default=None, ge=1, le=MAX_ALLOWED_PARTICIPANTS)
     visibility: Optional[Literal["follow_global", "ump0000_only", "all"]] = None
     questions: Optional[list[QuizQuestionModel]] = Field(default=None, min_length=1, max_length=150)
@@ -530,6 +534,52 @@ def _sanitize_questions_for_save(
     return cleaned, total_marks
 
 
+def _lobby_minutes(quiz: dict[str, Any]) -> int:
+    raw = quiz.get("lobbyMinutes")
+    if raw is None:
+        return 5
+    try:
+        return max(0, min(120, int(raw)))
+    except (TypeError, ValueError):
+        return 5
+
+
+def _lobby_lead_ms(quiz: dict[str, Any]) -> int:
+    return _lobby_minutes(quiz) * 60 * 1000
+
+
+def _answer_release_mode(quiz: dict[str, Any]) -> str:
+    raw = str(quiz.get("answerReleaseMode") or "on_quiz_end").strip()
+    if raw in {"on_quiz_end", "instant_on_submit", "on_window_close"}:
+        return raw
+    return "on_quiz_end"
+
+
+def _compute_total_question_seconds(questions: list[dict[str, Any]], q_timer_sec: int) -> int:
+    if q_timer_sec > 0 or any(int(q.get("timeSeconds") or 0) > 0 for q in questions):
+        return sum(int(q.get("timeSeconds") or q_timer_sec or 60) for q in questions)
+    return 0
+
+
+def _quiz_total_question_seconds(quiz: dict[str, Any]) -> int:
+    stored = quiz.get("totalQuestionSeconds")
+    if stored is not None:
+        try:
+            val = int(stored)
+            if val >= 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    q_timer_sec = max(0, int(quiz.get("questionTimeSeconds") or 0))
+    qs = quiz.get("questions")
+    if isinstance(qs, list) and qs:
+        return _compute_total_question_seconds(qs, q_timer_sec)
+    q_count = max(0, int(quiz.get("questionCount") or 0))
+    if q_timer_sec > 0 and q_count > 0:
+        return q_timer_sec * q_count
+    return 0
+
+
 def _quiz_phase(quiz: dict[str, Any], now_ms: int) -> str:
     if quiz.get("status") != "published":
         return "draft"
@@ -539,14 +589,28 @@ def _quiz_phase(quiz: dict[str, Any], now_ms: int) -> str:
         return "ended"
     if now_ms >= start_ms:
         return "live"
-    if now_ms >= start_ms - JOIN_LEAD_MS:
+    lobby_ms = _lobby_lead_ms(quiz)
+    if lobby_ms > 0 and now_ms >= start_ms - lobby_ms:
         return "lobby"
     return "upcoming"
 
 
-def _solution_unlock_epoch(quiz: dict[str, Any]) -> int:
+def _solution_unlock_epoch(
+    quiz: dict[str, Any],
+    attempt: Optional[dict[str, Any]] = None,
+) -> int:
     start_ms = int(quiz["windowStartEpoch"])
     end_ms = int(quiz["windowEndEpoch"])
+    mode = _answer_release_mode(quiz)
+    if mode == "instant_on_submit":
+        if attempt and attempt.get("status") == "submitted":
+            return int(attempt.get("submittedAtEpoch") or start_ms)
+        return start_ms
+    if mode == "on_quiz_end":
+        total_q_sec = _quiz_total_question_seconds(quiz)
+        if total_q_sec > 0:
+            paced_end_ms = start_ms + total_q_sec * 1000
+            return min(end_ms, paced_end_ms)
     dur_ms = int(quiz.get("durationMinutes") or 30) * 60_000
     return max(end_ms, start_ms + dur_ms)
 
@@ -558,6 +622,8 @@ def _sanitized_student_paper(quiz: dict[str, Any]) -> dict[str, Any]:
     if cached and cached[0] == ver:
         return cached[1]
     quiz_q_sec = max(0, int(quiz.get("questionTimeSeconds") or 0))
+    lobby_min = _lobby_minutes(quiz)
+    start_epoch = int(quiz["windowStartEpoch"])
     paper = {
         "testId": qid,
         "quizId": qid,
@@ -566,10 +632,15 @@ def _sanitized_student_paper(quiz: dict[str, Any]) -> dict[str, Any]:
         "subject": quiz.get("subject") or "Mixed / Daily MCQ",
         "windowStart": quiz["windowStart"],
         "windowEnd": quiz["windowEnd"],
-        "windowStartEpoch": int(quiz["windowStartEpoch"]),
+        "windowStartEpoch": start_epoch,
         "windowEndEpoch": int(quiz["windowEndEpoch"]),
+        "lobbyMinutes": lobby_min,
+        "lobbyOpenEpoch": start_epoch - lobby_min * 60_000,
+        "answerReleaseMode": _answer_release_mode(quiz),
         "durationMinutes": int(quiz.get("durationMinutes") or 30),
         "questionTimeSeconds": quiz_q_sec,
+        "totalQuestionSeconds": _quiz_total_question_seconds(quiz),
+        "solutionUnlockAt": _solution_unlock_epoch(quiz),
         "totalMarks": int(quiz.get("totalMarks") or len(quiz.get("questions") or [])),
         "questions": [
             {
@@ -644,6 +715,7 @@ async def live_quiz_pdf_health():
     extracted_count = 0
     separate_pdf_ok = False
     coaching_series_ok = False
+    multi_chapter_ok = False
     try:
         import pymupdf
         import pypdf  # noqa: F401
@@ -699,6 +771,23 @@ async def live_quiz_pdf_health():
             and len(solved_qs) == 1
             and solved_qs[0].get("correctOptionId") in {"A", "B", "C", "D"}
         )
+
+        # Multi-Chapter PDF self-test (restarted 1..2 numbering across Chapter 1 & Chapter 2)
+        mc_qs = parse_mcqs_from_text(
+            "Chapter 1: AS 2\n"
+            "1. AS 2 values inventories at:\n(A) Cost (B) Lower of cost and NRV (C) NRV (D) Market\n"
+            "2. Abnormal waste is:\n(A) Capitalised (B) Expensed in P&L (C) Deferred (D) Ignored\n"
+            "Chapter 2: AS 10\n"
+            "1. AS 10 deals with:\n(A) Intangibles (B) Leases (C) Property Plant and Equipment (D) Revenue\n"
+            "2. Land generally has:\n(A) 5 yr life (B) 10 yr life (C) 20 yr life (D) Unlimited useful life\n"
+            "ANSWER KEY\n"
+            "Chapter 1\n1. (B)\n2. (B)\n"
+            "Chapter 2\n1. (C)\n2. (D)"
+        )
+        multi_chapter_ok = bool(
+            len(mc_qs) == 4
+            and [q.get("correctOptionId") for q in mc_qs] == ["B", "B", "C", "D"]
+        )
     except Exception as exc:
         return {
             "ok": False,
@@ -707,18 +796,25 @@ async def live_quiz_pdf_health():
             "extractedQuestions": extracted_count,
             "separatePdfSelfTestOk": separate_pdf_ok,
             "coachingSeriesSelfTestOk": coaching_series_ok,
+            "multiChapterSelfTestOk": multi_chapter_ok,
             "error": type(exc).__name__,
         }
 
     return {
         "ok": bool(
-            has_pymupdf and has_pypdf and extracted_count == 1 and separate_pdf_ok and coaching_series_ok
+            has_pymupdf
+            and has_pypdf
+            and extracted_count == 1
+            and separate_pdf_ok
+            and coaching_series_ok
+            and multi_chapter_ok
         ),
         "pymupdf": has_pymupdf,
         "pypdf": has_pypdf,
         "extractedQuestions": extracted_count,
         "separatePdfSelfTestOk": separate_pdf_ok,
         "coachingSeriesSelfTestOk": coaching_series_ok,
+        "multiChapterSelfTestOk": multi_chapter_ok,
     }
 
 
@@ -960,20 +1056,35 @@ async def mentor_create_quiz(body: CreateLiveQuizBody, mentor=Depends(require_me
     questions, total_marks = _sanitize_questions_for_save(body.questions, require_keys=require_keys)
 
     q_timer_sec = max(0, int(body.questionTimeSeconds or 0))
-    dur_min = int(body.durationMinutes)
-    if q_timer_sec > 0 or any(int(q.get("timeSeconds") or 0) > 0 for q in questions):
-        total_q_sec = sum(int(q.get("timeSeconds") or q_timer_sec or 60) for q in questions)
-        min_needed_dur = max(1, (total_q_sec + 59) // 60)
-        if dur_min < min_needed_dur:
-            dur_min = min(240, min_needed_dur)
+    total_q_sec = _compute_total_question_seconds(questions, q_timer_sec)
+    lobby_min = max(0, min(120, int(body.lobbyMinutes if body.lobbyMinutes is not None else 5)))
+    ans_release_mode = _answer_release_mode({"answerReleaseMode": body.answerReleaseMode})
 
+    if total_q_sec > 0:
+        min_needed_dur = max(1, (total_q_sec + 59) // 60)
+        if body.durationMinutes is None:
+            dur_min = min(240, min_needed_dur)
+        else:
+            dur_min = int(body.durationMinutes)
+            if dur_min < min_needed_dur:
+                dur_min = min(240, min_needed_dur)
+            elif dur_min == 30 and min_needed_dur < 30 and not (body.windowEnd and body.windowEnd.strip()):
+                dur_min = min(240, min_needed_dur)
+    else:
+        dur_min = int(body.durationMinutes) if body.durationMinutes is not None else 30
+
+    default_span_ms = (
+        max(dur_min * 60_000, total_q_sec * 1000 + 60_000)
+        if total_q_sec > 0
+        else dur_min * 60_000
+    )
     end_ms = (
         _parse_iso_to_epoch_ms(body.windowEnd)
         if body.windowEnd and body.windowEnd.strip()
-        else start_ms + dur_min * 60_000
+        else start_ms + default_span_ms
     )
     if end_ms <= start_ms:
-        end_ms = start_ms + dur_min * 60_000
+        end_ms = start_ms + default_span_ms
 
     now_iso = _now_iso()
     quiz_id = f"LQ-{datetime.fromtimestamp(start_ms / 1000, tz=IST).strftime('%Y%m%d')}-{secrets.token_hex(3).upper()}"
@@ -989,6 +1100,9 @@ async def mentor_create_quiz(body: CreateLiveQuizBody, mentor=Depends(require_me
         "windowEndEpoch": end_ms,
         "durationMinutes": dur_min,
         "questionTimeSeconds": q_timer_sec,
+        "totalQuestionSeconds": total_q_sec,
+        "lobbyMinutes": lobby_min,
+        "answerReleaseMode": ans_release_mode,
         "maxParticipants": int(body.maxParticipants or DEFAULT_MAX_PARTICIPANTS),
         "visibility": body.visibility,
         "status": body.status,
@@ -1003,6 +1117,7 @@ async def mentor_create_quiz(body: CreateLiveQuizBody, mentor=Depends(require_me
     await db[LIVE_QUIZZES].insert_one(dict(doc))
     invalidate_live_quiz_caches(quiz_id)
     doc["phase"] = _quiz_phase(doc, _now_ms())
+    doc["solutionUnlockAt"] = _solution_unlock_epoch(doc)
     return {"ok": True, "quiz": doc}
 
 
@@ -1028,6 +1143,12 @@ async def mentor_patch_quiz(
         updates["maxParticipants"] = int(body.maxParticipants)
     if body.visibility is not None:
         updates["visibility"] = body.visibility
+    if body.lobbyMinutes is not None:
+        updates["lobbyMinutes"] = max(0, min(120, int(body.lobbyMinutes)))
+    if body.answerReleaseMode is not None:
+        updates["answerReleaseMode"] = _answer_release_mode(
+            {"answerReleaseMode": body.answerReleaseMode}
+        )
 
     eff_questions = existing.get("questions") or []
     if body.questions is not None:
@@ -1048,6 +1169,9 @@ async def mentor_patch_quiz(
     if body.questionTimeSeconds is not None:
         updates["questionTimeSeconds"] = q_timer_sec
 
+    total_q_sec = _compute_total_question_seconds(eff_questions, q_timer_sec)
+    updates["totalQuestionSeconds"] = total_q_sec
+
     start_ms = (
         _parse_iso_to_epoch_ms(body.windowStart)
         if body.windowStart is not None
@@ -1058,12 +1182,22 @@ async def mentor_patch_quiz(
         if body.durationMinutes is not None
         else int(existing.get("durationMinutes") or 30)
     )
-    if q_timer_sec > 0 or any(int(q.get("timeSeconds") or 0) > 0 for q in eff_questions):
-        total_q_sec = sum(int(q.get("timeSeconds") or q_timer_sec or 60) for q in eff_questions)
+    if total_q_sec > 0:
         min_needed_dur = max(1, (total_q_sec + 59) // 60)
         if dur_min < min_needed_dur:
             dur_min = min(240, min_needed_dur)
+        elif (
+            body.questionTimeSeconds is not None
+            and body.durationMinutes is None
+            and min_needed_dur < dur_min
+        ):
+            dur_min = min(240, min_needed_dur)
 
+    default_span_ms = (
+        max(dur_min * 60_000, total_q_sec * 1000 + 60_000)
+        if total_q_sec > 0
+        else dur_min * 60_000
+    )
     if body.windowEnd is not None and body.windowEnd.strip():
         end_ms = _parse_iso_to_epoch_ms(body.windowEnd)
     elif (
@@ -1072,11 +1206,11 @@ async def mentor_patch_quiz(
         or body.questionTimeSeconds is not None
         or body.questions is not None
     ):
-        end_ms = start_ms + dur_min * 60_000
+        end_ms = start_ms + default_span_ms
     else:
         end_ms = int(existing["windowEndEpoch"])
     if end_ms <= start_ms:
-        end_ms = start_ms + dur_min * 60_000
+        end_ms = start_ms + default_span_ms
 
     updates["windowStart"] = _epoch_ms_to_ist_iso(start_ms)
     updates["windowEnd"] = _epoch_ms_to_ist_iso(end_ms)
@@ -1088,6 +1222,7 @@ async def mentor_patch_quiz(
     invalidate_live_quiz_caches(quizId)
     updated = await db[LIVE_QUIZZES].find_one({"quizId": quizId}, {"_id": 0})
     updated["phase"] = _quiz_phase(updated, _now_ms())
+    updated["solutionUnlockAt"] = _solution_unlock_epoch(updated)
     return {"ok": True, "quiz": updated}
 
 
@@ -1106,6 +1241,8 @@ async def mentor_publish_quiz(
         if not q_models:
             raise HTTPException(status_code=400, detail="Add at least one question before publishing.")
         questions, total_marks = _sanitize_questions_for_save(q_models, require_keys=True)
+        q_timer_sec = max(0, int(quiz.get("questionTimeSeconds") or 0))
+        total_q_sec = _compute_total_question_seconds(questions, q_timer_sec)
         new_status = "published"
         await db[LIVE_QUIZZES].update_one(
             {"quizId": quizId},
@@ -1114,6 +1251,7 @@ async def mentor_publish_quiz(
                     "status": new_status,
                     "questions": questions,
                     "questionCount": len(questions),
+                    "totalQuestionSeconds": total_q_sec,
                     "totalMarks": total_marks,
                     "updatedAt": _now_iso(),
                 }
@@ -1126,10 +1264,16 @@ async def mentor_publish_quiz(
                 start_label = datetime.fromtimestamp(
                     int(quiz["windowStartEpoch"]) / 1000.0, tz=IST
                 ).strftime("%I:%M %p")
+                lobby_min = _lobby_minutes(quiz)
+                lobby_note = (
+                    f"Lobby opens {lobby_min} min{'s' if lobby_min != 1 else ''} before start."
+                    if lobby_min > 0
+                    else "Starts right at scheduled time."
+                )
                 push_service.spawn(
                     push_service.push_to_all(
                         f"⚡ Daily Live Quiz: {quiz['title']}",
-                        f"Starts at {start_label} IST ({quiz['group']}). Lobby opens 5 mins before start.",
+                        f"Starts at {start_label} IST ({quiz['group']}). {lobby_note}",
                         link="livequiz",
                         tag=f"livequiz-{quizId}",
                         batch="All Batches",
@@ -1373,6 +1517,8 @@ async def student_list_quizzes(
         phase = _quiz_phase(q, now_ms)
         my_att = attempts_by_qid.get(qid)
         join_cnt = await _cached_join_count(db, qid)
+        lobby_min = _lobby_minutes(q)
+        start_epoch = int(q["windowStartEpoch"])
         item = {
             "testId": qid,
             "quizId": qid,
@@ -1381,10 +1527,14 @@ async def student_list_quizzes(
             "subject": q.get("subject") or "Mixed / Daily MCQ",
             "windowStart": q["windowStart"],
             "windowEnd": q["windowEnd"],
-            "windowStartEpoch": int(q["windowStartEpoch"]),
+            "windowStartEpoch": start_epoch,
             "windowEndEpoch": int(q["windowEndEpoch"]),
+            "lobbyMinutes": lobby_min,
+            "lobbyOpenEpoch": start_epoch - lobby_min * 60_000,
+            "answerReleaseMode": _answer_release_mode(q),
             "durationMinutes": int(q.get("durationMinutes") or 30),
             "questionTimeSeconds": max(0, int(q.get("questionTimeSeconds") or 0)),
+            "totalQuestionSeconds": _quiz_total_question_seconds(q),
             "questionCount": int(q.get("questionCount") or 0),
             "totalMarks": int(q.get("totalMarks") or q.get("questionCount") or 0),
             "maxParticipants": int(q.get("maxParticipants") or DEFAULT_MAX_PARTICIPANTS),
@@ -1394,7 +1544,7 @@ async def student_list_quizzes(
             "attempted": bool(my_att and my_att.get("status") == "submitted"),
             "joined": bool(my_att is not None),
             "myScore": int(my_att["score"]) if my_att and my_att.get("status") == "submitted" else None,
-            "solutionUnlockAt": _solution_unlock_epoch(q),
+            "solutionUnlockAt": _solution_unlock_epoch(q, my_att),
         }
         serialized.append(item)
 
@@ -1498,8 +1648,19 @@ async def student_join_lobby(request: Request, body: StudentQuizRequest):
 
     start_ms = int(quiz["windowStartEpoch"])
     end_ms = int(quiz["windowEndEpoch"])
-    if now_ms < start_ms - JOIN_LEAD_MS:
-        raise HTTPException(status_code=409, detail="Lobby opens 5 minutes before the quiz starts.")
+    lobby_min = _lobby_minutes(quiz)
+    lobby_ms = lobby_min * 60_000
+    if now_ms < start_ms - lobby_ms:
+        if lobby_min <= 0:
+            raise HTTPException(
+                status_code=409,
+                detail="This quiz starts directly at the scheduled start time (no pre-quiz lobby).",
+            )
+        unit = "minute" if lobby_min == 1 else "minutes"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Lobby opens {lobby_min} {unit} before the quiz starts.",
+        )
     if now_ms > end_ms:
         raise HTTPException(status_code=409, detail="This Live Quiz window has closed.")
 
@@ -1518,8 +1679,15 @@ async def student_join_lobby(request: Request, body: StudentQuizRequest):
         "alreadySubmitted": att.get("status") == "submitted",
         "windowStart": quiz["windowStart"],
         "windowEnd": quiz["windowEnd"],
+        "windowStartEpoch": start_ms,
+        "windowEndEpoch": end_ms,
+        "lobbyMinutes": lobby_min,
+        "lobbyOpenEpoch": start_ms - lobby_ms,
+        "answerReleaseMode": _answer_release_mode(quiz),
         "durationMinutes": int(quiz.get("durationMinutes") or 30),
         "questionTimeSeconds": max(0, int(quiz.get("questionTimeSeconds") or 0)),
+        "totalQuestionSeconds": _quiz_total_question_seconds(quiz),
+        "solutionUnlockAt": _solution_unlock_epoch(quiz, att),
     }
 
 
@@ -1686,6 +1854,11 @@ async def student_submit_quiz(request: Request, body: StudentSubmitRequest):
             return_exceptions=True,
         )
 
+    submitted_att_view = {
+        **att,
+        "status": "submitted",
+        "submittedAtEpoch": now_ms,
+    }
     return {
         "ok": True,
         "alreadySubmitted": False,
@@ -1695,7 +1868,8 @@ async def student_submit_quiz(request: Request, body: StudentSubmitRequest):
         "wrongCount": wrong_cnt,
         "skippedCount": skipped_cnt,
         "timeSeconds": time_seconds,
-        "solutionUnlockAt": _solution_unlock_epoch(quiz),
+        "answerReleaseMode": _answer_release_mode(quiz),
+        "solutionUnlockAt": _solution_unlock_epoch(quiz, submitted_att_view),
         "liveQuizToken": lq_token,
     }
 
@@ -1749,7 +1923,8 @@ async def student_quiz_result(request: Request, body: StudentQuizRequest):
         "rank": my_rank,
         "participants": len(out_rows),
         "timeSeconds": int(my_att.get("timeSeconds") or 0),
-        "solutionUnlockAt": _solution_unlock_epoch(quiz),
+        "answerReleaseMode": _answer_release_mode(quiz),
+        "solutionUnlockAt": _solution_unlock_epoch(quiz, my_att),
         "serverNow": _now_ms(),
         "liveQuizToken": lq_token,
         "rows": out_rows,
@@ -1778,7 +1953,7 @@ async def student_quiz_review(request: Request, body: StudentQuizRequest):
     if not my_att:
         raise HTTPException(status_code=404, detail="Submit the quiz first to review answers.")
 
-    unlock_at = _solution_unlock_epoch(quiz)
+    unlock_at = _solution_unlock_epoch(quiz, my_att)
     unlocked = now_ms >= unlock_at
     answers = my_att.get("answers") or {}
     questions_out: list[dict[str, Any]] = []
@@ -1809,6 +1984,7 @@ async def student_quiz_review(request: Request, body: StudentQuizRequest):
         "group": quiz.get("group") or "Both Groups",
         "score": int(my_att.get("score") or 0),
         "total": int(quiz.get("totalMarks") or my_att.get("totalMarks") or 0),
+        "answerReleaseMode": _answer_release_mode(quiz),
         "solutionUnlockAt": unlock_at,
         "serverNow": now_ms,
         "unlocked": unlocked,

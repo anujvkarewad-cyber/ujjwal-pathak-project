@@ -379,4 +379,75 @@ describe('LiveQuizStudio', () => {
     );
     expect(container.textContent).toContain('Auto-converted 1 solved topic-wise question');
   });
+
+  it('auto-fits durationMinutes to per-question pace (15x15s = 4m, not 30m) and sends lobbyMinutes & answerReleaseMode', async () => {
+    const fifteenQs = Array.from({ length: 15 }, (_, idx) => ({
+      id: `Q${idx + 1}`,
+      prompt: `Question ${idx + 1} stem`,
+      options: [
+        { id: 'A', text: 'Opt A' },
+        { id: 'B', text: 'Opt B' },
+        { id: 'C', text: 'Opt C' },
+        { id: 'D', text: 'Opt D' },
+      ],
+      correctOptionId: 'B',
+      explanation: 'Exp',
+      marks: 1,
+    }));
+    parseLiveQuizPdf.mockResolvedValueOnce({
+      ok: true,
+      pageCount: 3,
+      questionCount: 15,
+      missingAnswerCount: 0,
+      questions: fifteenQs,
+    });
+    createMentorLiveQuiz.mockResolvedValueOnce({ ok: true, quiz: { quizId: 'LQ-15S' } });
+
+    await act(async () => {
+      root.render(<LiveQuizStudio />);
+    });
+    await flush();
+
+    await act(async () => {
+      container.querySelector('[data-testid="new-live-quiz-tab"]').click();
+    });
+
+    const qInput = container.querySelector('[data-testid="upload-daily-mcq-pdf-label"] input[type="file"]');
+    const qFile = new File(['%PDF-1.4'], 'Rapid_15Q.pdf', { type: 'application/pdf' });
+    await act(async () => {
+      Object.defineProperty(qInput, 'files', { value: [qFile], configurable: true });
+      qInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+
+    const timerSelect = container.querySelector('[data-testid="question-timer-select"]');
+    await act(async () => {
+      timerSelect.value = '15';
+      timerSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+
+    const lobbySelect = container.querySelector('[data-testid="lobby-minutes-select"]');
+    await act(async () => {
+      lobbySelect.value = '15';
+      lobbySelect.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await flush();
+
+    expect(container.textContent).toContain('No 30m wait');
+
+    await act(async () => {
+      container.querySelector('[data-testid="publish-live-quiz-btn"]').click();
+    });
+    await flush();
+
+    expect(createMentorLiveQuiz).toHaveBeenCalledWith(
+      expect.objectContaining({
+        questionTimeSeconds: 15,
+        durationMinutes: 4,
+        lobbyMinutes: 15,
+        answerReleaseMode: 'on_quiz_end',
+      })
+    );
+  });
 });

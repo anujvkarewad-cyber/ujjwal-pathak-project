@@ -10,3 +10,4 @@ export const getWorkspacePlan = id => apiCall(`/api/mentor-workspace/plans/${enc
 export const getWorkspaceAnnouncements = () => apiCall('/api/mentor-workspace/announcements');
 
 export const reconcileWorkspacePlan = id => apiCall(`/api/mentor-workspace/plans/${encodeURIComponent(id)}/reconcile`, { method: 'POST', body: { confirm: 'RECONCILE' } });
+export const resolveWorkspacePlan = id => apiCall(`/api/mentor-workspace/plans/${encodeURIComponent(id)}/resolve`, { method: 'POST', body: { confirm: 'RESOLVE' } });
