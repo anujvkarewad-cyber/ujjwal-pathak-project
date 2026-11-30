@@ -593,8 +593,8 @@ export default function AccessOffStudents() {
                                     </div>
                                     {Array.isArray(s.recentTrackerDays) && s.recentTrackerDays.length > 0 && (
                                       <div
-                                        className="mt-1.5 flex items-center gap-1 flex-wrap"
-                                        title="Last 15 days Daily Tracker submissions"
+                                        className="mt-1.5 flex items-center gap-1 flex-wrap max-w-[260px]"
+                                        title="Last 20 days Daily Tracker submissions"
                                       >
                                         {s.recentTrackerDays.map((d) => (
                                           <div
