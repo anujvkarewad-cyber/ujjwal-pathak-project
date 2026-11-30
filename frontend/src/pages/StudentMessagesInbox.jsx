@@ -9,12 +9,18 @@ import {
   Send,
   Settings,
 } from 'lucide-react';
+import { getToken } from '../api/backendClient';
 import { cn } from '../lib/utils';
 
 async function msgFetch(path, options = {}) {
+  const token = getToken();
   const resp = await fetch(`/api${path}`, {
     credentials: 'include',
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(options.headers || {}),
+    },
     ...options,
   });
   const data = await resp.json().catch(() => ({}));

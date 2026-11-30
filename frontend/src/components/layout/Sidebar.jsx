@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { NavLink } from "react-router-dom";
+import { getToken } from "../../api/backendClient";
 import {
   LayoutDashboard,
   MessageSquare,
@@ -193,7 +194,11 @@ export default function Sidebar({ open, onClose }) {
     let active = true;
     const fetchUnread = async () => {
       try {
-        const resp = await fetch("/api/messages/inbox", { credentials: "include" });
+        const token = getToken();
+        const resp = await fetch("/api/messages/inbox", {
+          credentials: "include",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
         if (!resp.ok) return;
         const data = await resp.json();
         const list = data?.threads || [];
