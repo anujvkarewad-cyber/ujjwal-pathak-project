@@ -48,6 +48,15 @@ export default function StudentMessagesInbox() {
   const [waStatus, setWaStatus] = useState('');
   const [waSaving, setWaSaving] = useState(false);
 
+  // Telegram Bot alert settings
+  const [showTgConfig, setShowTgConfig] = useState(false);
+  const [tgChatId, setTgChatId] = useState('');
+  const [tgBotToken, setTgBotToken] = useState('');
+  const [tgHasToken, setTgHasToken] = useState(false);
+  const [tgEnabled, setTgEnabled] = useState(false);
+  const [tgStatus, setTgStatus] = useState('');
+  const [tgSaving, setTgSaving] = useState(false);
+
   const loadInbox = useCallback(async () => {
     try {
       const data = await msgFetch('/messages/inbox');
@@ -75,12 +84,24 @@ export default function StudentMessagesInbox() {
     }
   }, []);
 
+  const loadTgConfig = useCallback(async () => {
+    try {
+      const data = await msgFetch('/messages/telegram-alert-config');
+      setTgChatId(data?.chatId || '');
+      setTgHasToken(Boolean(data?.hasBotToken));
+      setTgEnabled(Boolean(data?.enabled));
+    } catch {
+      // ignore
+    }
+  }, []);
+
   useEffect(() => {
     loadInbox();
     loadWaConfig();
+    loadTgConfig();
     const id = setInterval(loadInbox, 20000);
     return () => clearInterval(id);
-  }, [loadInbox, loadWaConfig]);
+  }, [loadInbox, loadWaConfig, loadTgConfig]);
 
   const filteredThreads = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -154,6 +175,39 @@ export default function StudentMessagesInbox() {
     }
   };
 
+  const handleSaveTgConfig = async (e) => {
+    e.preventDefault();
+    setTgSaving(true);
+    setTgStatus('');
+    try {
+      const data = await msgFetch('/messages/telegram-alert-config', {
+        method: 'POST',
+        body: JSON.stringify({
+          chatId: tgChatId,
+          botToken: tgBotToken,
+          enabled: tgEnabled,
+        }),
+      });
+      setTgHasToken(Boolean(data?.hasBotToken));
+      setTgBotToken('');
+      setTgStatus('Saved! Telegram alerts updated.');
+    } catch (err) {
+      setTgStatus(err?.message || 'Failed to save.');
+    } finally {
+      setTgSaving(false);
+    }
+  };
+
+  const handleTestTg = async () => {
+    setTgStatus('Sending test Telegram alert...');
+    try {
+      const data = await msgFetch('/messages/telegram-alert-test', { method: 'POST' });
+      setTgStatus(data?.detail || 'Test Telegram alert sent!');
+    } catch (err) {
+      setTgStatus(err?.message || 'Test failed.');
+    }
+  };
+
   return (
     <div className="p-4 md:p-6 max-w-7xl mx-auto space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -172,21 +226,101 @@ export default function StudentMessagesInbox() {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowWaConfig((v) => !v)}
-          className={cn(
-            'inline-flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold border transition-colors',
-            waEnabled
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-300'
-              : 'bg-white border-slate-200 text-slate-700 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-200',
-          )}
-        >
-          <Bell className="w-3.5 h-3.5" />
-          WhatsApp Alerts: {waEnabled ? 'ON' : 'OFF'}
-          <Settings className="w-3.5 h-3.5 opacity-70" />
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowTgConfig((v) => !v)}
+            className={cn(
+              'inline-flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold border transition-colors',
+              tgEnabled
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-300'
+                : 'bg-white border-slate-200 text-slate-700 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-200',
+            )}
+          >
+            <Bell className="w-3.5 h-3.5" />
+            Telegram Alerts: {tgEnabled ? 'ON' : 'OFF'}
+            <Settings className="w-3.5 h-3.5 opacity-70" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setShowWaConfig((v) => !v)}
+            className={cn(
+              'inline-flex items-center gap-2 px-3 py-2 rounded-lg text-xs font-semibold border transition-colors',
+              waEnabled
+                ? 'bg-emerald-50 border-emerald-200 text-emerald-800 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-300'
+                : 'bg-white border-slate-200 text-slate-700 dark:bg-slate-900 dark:border-slate-700 dark:text-slate-200',
+            )}
+          >
+            <Bell className="w-3.5 h-3.5" />
+            WhatsApp Alerts: {waEnabled ? 'ON' : 'OFF'}
+            <Settings className="w-3.5 h-3.5 opacity-70" />
+          </button>
+        </div>
       </div>
+
+      {showTgConfig && (
+        <form
+          onSubmit={handleSaveTgConfig}
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3"
+        >
+          <div className="flex items-center justify-between">
+            <div className="text-sm font-semibold text-slate-900 dark:text-white">
+              Telegram Bot Alert Setup (100% Free &amp; Instant)
+            </div>
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+              <input
+                type="checkbox"
+                checked={tgEnabled}
+                onChange={(e) => setTgEnabled(e.target.checked)}
+                className="rounded border-slate-300"
+              />
+              Enable Telegram Alerts
+            </label>
+          </div>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            1. Open <b>@BotFather</b> on Telegram → send <code className="px-1 py-0.5 bg-slate-100 dark:bg-slate-800 rounded">/newbot</code> → copy your <b>Bot Token</b> (and send <b>/start</b> to your new bot). 2. Open <b>@userinfobot</b> on Telegram → copy your numeric <b>Id</b> (Chat ID).
+          </p>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <input
+              type="text"
+              value={tgChatId}
+              onChange={(e) => setTgChatId(e.target.value)}
+              placeholder="Telegram Chat ID (e.g. 123456789)"
+              className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+            />
+            <input
+              type="password"
+              value={tgBotToken}
+              onChange={(e) => setTgBotToken(e.target.value)}
+              placeholder={tgHasToken ? 'Bot Token saved (leave blank to keep)' : 'Telegram Bot Token'}
+              className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs"
+            />
+            <div className="flex items-center gap-2">
+              <button
+                type="submit"
+                disabled={tgSaving}
+                className="h-9 px-4 rounded-lg bg-[#2563EB] text-white text-xs font-semibold hover:bg-blue-700 disabled:opacity-50"
+              >
+                {tgSaving ? 'Saving...' : 'Save'}
+              </button>
+              <button
+                type="button"
+                onClick={handleTestTg}
+                className="h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold hover:bg-slate-50 dark:hover:bg-slate-800"
+              >
+                Send Test
+              </button>
+            </div>
+          </div>
+          {tgStatus && (
+            <div className="text-xs font-medium text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              {tgStatus}
+            </div>
+          )}
+        </form>
+      )}
 
       {showWaConfig && (
         <form

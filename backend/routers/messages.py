@@ -128,6 +128,7 @@ async def alert_mentor(db, student_id: str, who: str, text: str, unread: int, ba
             logger.warning("mentor alert push failed for %s (%s)", pager, type(exc).__name__)
     try:
         asyncio.create_task(_fire_callmebot_if_enabled(db, who, student_id, where, text, unread))
+        asyncio.create_task(_fire_telegram_if_enabled(db, who, student_id, where, text, unread))
     except Exception:
         pass
     try:
@@ -301,4 +302,50 @@ async def test_whatsapp_alert(claims: dict = Depends(require_mentor)):
     if not ok:
         raise HTTPException(status_code=502, detail=f"CallMeBot failed: {detail}")
     return {"ok": True, "detail": "Test WhatsApp alert sent!"}  # CallMeBot ready
+
+
+@router.get("/telegram-alert-config")
+async def get_telegram_alert_config(claims: dict = Depends(require_mentor)):
+    db = get_db()
+    cfg = await db["mentor_settings"].find_one({"_id": TELEGRAM_DOC_ID}) or {}
+    tok = str(cfg.get("botToken") or "")
+    return {
+        "chatId": str(cfg.get("chatId") or ""),
+        "hasBotToken": bool(tok),
+        "enabled": bool(cfg.get("enabled")),
+    }
+
+
+@router.post("/telegram-alert-config")
+async def save_telegram_alert_config(body: dict, claims: dict = Depends(require_mentor)):
+    db = get_db()
+    existing = await db["mentor_settings"].find_one({"_id": TELEGRAM_DOC_ID}) or {}
+    chat_id = str(body.get("chatId") or existing.get("chatId") or "").strip()
+    new_tok = str(body.get("botToken") or "").strip()
+    bot_token = new_tok if new_tok else str(existing.get("botToken") or "")
+    enabled = bool(body.get("enabled"))
+    await db["mentor_settings"].update_one(
+        {"_id": TELEGRAM_DOC_ID},
+        {"$set": {"chatId": chat_id, "botToken": bot_token, "enabled": enabled, "updatedAt": _now()}},
+        upsert=True,
+    )
+    return {"ok": True, "chatId": chat_id, "hasBotToken": bool(bot_token), "enabled": enabled}
+
+
+@router.post("/telegram-alert-test")
+async def test_telegram_alert(claims: dict = Depends(require_mentor)):
+    db = get_db()
+    cfg = await db["mentor_settings"].find_one({"_id": TELEGRAM_DOC_ID}) or {}
+    tok = str(cfg.get("botToken") or "").strip()
+    cid = str(cfg.get("chatId") or "").strip()
+    if not tok or not cid:
+        raise HTTPException(status_code=400, detail="Save your Telegram Bot Token & Chat ID first.")
+    ok, detail = await _send_telegram_message(
+        tok,
+        cid,
+        "Test Alert: UPM Mentor Dashboard Telegram notifications are active!",
+    )
+    if not ok:
+        raise HTTPException(status_code=502, detail=f"Telegram failed: {detail}")
+    return {"ok": True, "detail": "Test Telegram alert sent!"}
     return {"ok": True, "message": message}
