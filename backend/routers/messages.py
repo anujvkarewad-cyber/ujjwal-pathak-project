@@ -300,5 +300,5 @@ async def test_whatsapp_alert(claims: dict = Depends(require_mentor)):
     )
     if not ok:
         raise HTTPException(status_code=502, detail=f"CallMeBot failed: {detail}")
-    return {"ok": True, "detail": "Test WhatsApp alert sent!"}
+    return {"ok": True, "detail": "Test WhatsApp alert sent!"}  # CallMeBot ready
     return {"ok": True, "message": message}
