@@ -3359,3 +3359,4 @@ index 5860d9b..4a1a8ff 100644
    assert.match(style, /\.lqsoon-banner/, "style.css must also style .lqsoon-banner");
 
 
+
