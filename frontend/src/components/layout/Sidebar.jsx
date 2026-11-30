@@ -1,6 +1,8 @@
+import React, { useEffect, useState } from "react";
 import { NavLink } from "react-router-dom";
 import {
   LayoutDashboard,
+  MessageSquare,
   Users,
   Settings,
   GraduationCap,
@@ -52,6 +54,13 @@ const NAV = [
     label: "Access OFF Students",
     icon: PowerOff,
     testid: "nav-access-off-students",
+  },
+  {
+    to: "/messages",
+    label: "Messages",
+    icon: MessageSquare,
+    testid: "nav-messages",
+    showUnread: true,
   },
   {
     to: "/notes-inbox",
@@ -178,6 +187,30 @@ const ANALYTICS_NAV = [
 ];
 
 export default function Sidebar({ open, onClose }) {
+  const [unreadMessagesCount, setUnreadMessagesCount] = useState(0);
+
+  useEffect(() => {
+    let active = true;
+    const fetchUnread = async () => {
+      try {
+        const resp = await fetch("/api/messages/inbox", { credentials: "include" });
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const list = data?.threads || [];
+        const total = list.reduce((sum, t) => sum + (Number(t.unreadCount) || 0), 0);
+        if (active) setUnreadMessagesCount(total);
+      } catch {
+        // ignore
+      }
+    };
+    fetchUnread();
+    const id = setInterval(fetchUnread, 30000);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, []);
+
   return (
     <>
       {open && (
@@ -239,7 +272,7 @@ export default function Sidebar({ open, onClose }) {
                 {GroupIcon && <GroupIcon className="w-3 h-3" />}
                 {title}
               </div>
-              {items.map(({ to, label, icon: Icon, testid }) => (
+              {items.map(({ to, label, icon: Icon, testid, showUnread }) => (
                 <NavLink
                   key={to}
                   to={to}
@@ -257,7 +290,12 @@ export default function Sidebar({ open, onClose }) {
                   }
                 >
                   <Icon className="w-[18px] h-[18px]" strokeWidth={2} />
-                  <span>{label}</span>
+                  <span className="flex-1">{label}</span>
+                  {showUnread && unreadMessagesCount > 0 && (
+                    <span className="px-1.5 py-0.5 text-[10px] font-bold rounded-full bg-rose-600 text-white">
+                      {unreadMessagesCount}
+                    </span>
+                  )}
                 </NavLink>
               ))}
             </details>
