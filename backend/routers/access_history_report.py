@@ -365,6 +365,7 @@ def _student_record_from_intervals(
     stats: Dict[str, Any],
     last_tracker_date: Optional[date] = None,
     today_ist: Optional[date] = None,
+    submitted_dates: Optional[set] = None,
 ) -> Dict[str, Any]:
     currently_off = acc.get("accessEnabled") is False
     closed_intervals = [iv for iv in intervals if not iv["active"]]
@@ -388,6 +389,16 @@ def _student_record_from_intervals(
 
     ref_today_ist = today_ist or datetime.now(IST).date()
     tracker_meta = _last_tracker_fields(last_tracker_date, ref_today_ist)
+    sub_set = submitted_dates or set()
+    recent_tracker_days = []
+    for offset in range(14, -1, -1):
+        d = ref_today_ist - timedelta(days=offset)
+        recent_tracker_days.append({
+            "date": d.isoformat(),
+            "day": str(d.day),
+            "dow": d.strftime("%a"),
+            "submitted": d in sub_set,
+        })
 
     return {
         "id": sid,
@@ -418,6 +429,7 @@ def _student_record_from_intervals(
         "attendance": float((stats or {}).get("attendance") or 0),
         "studyHours": float((stats or {}).get("averageHours") or 0),
         **tracker_meta,
+        "recentTrackerDays": recent_tracker_days,
         "intervals": intervals,
     }
 
@@ -555,22 +567,35 @@ async def build_access_history_report(
         if sid:
             events_by_sid.setdefault(sid, []).append(ev)
 
-    stats_by_id: Dict[str, Dict[str, Any]] = {}
-    async for doc in db[DASHBOARD_STUDENTS].find({}, {"_id": 0, "studentId": 1, "stats": 1}):
-        sid = str(doc.get("studentId") or "").strip().upper()
-        if sid:
-            stats_by_id[sid] = doc.get("stats") or {}
-
     today_ist = now.astimezone(IST).date()
-    last_tracker_by_sid: Dict[str, date] = {}
-    if "student_study_logs" in (await db.list_collection_names() if hasattr(db, "list_collection_names") else []):
-        async for doc in db["student_study_logs"].find({}, {"_id": 0, "studentId": 1, "date": 1}):
-            sid = str(doc.get("studentId") or "").strip().upper()
-            d = _parse_tracker_day_str(doc.get("date"))
-            if sid and d and d <= today_ist:
-                prev = last_tracker_by_sid.get(sid)
-                if prev is None or d > prev:
-                    last_tracker_by_sid[sid] = d
+    submitted_dates_by_sid: Dict[str, set] = {}
+    stats_by_id: Dict[str, Dict[str, Any]] = {}
+    async for doc in db[DASHBOARD_STUDENTS].find({}, {"_id": 0, "studentId": 1, "stats": 1, "studyLog": 1}):
+        sid = str(doc.get("studentId") or "").strip().upper()
+        if not sid:
+            continue
+        stats_by_id[sid] = doc.get("stats") or {}
+        for row in doc.get("studyLog") or []:
+            if not isinstance(row, dict):
+                continue
+            d = _parse_tracker_day_str(row.get("date"))
+            if d and d <= today_ist:
+                submitted_dates_by_sid.setdefault(sid, set()).add(d)
+
+    # Also merge Google Sheet tracker form submissions (best-effort)
+    try:
+        from routers import student_dashboard as sd_mod
+        if hasattr(sd_mod, "_fetch_tracker_form_rows"):
+            form_rows = await sd_mod._fetch_tracker_form_rows()
+            for row in form_rows or []:
+                sid = str(row.get("studentId") or "").strip().upper()
+                d = row.get("date")
+                if isinstance(d, str):
+                    d = _parse_tracker_day_str(d)
+                if sid and d and d <= today_ist:
+                    submitted_dates_by_sid.setdefault(sid, set()).add(d)
+    except Exception:
+        pass
 
     records: List[Dict[str, Any]] = []
     seen_sids = set()
@@ -585,14 +610,17 @@ async def build_access_history_report(
         intervals = build_student_intervals(evs, acc, now_utc=now)
         if not intervals and acc.get("accessEnabled") is not False:
             continue
+        sub_dates = submitted_dates_by_sid.get(sid, set())
+        last_d = max(sub_dates) if sub_dates else None
         records.append(
             _student_record_from_intervals(
                 sid,
                 acc,
                 intervals,
                 stats_by_id.get(sid, {}),
-                last_tracker_date=last_tracker_by_sid.get(sid),
+                last_tracker_date=last_d,
                 today_ist=today_ist,
+                submitted_dates=sub_dates,
             )
         )
 

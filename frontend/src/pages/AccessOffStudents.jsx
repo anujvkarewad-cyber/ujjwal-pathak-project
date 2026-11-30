@@ -591,6 +591,34 @@ export default function AccessOffStudents() {
                                     <div className="text-xs text-slate-500 dark:text-slate-400">
                                       {s.studentId}
                                     </div>
+                                    {Array.isArray(s.recentTrackerDays) && s.recentTrackerDays.length > 0 && (
+                                      <div
+                                        className="mt-1.5 flex items-center gap-1 flex-wrap"
+                                        title="Last 15 days Daily Tracker submissions"
+                                      >
+                                        {s.recentTrackerDays.map((d) => (
+                                          <div
+                                            key={d.date}
+                                            title={`${d.date} (${d.dow}): ${d.submitted ? 'Submitted' : 'Not submitted'}`}
+                                            className="flex flex-col items-center"
+                                          >
+                                            <span className="text-[9px] leading-none text-slate-400 dark:text-slate-500 mb-0.5">
+                                              {d.day}
+                                            </span>
+                                            <span
+                                              className={cn(
+                                                'w-4 h-4 rounded-full inline-flex items-center justify-center text-[10px] font-bold leading-none',
+                                                d.submitted
+                                                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
+                                                  : 'bg-rose-100 text-rose-600 dark:bg-rose-950/50 dark:text-rose-400',
+                                              )}
+                                            >
+                                              {d.submitted ? '✓' : '×'}
+                                            </span>
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
                                   </div>
                                 </div>
                               </td>

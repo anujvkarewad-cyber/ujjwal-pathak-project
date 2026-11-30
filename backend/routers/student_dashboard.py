@@ -4874,14 +4874,29 @@ async def students_access_off(_mentor=Depends(require_mentor)):
 
     now_dt = datetime.now(timezone.utc)
     today_ist = now_dt.astimezone(IST).date()
-    last_tracker_by_sid: dict[str, date] = {}
-    async for doc in db.student_study_logs.find({}, {"_id": 0, "studentId": 1, "date": 1}):
+    submitted_dates_by_sid: dict[str, set[date]] = {}
+    async for doc in db[DASHBOARD_STUDENTS].find({}, {"_id": 0, "studentId": 1, "studyLog": 1}):
         sid = str(doc.get("studentId") or "").strip().upper()
-        d = access_report_lib._parse_tracker_day_str(doc.get("date"))
-        if sid and d and d <= today_ist:
-            prev = last_tracker_by_sid.get(sid)
-            if prev is None or d > prev:
-                last_tracker_by_sid[sid] = d
+        if not sid:
+            continue
+        for row in doc.get("studyLog") or []:
+            if not isinstance(row, dict):
+                continue
+            d = access_report_lib._parse_tracker_day_str(row.get("date"))
+            if d and d <= today_ist:
+                submitted_dates_by_sid.setdefault(sid, set()).add(d)
+
+    try:
+        form_rows = await _fetch_tracker_form_rows()
+        for row in form_rows or []:
+            sid = str(row.get("studentId") or "").strip().upper()
+            d = row.get("date")
+            if isinstance(d, str):
+                d = access_report_lib._parse_tracker_day_str(d)
+            if sid and d and d <= today_ist:
+                submitted_dates_by_sid.setdefault(sid, set()).add(d)
+    except Exception:
+        pass
 
     items = []
     for acc in accounts:
@@ -4892,13 +4907,16 @@ async def students_access_off(_mentor=Depends(require_mentor)):
         intervals = access_report_lib.build_student_intervals(
             events_by_sid.get(sid, []), acc, now_utc=now_dt
         )
+        sub_dates = submitted_dates_by_sid.get(sid, set())
+        last_d = max(sub_dates) if sub_dates else None
         enriched = access_report_lib._student_record_from_intervals(
             sid,
             acc,
             intervals,
             stats,
-            last_tracker_date=last_tracker_by_sid.get(sid),
+            last_tracker_date=last_d,
             today_ist=today_ist,
+            submitted_dates=sub_dates,
         )
         items.append({
             "id": sid,
@@ -4924,6 +4942,7 @@ async def students_access_off(_mentor=Depends(require_mentor)):
             "lastTrackerLabel": enriched["lastTrackerLabel"],
             "daysSinceLastTracker": enriched["daysSinceLastTracker"],
             "daysSinceLastTrackerLabel": enriched["daysSinceLastTrackerLabel"],
+            "recentTrackerDays": enriched["recentTrackerDays"],
             "intervals": enriched["intervals"],
         })
 
