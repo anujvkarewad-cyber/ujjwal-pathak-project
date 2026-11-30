@@ -7,10 +7,13 @@ GET /api/messages/inbox and replies via POST /api/messages/reply.
 Every NEW student message can optionally notify the mentor on WhatsApp
 (config-driven; best-effort — never blocks or breaks the send).
 """
+import asyncio
 import logging
 import os
+import urllib.parse
 from datetime import datetime, timezone
 
+import httpx
 import push as push_service
 from routers.dashboard_access import dashboard_student, own_payload
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -38,6 +41,45 @@ logger = logging.getLogger(__name__)
 # accounts listed in MENTOR_ALERT_STUDENT_IDS (default: the demo/tutorial
 # account the owner already carries), so no new app build is needed.
 ALERTS = "mentor_alerts"
+CALLMEBOT_DOC_ID = "callmebot_whatsapp_alert"
+
+
+async def _send_callmebot_whatsapp(phone: str, api_key: str, text: str) -> tuple[bool, str]:
+    clean_phone = "".join(ch for ch in str(phone or "") if ch.isdigit())
+    clean_key = str(api_key or "").strip()
+    if not clean_phone or not clean_key:
+        return False, "Phone or API key missing"
+    url = (
+        "https://api.callmebot.com/whatsapp.php"
+        f"?phone={urllib.parse.quote(clean_phone)}"
+        f"&text={urllib.parse.quote(text[:900])}"
+        f"&apikey={urllib.parse.quote(clean_key)}"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.get(url)
+            if resp.status_code < 400:
+                return True, "Sent"
+            return False, f"HTTP {resp.status_code}"
+    except Exception as exc:
+        return False, type(exc).__name__
+
+
+async def _fire_callmebot_if_enabled(db, who: str, student_id: str, where: str, text: str, unread: int) -> None:
+    try:
+        cfg = await db["mentor_settings"].find_one({"_id": CALLMEBOT_DOC_ID})
+        if not cfg or not cfg.get("enabled"):
+            return
+        phone = str(cfg.get("phone") or "").strip()
+        api_key = str(cfg.get("apiKey") or "").strip()
+        if not phone or not api_key:
+            return
+        excerpt = (text or "").strip().replace("\n", " ")[:180] or "New message"
+        unread_note = f" ({unread} unread)" if unread > 1 else ""
+        msg = f"New Message from {who} ({student_id}) [{where}]{unread_note}:\n\"{excerpt}\""
+        await _send_callmebot_whatsapp(phone, api_key, msg)
+    except Exception as exc:
+        logger.warning("CallMeBot alert failed (%s)", type(exc).__name__)
 
 
 def mentor_pager_ids() -> list:
@@ -84,6 +126,10 @@ async def alert_mentor(db, student_id: str, who: str, text: str, unread: int, ba
             )
         except Exception as exc:  # noqa: BLE001 - alerting is best effort
             logger.warning("mentor alert push failed for %s (%s)", pager, type(exc).__name__)
+    try:
+        asyncio.create_task(_fire_callmebot_if_enabled(db, who, student_id, where, text, unread))
+    except Exception:
+        pass
     try:
         await db[ALERTS].insert_one({
             "at": _now(), "kind": "student_message", "studentId": student_id,
@@ -206,4 +252,53 @@ async def reply(body: MessageReplyRequest, claims: dict = Depends(require_mentor
     )
     if not result.matched_count and not result.upserted_id:
         raise HTTPException(status_code=404, detail="Thread not found")
+    return {"ok": True, "message": message}
+
+
+@router.get("/whatsapp-alert-config")
+async def get_whatsapp_alert_config(claims: dict = Depends(require_mentor)):
+    db = get_db()
+    cfg = await db["mentor_settings"].find_one({"_id": CALLMEBOT_DOC_ID}) or {}
+    key = str(cfg.get("apiKey") or "")
+    masked = (key[:2] + "***" + key[-2:]) if len(key) >= 5 else ("***" if key else "")
+    return {
+        "phone": str(cfg.get("phone") or ""),
+        "hasApiKey": bool(key),
+        "apiKeyMasked": masked,
+        "enabled": bool(cfg.get("enabled")),
+    }
+
+
+@router.post("/whatsapp-alert-config")
+async def save_whatsapp_alert_config(body: dict, claims: dict = Depends(require_mentor)):
+    db = get_db()
+    existing = await db["mentor_settings"].find_one({"_id": CALLMEBOT_DOC_ID}) or {}
+    phone = "".join(ch for ch in str(body.get("phone") or existing.get("phone") or "") if ch.isdigit())
+    new_key = str(body.get("apiKey") or "").strip()
+    api_key = new_key if new_key else str(existing.get("apiKey") or "")
+    enabled = bool(body.get("enabled"))
+    await db["mentor_settings"].update_one(
+        {"_id": CALLMEBOT_DOC_ID},
+        {"$set": {"phone": phone, "apiKey": api_key, "enabled": enabled, "updatedAt": _now()}},
+        upsert=True,
+    )
+    return {"ok": True, "phone": phone, "hasApiKey": bool(api_key), "enabled": enabled}
+
+
+@router.post("/whatsapp-alert-test")
+async def test_whatsapp_alert(claims: dict = Depends(require_mentor)):
+    db = get_db()
+    cfg = await db["mentor_settings"].find_one({"_id": CALLMEBOT_DOC_ID}) or {}
+    phone = str(cfg.get("phone") or "").strip()
+    api_key = str(cfg.get("apiKey") or "").strip()
+    if not phone or not api_key:
+        raise HTTPException(status_code=400, detail="Save your WhatsApp phone & CallMeBot API Key first.")
+    ok, detail = await _send_callmebot_whatsapp(
+        phone,
+        api_key,
+        "Test Alert: UPM Mentor Dashboard WhatsApp notifications are active!",
+    )
+    if not ok:
+        raise HTTPException(status_code=502, detail=f"CallMeBot failed: {detail}")
+    return {"ok": True, "detail": "Test WhatsApp alert sent!"}
     return {"ok": True, "message": message}
