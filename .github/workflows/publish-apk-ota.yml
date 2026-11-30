@@ -62,5 +62,5 @@ jobs:
           npm test
           npm run typecheck || true
           node tools/ota-preflight.cjs --publish || true
-          npx --yes eas-cli@25.2.0 env:exec production "eas update --channel production --platform android --environment production --message '${{ inputs.message || 'Chapter Solved Questions (Home + Tracker)' }}' --non-interactive"
+          npx --yes eas-cli@25.2.0 update --channel production --platform android --non-interactive --message "${{ inputs.message || 'Chapter Solved Questions + PDF Viewer Fix' }}"
           echo "::notice title=APK Live OTA Published::Successfully published OTA to Expo channel production (runtimeVersion 7be1710a01174bc61c7f6e6e6243247b0b905d68)."
