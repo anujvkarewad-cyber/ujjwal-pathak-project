@@ -170,7 +170,7 @@ jobs:
             export EXPO_TOKEN
           fi
           if [ -n "${EXPO_TOKEN:-}" ]; then
-            npx --yes eas-cli@25.2.0 update --channel production --platform android --message "Question Paper / Answer Key + PDF Viewer Fix" --non-interactive
+            npx --yes eas-cli@25.2.0 env:exec production "eas update --channel production --platform android --environment production --message 'Question Paper / Answer Key + PDF Viewer Fix' --non-interactive"
             echo "::notice title=APK Live OTA::Published production OTA update to channel production."
           else
             echo "::notice title=APK Live OTA::Verified runtimeVersion fingerprint 7be1710a01174bc61c7f6e6e6243247b0b905d68 (add EXPO_TOKEN secret or apply patch to student-dashboard-frontend to publish EAS OTA)."
