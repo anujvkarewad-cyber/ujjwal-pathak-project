@@ -4873,6 +4873,16 @@ async def students_access_off(_mentor=Depends(require_mentor)):
         stats_by_id[str(doc.get("studentId") or "").upper()] = doc.get("stats") or {}
 
     now_dt = datetime.now(timezone.utc)
+    today_ist = now_dt.astimezone(IST).date()
+    last_tracker_by_sid: dict[str, date] = {}
+    async for doc in db.student_study_logs.find({}, {"_id": 0, "studentId": 1, "date": 1}):
+        sid = str(doc.get("studentId") or "").strip().upper()
+        d = access_report_lib._parse_tracker_day_str(doc.get("date"))
+        if sid and d and d <= today_ist:
+            prev = last_tracker_by_sid.get(sid)
+            if prev is None or d > prev:
+                last_tracker_by_sid[sid] = d
+
     items = []
     for acc in accounts:
         sid = str(acc.get("studentId") or "").strip().upper()
@@ -4882,7 +4892,14 @@ async def students_access_off(_mentor=Depends(require_mentor)):
         intervals = access_report_lib.build_student_intervals(
             events_by_sid.get(sid, []), acc, now_utc=now_dt
         )
-        enriched = access_report_lib._student_record_from_intervals(sid, acc, intervals, stats)
+        enriched = access_report_lib._student_record_from_intervals(
+            sid,
+            acc,
+            intervals,
+            stats,
+            last_tracker_date=last_tracker_by_sid.get(sid),
+            today_ist=today_ist,
+        )
         items.append({
             "id": sid,
             "studentId": sid,
@@ -4903,6 +4920,10 @@ async def students_access_off(_mentor=Depends(require_mentor)):
             "totalDaysBlocked": enriched["totalDaysBlocked"],
             "totalDurationLabel": enriched["totalDurationLabel"],
             "blockedSinceIst": enriched["blockedSinceIst"],
+            "lastTrackerDate": enriched["lastTrackerDate"],
+            "lastTrackerLabel": enriched["lastTrackerLabel"],
+            "daysSinceLastTracker": enriched["daysSinceLastTracker"],
+            "daysSinceLastTrackerLabel": enriched["daysSinceLastTrackerLabel"],
             "intervals": enriched["intervals"],
         })
 

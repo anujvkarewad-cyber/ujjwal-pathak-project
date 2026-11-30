@@ -16,7 +16,7 @@ import json
 import logging
 import os
 import urllib.parse
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
@@ -317,11 +317,54 @@ def _is_excluded_account(sid: str, acc: Dict[str, Any]) -> bool:
     return False
 
 
+def _parse_tracker_day_str(value: Any) -> Optional[date]:
+    s = str(value or "").strip()
+    if not s:
+        return None
+    if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+        try:
+            return date.fromisoformat(s[:10])
+        except ValueError:
+            pass
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d", "%m/%d/%Y"):
+        try:
+            return datetime.strptime(s[:10], fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _last_tracker_fields(
+    last_date: Optional[date],
+    today_ist: date,
+) -> Dict[str, Any]:
+    if last_date is None:
+        return {
+            "lastTrackerDate": "",
+            "lastTrackerLabel": "Never",
+            "daysSinceLastTracker": None,
+            "daysSinceLastTrackerLabel": "Never",
+        }
+    days = max(0, (today_ist - last_date).days)
+    if days == 0:
+        days_label = "Today (0d)"
+    else:
+        days_label = f"{days}d ago"
+    return {
+        "lastTrackerDate": last_date.isoformat(),
+        "lastTrackerLabel": last_date.strftime("%d %b %y"),
+        "daysSinceLastTracker": days,
+        "daysSinceLastTrackerLabel": days_label,
+    }
+
+
 def _student_record_from_intervals(
     sid: str,
     acc: Dict[str, Any],
     intervals: List[Dict[str, Any]],
     stats: Dict[str, Any],
+    last_tracker_date: Optional[date] = None,
+    today_ist: Optional[date] = None,
 ) -> Dict[str, Any]:
     currently_off = acc.get("accessEnabled") is False
     closed_intervals = [iv for iv in intervals if not iv["active"]]
@@ -342,6 +385,9 @@ def _student_record_from_intervals(
         or (latest_iv.get("reason") if latest_iv else "")
         or "—"
     )
+
+    ref_today_ist = today_ist or datetime.now(IST).date()
+    tracker_meta = _last_tracker_fields(last_tracker_date, ref_today_ist)
 
     return {
         "id": sid,
@@ -371,6 +417,7 @@ def _student_record_from_intervals(
         "lastRestoredIst": closed_intervals[-1]["onAtIst"] if closed_intervals else "—",
         "attendance": float((stats or {}).get("attendance") or 0),
         "studyHours": float((stats or {}).get("averageHours") or 0),
+        **tracker_meta,
         "intervals": intervals,
     }
 
@@ -514,6 +561,17 @@ async def build_access_history_report(
         if sid:
             stats_by_id[sid] = doc.get("stats") or {}
 
+    today_ist = now.astimezone(IST).date()
+    last_tracker_by_sid: Dict[str, date] = {}
+    if "student_study_logs" in (await db.list_collection_names() if hasattr(db, "list_collection_names") else []):
+        async for doc in db["student_study_logs"].find({}, {"_id": 0, "studentId": 1, "date": 1}):
+            sid = str(doc.get("studentId") or "").strip().upper()
+            d = _parse_tracker_day_str(doc.get("date"))
+            if sid and d and d <= today_ist:
+                prev = last_tracker_by_sid.get(sid)
+                if prev is None or d > prev:
+                    last_tracker_by_sid[sid] = d
+
     records: List[Dict[str, Any]] = []
     seen_sids = set()
     for acc in accounts:
@@ -527,7 +585,16 @@ async def build_access_history_report(
         intervals = build_student_intervals(evs, acc, now_utc=now)
         if not intervals and acc.get("accessEnabled") is not False:
             continue
-        records.append(_student_record_from_intervals(sid, acc, intervals, stats_by_id.get(sid, {})))
+        records.append(
+            _student_record_from_intervals(
+                sid,
+                acc,
+                intervals,
+                stats_by_id.get(sid, {}),
+                last_tracker_date=last_tracker_by_sid.get(sid),
+                today_ist=today_ist,
+            )
+        )
 
     return assemble_report_from_records(records, now_utc=now)
 
