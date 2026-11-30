@@ -366,6 +366,7 @@ def _student_record_from_intervals(
     last_tracker_date: Optional[date] = None,
     today_ist: Optional[date] = None,
     submitted_dates: Optional[set] = None,
+    tracker_start_date: Optional[date] = None,
 ) -> Dict[str, Any]:
     currently_off = acc.get("accessEnabled") is False
     closed_intervals = [iv for iv in intervals if not iv["active"]]
@@ -390,7 +391,11 @@ def _student_record_from_intervals(
     ref_today_ist = today_ist or datetime.now(IST).date()
     tracker_meta = _last_tracker_fields(last_tracker_date, ref_today_ist)
     sub_set = submitted_dates or set()
-    start_d = _parse_tracker_day_str(acc.get("trackerStartDate")) or _parse_tracker_day_str(acc.get("joiningDate"))
+    start_d = (
+        tracker_start_date
+        or _parse_tracker_day_str(acc.get("trackerStartDate"))
+        or _parse_tracker_day_str(acc.get("joiningDate"))
+    )
     recent_tracker_days = []
     for offset in range(19, -1, -1):
         d = ref_today_ist - timedelta(days=offset)
@@ -602,6 +607,16 @@ async def build_access_history_report(
     except Exception:
         pass
 
+    tracker_cfg = None
+    sd_mod = None
+    try:
+        from routers import student_dashboard as _sd_mod
+        sd_mod = _sd_mod
+        if hasattr(sd_mod, "_get_tracker_start_config"):
+            tracker_cfg = await sd_mod._get_tracker_start_config(db)
+    except Exception:
+        pass
+
     records: List[Dict[str, Any]] = []
     seen_sids = set()
     for acc in accounts:
@@ -617,6 +632,12 @@ async def build_access_history_report(
             continue
         sub_dates = submitted_dates_by_sid.get(sid, set())
         last_d = max(sub_dates) if sub_dates else None
+        eff_start = None
+        if sd_mod and tracker_cfg and hasattr(sd_mod, "_effective_student_tracker_start"):
+            try:
+                eff_start, _ = sd_mod._effective_student_tracker_start(acc, sid, tracker_cfg)
+            except Exception:
+                eff_start = None
         records.append(
             _student_record_from_intervals(
                 sid,
@@ -626,6 +647,7 @@ async def build_access_history_report(
                 last_tracker_date=last_d,
                 today_ist=today_ist,
                 submitted_dates=sub_dates,
+                tracker_start_date=eff_start,
             )
         )
 
