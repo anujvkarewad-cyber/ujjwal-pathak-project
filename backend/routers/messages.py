@@ -307,7 +307,7 @@ async def test_whatsapp_alert(claims: dict = Depends(require_mentor)):
 @router.get("/telegram-alert-config")
 async def get_telegram_alert_config(claims: dict = Depends(require_mentor)):
     db = get_db()
-    cfg = await db["mentor_settings"].find_one({"_id": TELEGRAM_DOC_ID}) or {}
+    cfg = await db["mentor_settings"].find_one({"key": TELEGRAM_DOC_ID}) or {}
     tok = str(cfg.get("botToken") or "")
     return {
         "chatId": str(cfg.get("chatId") or ""),
@@ -318,24 +318,27 @@ async def get_telegram_alert_config(claims: dict = Depends(require_mentor)):
 
 @router.post("/telegram-alert-config")
 async def save_telegram_alert_config(body: dict, claims: dict = Depends(require_mentor)):
-    db = get_db()
-    existing = await db["mentor_settings"].find_one({"key": TELEGRAM_DOC_ID}) or {}
-    chat_id = str(body.get("chatId") or existing.get("chatId") or "").strip()
-    new_tok = str(body.get("botToken") or "").strip()
-    bot_token = new_tok if new_tok else str(existing.get("botToken") or "")
-    enabled = bool(body.get("enabled"))
-    await db["mentor_settings"].update_one(
-        {"key": TELEGRAM_DOC_ID},
-        {"$set": {"key": TELEGRAM_DOC_ID, "chatId": chat_id, "botToken": bot_token, "enabled": enabled, "updatedAt": _now()}},
-        upsert=True,
-    )
-    return {"ok": True, "chatId": chat_id, "hasBotToken": bool(bot_token), "enabled": enabled}
+    try:
+        db = get_db()
+        existing = await db["mentor_settings"].find_one({"key": TELEGRAM_DOC_ID}) or {}
+        chat_id = str(body.get("chatId") or existing.get("chatId") or "").strip()
+        new_tok = str(body.get("botToken") or "").strip()
+        bot_token = new_tok if new_tok else str(existing.get("botToken") or "")
+        enabled = bool(body.get("enabled"))
+        await db["mentor_settings"].update_one(
+            {"key": TELEGRAM_DOC_ID},
+            {"$set": {"key": TELEGRAM_DOC_ID, "chatId": chat_id, "botToken": bot_token, "enabled": enabled, "updatedAt": _now()}},
+            upsert=True,
+        )
+        return {"ok": True, "chatId": chat_id, "hasBotToken": bool(bot_token), "enabled": enabled}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Save failed: {type(exc).__name__}: {exc}")
 
 
 @router.post("/telegram-alert-test")
 async def test_telegram_alert(claims: dict = Depends(require_mentor)):
     db = get_db()
-    cfg = await db["mentor_settings"].find_one({"_id": TELEGRAM_DOC_ID}) or {}
+    cfg = await db["mentor_settings"].find_one({"key": TELEGRAM_DOC_ID}) or {}
     tok = str(cfg.get("botToken") or "").strip()
     cid = str(cfg.get("chatId") or "").strip()
     if not tok or not cid:
