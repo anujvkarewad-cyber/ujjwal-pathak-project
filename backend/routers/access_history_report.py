@@ -390,9 +390,12 @@ def _student_record_from_intervals(
     ref_today_ist = today_ist or datetime.now(IST).date()
     tracker_meta = _last_tracker_fields(last_tracker_date, ref_today_ist)
     sub_set = submitted_dates or set()
+    start_d = _parse_tracker_day_str(acc.get("trackerStartDate")) or _parse_tracker_day_str(acc.get("joiningDate"))
     recent_tracker_days = []
     for offset in range(19, -1, -1):
         d = ref_today_ist - timedelta(days=offset)
+        if start_d and d < start_d:
+            continue
         recent_tracker_days.append({
             "date": d.isoformat(),
             "day": str(d.day),
@@ -545,6 +548,8 @@ async def build_access_history_report(
             "batch": 1,
             "group": 1,
             "attempt": 1,
+            "joiningDate": 1,
+            "trackerStartDate": 1,
             "accessEnabled": 1,
             "accessReason": 1,
             "accessUpdatedAt": 1,
