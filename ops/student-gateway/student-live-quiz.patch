@@ -3357,3 +3357,4 @@ index 5860d9b..4a1a8ff 100644
    const dockerfile = fs.readFileSync(path.join(root, "Dockerfile"), "utf8");
    assert.match(dockerfile, /midnight\.css/, "Dockerfile must copy midnight.css into Cloud Run image");
    assert.match(style, /\.lqsoon-banner/, "style.css must also style .lqsoon-banner");
+
