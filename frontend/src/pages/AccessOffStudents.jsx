@@ -51,6 +51,8 @@ function exportRowsToCsv(rows, filename) {
     'Total Days Blocked',
     'Total Duration',
     'Current / Last Reason',
+    'Last Tracker Date',
+    'Days Since Last Tracker',
     'Complete Block Timeline',
   ];
   const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
@@ -76,6 +78,8 @@ function exportRowsToCsv(rows, filename) {
         r.totalDaysBlocked ?? 0,
         r.totalDurationLabel || '',
         r.accessReason || r.lastReason || '',
+        r.lastTrackerLabel || 'Never',
+        r.daysSinceLastTrackerLabel || 'Never',
         timeline,
       ]
         .map(esc)
@@ -638,7 +642,24 @@ export default function AccessOffStudents() {
                               </td>
 
                               <td className="px-4 py-3 min-w-[160px] max-w-[220px] text-xs text-slate-700 dark:text-slate-300">
-                                {s.accessReason || s.lastReason || '—'}
+                                <div>{s.accessReason || s.lastReason || '—'}</div>
+                                <div className="mt-1 text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                  Last Tracker:{' '}
+                                  <span
+                                    className={
+                                      s.daysSinceLastTracker === null ||
+                                      s.daysSinceLastTracker === undefined ||
+                                      s.daysSinceLastTracker >= 3
+                                        ? 'text-rose-600 dark:text-rose-400 font-semibold'
+                                        : 'text-slate-700 dark:text-slate-300'
+                                    }
+                                  >
+                                    {s.lastTrackerLabel || 'Never'}
+                                    {s.lastTrackerLabel && s.lastTrackerLabel !== 'Never' && s.daysSinceLastTrackerLabel
+                                      ? ` (${s.daysSinceLastTrackerLabel})`
+                                      : ''}
+                                  </span>
+                                </div>
                               </td>
 
                               <td className="px-4 py-3 min-w-[300px]">
