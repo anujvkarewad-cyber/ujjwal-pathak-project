@@ -325,6 +325,13 @@ export const useAccessOffStudents = ({ enabled = true } = {}) =>
     enabled,
   });
 
+export const useAccessHistoryReport = ({ enabled = true } = {}) =>
+  useQuery({
+    queryKey: ["access-history-report"],
+    queryFn: studentAdminApi.getAccessHistoryReport,
+    enabled,
+  });
+
 export const useMarkFeedbackRead = () => {
   const qc = useQueryClient();
 
