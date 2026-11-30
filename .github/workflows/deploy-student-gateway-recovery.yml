@@ -54,7 +54,6 @@ jobs:
           node --check api/proxy.js
           node --check api.js
           node --check app.js
-          node --check live-quiz-web.js
           node --check server.js
           node --test test/live-quiz-rollout.test.mjs test/live-quiz-teaser.test.mjs test/live-quiz-android-banner.test.mjs test/solved-sheets-separate.test.mjs test/student-auth-boundary.test.mjs test/private-proof-client.test.mjs
           node scripts/test-web.js
