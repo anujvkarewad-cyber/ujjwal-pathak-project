@@ -1,43 +1,120 @@
-import { useState } from 'react';
-import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { useMemo, useState } from 'react';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
-  Mail,
-  Phone,
-  MapPin,
   Clock,
-  Power,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  History,
   Loader2,
+  Power,
+  Search,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Link } from 'react-router-dom';
-import { useAccessOffStudents } from '@/api/hooks';
 import {
-  getAdminState,
+  useAccessHistoryReport,
+  useAccessOffStudents,
+} from '@/api/hooks';
+import {
+  downloadAccessHistoryPdf,
   setStudentAccess,
 } from '@/api/studentAdmin';
 import { cn } from '@/utils/format';
 
-const Stat = ({ label, value, suffix, tone = 'text-slate-900 dark:text-white' }) => (
-  <div className="bg-slate-50 dark:bg-slate-800/40 rounded-lg p-4">
-    <div className="text-[11px] uppercase tracking-[0.18em] font-semibold text-slate-500 dark:text-slate-400">
+const Stat = ({ label, value, sub, tone = 'text-slate-900 dark:text-white' }) => (
+  <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
+    <div className="text-[11px] uppercase tracking-[0.16em] font-semibold text-slate-500 dark:text-slate-400">
       {label}
     </div>
     <div className={cn('mt-1 font-heading text-2xl font-bold', tone)}>
-      {value}{suffix && <span className="text-lg text-slate-400 ml-0.5">{suffix}</span>}
+      {value}
     </div>
+    {sub ? (
+      <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">{sub}</div>
+    ) : null}
   </div>
 );
 
+function exportRowsToCsv(rows, filename) {
+  const headers = [
+    'Batch',
+    'Group',
+    'Student ID',
+    'Student Name',
+    'Current Status',
+    'Pehle Band Tha?',
+    'Earlier Blocks Count',
+    'Total Times Blocked',
+    'Current Block Duration',
+    'Total Days Blocked',
+    'Total Duration',
+    'Current / Last Reason',
+    'Complete Block Timeline',
+  ];
+  const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const lines = [headers.map(esc).join(',')];
+  for (const r of rows) {
+    const timeline = (r.intervals || [])
+      .map(
+        (iv) =>
+          `#${iv.index}: ${iv.offAtShort || iv.offAtIst} -> ${iv.onAtShort || iv.onAtIst} [${iv.durationLabel}] (${iv.reason || '-'})`,
+      )
+      .join(' | ');
+    lines.push(
+      [
+        r.batch || '',
+        r.group || '',
+        r.studentId || '',
+        r.name || '',
+        r.currentlyOff ? 'OFF' : 'ON (Restored)',
+        r.wasBlockedBefore ? 'YES' : 'NO',
+        r.previousBlocksCount ?? 0,
+        r.timesBlocked ?? 1,
+        r.currentBlockLabel || '-',
+        r.totalDaysBlocked ?? 0,
+        r.totalDurationLabel || '',
+        r.accessReason || r.lastReason || '',
+        timeline,
+      ]
+        .map(esc)
+        .join(','),
+    );
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 3000);
+}
+
 export default function AccessOffStudents() {
-  const { data, isLoading, isError, error, refetch } = useAccessOffStudents();
+  const { data: offData, isLoading: offLoading, isError, error, refetch } = useAccessOffStudents();
+  const {
+    data: historyReport,
+    isLoading: histLoading,
+    refetch: refetchHistory,
+  } = useAccessHistoryReport();
   const queryClient = useQueryClient();
+
+  const [tab, setTab] = useState('currently_off'); // 'currently_off' | 'previously_off' | 'all' | 'matrix'
+  const [batchFilter, setBatchFilter] = useState('All Batches');
+  const [groupFilter, setGroupFilter] = useState('All Groups');
+  const [repeatOnly, setRepeatOnly] = useState(false);
+  const [search, setSearch] = useState('');
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
 
   const accessMutation = useMutation({
     mutationFn: ({ id, enabled, reason }) =>
       setStudentAccess(id, enabled, reason),
     onSuccess: (_res, vars) => {
       queryClient.invalidateQueries({ queryKey: ['access-off-students'] });
+      queryClient.invalidateQueries({ queryKey: ['access-history-report'] });
       queryClient.invalidateQueries({ queryKey: ['students'] });
       queryClient.invalidateQueries({ queryKey: ['tracker'] });
       toast.success(
@@ -46,24 +123,127 @@ export default function AccessOffStudents() {
           : `App access turned OFF for ${vars.name}.`,
       );
     },
-    onError: (error) => toast.error(error?.message || 'Access could not be changed.'),
+    onError: (err) => toast.error(err?.message || 'Access could not be changed.'),
   });
 
-  if (isLoading) {
+  const handleDownloadPdf = async (pdfScope = 'all') => {
+    setDownloadingPdf(true);
+    try {
+      const fname = await downloadAccessHistoryPdf({
+        scope: pdfScope,
+        batch: batchFilter === 'All Batches' ? '' : batchFilter,
+        group: groupFilter === 'All Groups' ? '' : groupFilter,
+      });
+      toast.success(`Downloaded ${fname}`);
+    } catch (err) {
+      toast.error(err?.message || 'Could not download PDF report.');
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
+
+  // Fallback gracefully if only /students/access-off responded
+  const fallbackCurrOff = useMemo(() => {
+    return (offData?.students || []).map((s) => ({
+      ...s,
+      batch: s.canonicalBatch || s.batch || 'Unassigned Batch',
+      group: s.canonicalGroup || s.group || 'Unassigned Group',
+      currentlyOff: true,
+      wasBlockedBefore: Boolean(s.wasBlockedBefore),
+      previousBlocksCount: Number(s.previousBlocksCount || 0),
+      timesBlocked: Number(s.timesBlocked || 1),
+      currentBlockLabel: s.currentBlockLabel || 'Active',
+      totalDaysBlocked: Number(s.totalDaysBlocked || 0),
+      totalDurationLabel: s.totalDurationLabel || 'Active',
+      lastReason: s.accessReason || '—',
+      intervals: s.intervals || [],
+    }));
+  }, [offData]);
+
+  const currentlyOffStudents = historyReport?.currentlyOffStudents || fallbackCurrOff;
+  const previouslyOffStudents = historyReport?.previouslyOffStudents || [];
+  const allEverBlockedStudents =
+    historyReport?.allEverBlockedStudents || currentlyOffStudents;
+  const batchGroupBreakdown = historyReport?.batchGroupBreakdown || [];
+
+  const availableBatches = useMemo(() => {
+    const s = new Set(allEverBlockedStudents.map((r) => r.batch).filter(Boolean));
+    return ['All Batches', ...Array.from(s)];
+  }, [allEverBlockedStudents]);
+
+  const availableGroups = useMemo(() => {
+    const s = new Set(allEverBlockedStudents.map((r) => r.group).filter(Boolean));
+    return ['All Groups', ...Array.from(s)];
+  }, [allEverBlockedStudents]);
+
+  const activeRows = useMemo(() => {
+    const source =
+      tab === 'previously_off'
+        ? previouslyOffStudents
+        : tab === 'all'
+        ? allEverBlockedStudents
+        : currentlyOffStudents;
+    const q = search.trim().toLowerCase();
+    return source.filter((r) => {
+      if (batchFilter !== 'All Batches' && r.batch !== batchFilter) return false;
+      if (groupFilter !== 'All Groups' && r.group !== groupFilter) return false;
+      if (repeatOnly) {
+        const isRepeat = r.currentlyOff ? r.wasBlockedBefore : (r.timesBlocked || 0) > 1;
+        if (!isRepeat) return false;
+      }
+      if (q) {
+        const hay = `${r.studentId} ${r.name} ${r.batch} ${r.group} ${r.accessReason || ''} ${r.lastReason || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [
+    tab,
+    currentlyOffStudents,
+    previouslyOffStudents,
+    allEverBlockedStudents,
+    batchFilter,
+    groupFilter,
+    repeatOnly,
+    search,
+  ]);
+
+  const groupedByBatchAndGroup = useMemo(() => {
+    const out = [];
+    const batchMap = new Map();
+    for (const row of activeRows) {
+      const bKey = row.batch || 'Unassigned Batch';
+      const gKey = row.group || 'Unassigned Group';
+      if (!batchMap.has(bKey)) {
+        const entry = { batch: bKey, groupsMap: new Map(), groups: [], total: 0, repeats: 0 };
+        batchMap.set(bKey, entry);
+        out.push(entry);
+      }
+      const bEntry = batchMap.get(bKey);
+      bEntry.total += 1;
+      if (row.currentlyOff ? row.wasBlockedBefore : (row.timesBlocked || 0) > 1) {
+        bEntry.repeats += 1;
+      }
+      if (!bEntry.groupsMap.has(gKey)) {
+        const gEntry = { group: gKey, rows: [] };
+        bEntry.groupsMap.set(gKey, gEntry);
+        bEntry.groups.push(gEntry);
+      }
+      bEntry.groupsMap.get(gKey).rows.push(row);
+    }
+    return out;
+  }, [activeRows]);
+
+  if (offLoading && histLoading) {
     return (
       <div className="space-y-6 p-6">
         <div className="flex items-center justify-between">
           <h2 className="font-heading text-xl font-bold text-slate-900 dark:text-white">
-            Access OFF Students
+            Access OFF & Block History
           </h2>
           <Link to="/students" className="inline-flex items-center gap-2 text-[#2563EB] font-medium">
             <ArrowLeft className="w-4 h-4" /> Back to students
           </Link>
-        </div>
-        <div className="grid grid-cols-2 lg:grid-cols-3 gap-4">
-          {Array.from({ length: 3 }).map((_, i) => (
-            <Stat key={i} label="Blocked Students" value="—" />
-          ))}
         </div>
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 h-64 flex items-center justify-center">
           <Loader2 className="h-8 w-8 animate-spin text-slate-400" />
@@ -72,7 +252,7 @@ export default function AccessOffStudents() {
     );
   }
 
-  if (isError) {
+  if (isError && !historyReport) {
     return (
       <div className="space-y-6 p-6">
         <div className="flex items-center justify-between">
@@ -88,7 +268,10 @@ export default function AccessOffStudents() {
             {error?.status === 401 ? 'Session expired. Please log in again.' : 'Unable to load blocked students.'}
           </p>
           <button
-            onClick={() => refetch()}
+            onClick={() => {
+              refetch();
+              refetchHistory();
+            }}
             className="mt-4 inline-flex items-center gap-2 text-[#2563EB] font-medium"
           >
             <Clock className="w-4 h-4" /> Retry
@@ -98,156 +281,437 @@ export default function AccessOffStudents() {
     );
   }
 
-  const students = data?.students || [];
-  const count = data?.count || students.length;
+  const repeatCurrentlyOff = currentlyOffStudents.filter((s) => s.wasBlockedBefore).length;
+  const firstTimeCurrentlyOff = currentlyOffStudents.length - repeatCurrentlyOff;
+  const totalIncidents = allEverBlockedStudents.reduce((a, s) => a + (s.timesBlocked || 1), 0);
 
   return (
     <div className="space-y-6 p-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
           <h2 className="font-heading text-xl font-bold text-slate-900 dark:text-white">
-            Access OFF Students
+            Access OFF Students & Complete Block History
           </h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
-            Students whose app access is blocked. Turn access back ON to restore login.
+            Batch-wise & Group-wise list of currently blocked students, repeat block check (pehle kabhi band tha ya nahi), dates, and total days blocked.
           </p>
         </div>
-        <Link to="/students" className="inline-flex items-center gap-2 text-[#2563EB] font-medium">
-          <ArrowLeft className="w-4 h-4" /> Back to students
-        </Link>
-      </div>
-
-      <div className="grid grid-cols-2 lg:grid-cols-3 gap-4">
-        <Stat label="Blocked Students" value={count} tone="text-rose-600 dark:text-rose-400" />
-        <Stat
-          label="Avg Attendance"
-          value={
-            count > 0
-              ? Math.round(
-                  students.reduce((a, s) => a + (s.attendance || 0), 0) / count,
-                )
-              : 0
-          }
-          suffix="%"
-        />
-        <Stat
-          label="Avg Study Hrs/Day"
-          value={
-            count > 0
-              ? (
-                  students.reduce((a, s) => a + (s.studyHours || 0), 0) /
-                  count
-                ).toFixed(1)
-              : 0
-          }
-          suffix="h"
-        />
-      </div>
-
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-        <table className="w-full text-sm">
-          <thead>
-            <tr className="text-left text-[10px] uppercase tracking-[0.18em] font-semibold text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/40 border-b border-slate-200 dark:border-slate-800">
-              <th className="px-5 py-3">Student</th>
-              <th className="px-5 py-3">Batch</th>
-              <th className="px-5 py-3">Group</th>
-              <th className="px-5 py-3">Attendance</th>
-              <th className="px-5 py-3">Blocked Since</th>
-              <th className="px-5 py-3 text-right">Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {students.length === 0 ? (
-              <tr>
-                <td colSpan={6} className="px-5 py-16 text-center text-sm text-slate-500 dark:text-slate-400">
-                  No students with access OFF. All students can log in.
-                </td>
-              </tr>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            disabled={downloadingPdf}
+            onClick={() => handleDownloadPdf('all')}
+            data-testid="download-access-history-pdf"
+            className="inline-flex items-center gap-2 h-9 px-3.5 rounded-lg bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold shadow-sm disabled:opacity-60"
+          >
+            {downloadingPdf ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
             ) : (
-              students.map((s) => {
-                const isPending = accessMutation.isPending;
-                return (
+              <Download className="w-3.5 h-3.5" />
+            )}
+            {downloadingPdf ? 'Generating PDF…' : 'Download Full PDF (Batch & Group-wise)'}
+          </button>
+
+          <button
+            type="button"
+            disabled={downloadingPdf}
+            onClick={() => handleDownloadPdf('currently_off')}
+            data-testid="download-currently-off-pdf"
+            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50/70 dark:bg-rose-950/30 hover:bg-rose-100/70 text-rose-700 dark:text-rose-300 text-xs font-semibold disabled:opacity-60"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            Currently OFF PDF
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              exportRowsToCsv(
+                activeRows,
+                `UPM_Access_History_${tab}_${new Date().toISOString().slice(0, 10)}.csv`,
+              )
+            }
+            data-testid="export-access-history-csv"
+            className="inline-flex items-center gap-1.5 h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5" />
+            Export CSV
+          </button>
+
+          <Link to="/students" className="inline-flex items-center gap-1.5 text-xs text-[#2563EB] font-semibold ml-1">
+            <ArrowLeft className="w-3.5 h-3.5" /> Students
+          </Link>
+        </div>
+      </div>
+
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3.5">
+        <Stat
+          label="Currently Access OFF"
+          value={currentlyOffStudents.length}
+          sub="Active blocked right now"
+          tone="text-rose-600 dark:text-rose-400"
+        />
+        <Stat
+          label="Pehle Bhi Band Tha (Repeat)"
+          value={repeatCurrentlyOff}
+          sub="Currently OFF + blocked earlier"
+          tone="text-amber-600 dark:text-amber-400"
+        />
+        <Stat
+          label="1st Time OFF"
+          value={firstTimeCurrentlyOff}
+          sub="Blocked for the first time"
+          tone="text-[#2563EB]"
+        />
+        <Stat
+          label="Earlier OFF (Now ON)"
+          value={previouslyOffStudents.length}
+          sub="Blocked in past, now restored"
+          tone="text-emerald-600 dark:text-emerald-400"
+        />
+        <Stat
+          label="Total Block Incidents"
+          value={totalIncidents}
+          sub={`${allEverBlockedStudents.length} unique students`}
+        />
+      </div>
+
+      {/* Tabs + Filters */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="inline-flex flex-wrap rounded-lg bg-slate-100 dark:bg-slate-800 p-1 gap-1">
+            {[
+              { id: 'currently_off', label: `Currently OFF (${currentlyOffStudents.length})` },
+              { id: 'previously_off', label: `Earlier OFF · Now ON (${previouslyOffStudents.length})` },
+              { id: 'all', label: `All Ever Blocked (${allEverBlockedStudents.length})` },
+              { id: 'matrix', label: 'Batch × Group Summary' },
+            ].map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setTab(t.id)}
+                className={cn(
+                  'px-3 py-1.5 rounded-md text-xs font-semibold transition-colors',
+                  tab === t.id
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900',
+                )}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+
+          {tab !== 'matrix' && (
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search ID, name, reason…"
+                  className="h-8 pl-8 pr-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-200"
+                />
+              </div>
+
+              <select
+                value={batchFilter}
+                onChange={(e) => setBatchFilter(e.target.value)}
+                aria-label="Filter by Batch"
+                className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-200"
+              >
+                {availableBatches.map((b) => (
+                  <option key={b} value={b}>
+                    {b}
+                  </option>
+                ))}
+              </select>
+
+              <select
+                value={groupFilter}
+                onChange={(e) => setGroupFilter(e.target.value)}
+                aria-label="Filter by Group"
+                className="h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-800 dark:text-slate-200"
+              >
+                {availableGroups.map((g) => (
+                  <option key={g} value={g}>
+                    {g}
+                  </option>
+                ))}
+              </select>
+
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer px-2">
+                <input
+                  type="checkbox"
+                  checked={repeatOnly}
+                  onChange={(e) => setRepeatOnly(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                Repeat Blocks Only
+              </label>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Batch x Group Matrix View */}
+      {tab === 'matrix' ? (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-left text-[10px] uppercase tracking-[0.16em] font-semibold text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/40 border-b border-slate-200 dark:border-slate-800">
+                <th className="px-5 py-3">Batch</th>
+                <th className="px-5 py-3">Group</th>
+                <th className="px-5 py-3">Currently OFF</th>
+                <th className="px-5 py-3">Repeat OFF (Pehle Bhi Band)</th>
+                <th className="px-5 py-3">1st Time OFF</th>
+                <th className="px-5 py-3">Earlier OFF (Now ON)</th>
+                <th className="px-5 py-3">Total Ever Blocked</th>
+              </tr>
+            </thead>
+            <tbody>
+              {batchGroupBreakdown.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-5 py-12 text-center text-slate-500">
+                    No block history recorded yet.
+                  </td>
+                </tr>
+              ) : (
+                batchGroupBreakdown.map((row) => (
                   <tr
-                    key={s.id}
-                    className="border-b border-slate-100 dark:border-slate-800 hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition-colors"
+                    key={`${row.batch}::${row.group}`}
+                    className="border-b border-slate-100 dark:border-slate-800 hover:bg-slate-50/60 dark:hover:bg-slate-800/40"
                   >
-                    <td className="px-5 py-3">
-                      <div className="flex items-center gap-3">
-                        <span className="grid h-9 w-9 place-items-center rounded-full bg-rose-50 text-xs text-rose-600">
-                          {String(s.name || s.id)
-                            .split(' ')
-                            .map((x) => x[0])
-                            .slice(0, 2)
-                            .join('')}
-                        </span>
-                        <div>
-                          <div className="font-semibold text-slate-900 dark:text-white">
-                            {s.name}
-                          </div>
-                          <div className="text-xs text-slate-500 dark:text-slate-400">
-                            {s.studentId}
-                          </div>
-                        </div>
-                      </div>
-                    </td>
-                    <td className="px-5 py-3 text-slate-700 dark:text-slate-300">
-                      {s.batch}
-                    </td>
-                    <td className="px-5 py-3 text-slate-700 dark:text-slate-300">
-                      {s.group}
-                    </td>
-                    <td className="px-5 py-3">
-                      <div className="flex items-center gap-2 min-w-[100px]">
-                        <div className="flex-1 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-rose-500"
-                            style={{ width: `${Math.min(s.attendance || 0, 100)}%` }}
-                          />
-                        </div>
-                        <span className="text-xs font-semibold text-slate-700 dark:text-slate-200 w-8 text-right">
-                          {s.attendance || 0}%
-                        </span>
-                      </div>
-                    </td>
-                    <td className="px-5 py-3 text-slate-700 dark:text-slate-300">
-                      {s.accessUpdatedAt ? String(s.accessUpdatedAt).slice(0, 10) : '—'}
-                    </td>
-                    <td className="px-5 py-3 text-right">
-                      <button
-                        type="button"
-                        disabled={isPending}
-                        onClick={() =>
-                          accessMutation.mutate({
-                            id: s.id,
-                            name: s.name,
-                            enabled: true,
-                            reason: '',
-                          })
-                        }
-                        className={cn(
-                          'h-8 px-3 rounded-lg border border-emerald-200 text-emerald-700 hover:bg-emerald-50 text-xs font-semibold disabled:opacity-50 dark:border-emerald-800 dark:text-emerald-300 dark:hover:bg-emerald-950/30',
-                        )}
-                        data-testid={`access-turn-on-${s.id}`}
-                      >
-                        {isPending ? (
-                          <Loader2 className="w-3.5 h-3.5" />
-                        ) : (
-                          <Power className="w-3.5 h-3.5" />
-                        )}
-                        {isPending ? ' ON…' : ' Turn ON'}
-                      </button>
+                    <td className="px-5 py-3 font-semibold text-slate-900 dark:text-white">{row.batch}</td>
+                    <td className="px-5 py-3 text-slate-700 dark:text-slate-300">{row.group}</td>
+                    <td className="px-5 py-3 font-bold text-rose-600">{row.currentlyOffCount}</td>
+                    <td className="px-5 py-3 font-bold text-amber-600">{row.currentlyOffRepeatCount}</td>
+                    <td className="px-5 py-3 text-slate-700 dark:text-slate-300">{row.currentlyOffFirstTimeCount}</td>
+                    <td className="px-5 py-3 font-semibold text-emerald-600">{row.previouslyBlockedNowOnCount}</td>
+                    <td className="px-5 py-3 font-semibold text-slate-900 dark:text-white">
+                      {row.totalEverBlockedCount} ({row.totalBlockIncidents}x)
                     </td>
                   </tr>
-                );
-              })
-            )}
-          </tbody>
-        </table>
-      </div>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      ) : activeRows.length === 0 ? (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-14 text-center text-sm text-slate-500 dark:text-slate-400">
+          {tab === 'currently_off'
+            ? 'No students with access OFF matching this filter.'
+            : 'No student access block records match this filter.'}
+        </div>
+      ) : (
+        <div className="space-y-6">
+          {groupedByBatchAndGroup.map((batchBlock) => (
+            <div
+              key={batchBlock.batch}
+              className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden shadow-sm"
+            >
+              <div className="px-5 py-3 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2">
+                <div className="font-heading font-bold text-sm tracking-wide">
+                  BATCH: {batchBlock.batch}
+                </div>
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="px-2.5 py-0.5 rounded-full bg-white/15 font-semibold">
+                    {batchBlock.total} student{batchBlock.total !== 1 ? 's' : ''}
+                  </span>
+                  {batchBlock.repeats > 0 && (
+                    <span className="px-2.5 py-0.5 rounded-full bg-amber-400/20 text-amber-200 font-semibold">
+                      {batchBlock.repeats} Repeat Block{batchBlock.repeats !== 1 ? 's' : ''}
+                    </span>
+                  )}
+                </div>
+              </div>
 
-      {students.length > 0 && (
-        <div className="text-xs text-slate-500 dark:text-slate-400 mt-2">
-          Turning access ON restores the student's app login immediately.
+              {batchBlock.groups.map((grpBlock) => (
+                <div key={grpBlock.group} className="border-t border-slate-200 dark:border-slate-800">
+                  <div className="px-5 py-2 bg-blue-50/70 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+                    <span className="text-xs font-bold text-[#1E3A8A] dark:text-blue-300 uppercase tracking-wider">
+                      {batchBlock.batch} → {grpBlock.group} ({grpBlock.rows.length})
+                    </span>
+                  </div>
+
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead>
+                        <tr className="text-left text-[10px] uppercase tracking-[0.16em] font-semibold text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/40 border-b border-slate-200 dark:border-slate-800">
+                          <th className="px-4 py-2.5">Student</th>
+                          <th className="px-4 py-2.5">Pehle Band Tha?</th>
+                          <th className="px-4 py-2.5">Times & Days Blocked</th>
+                          <th className="px-4 py-2.5">Current / Last Reason</th>
+                          <th className="px-4 py-2.5">Complete Block Timeline (Kab Band → Kab Khula → Duration)</th>
+                          <th className="px-4 py-2.5 text-right">Action</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {grpBlock.rows.map((s) => {
+                          const isPending = accessMutation.isPending;
+                          const isRepeatCurr = s.currentlyOff && s.wasBlockedBefore;
+                          return (
+                            <tr
+                              key={s.id}
+                              className={cn(
+                                'border-b border-slate-100 dark:border-slate-800 transition-colors align-top',
+                                isRepeatCurr
+                                  ? 'bg-amber-50/40 dark:bg-amber-950/15 hover:bg-amber-50/70'
+                                  : 'hover:bg-slate-50/60 dark:hover:bg-slate-800/40',
+                              )}
+                            >
+                              <td className="px-4 py-3 min-w-[180px]">
+                                <div className="flex items-start gap-2.5">
+                                  <span
+                                    className={cn(
+                                      'grid h-8 w-8 shrink-0 place-items-center rounded-full text-xs font-bold mt-0.5',
+                                      s.currentlyOff
+                                        ? 'bg-rose-50 text-rose-600 dark:bg-rose-950/50 dark:text-rose-300'
+                                        : 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/50 dark:text-emerald-300',
+                                    )}
+                                  >
+                                    {String(s.name || s.id)
+                                      .split(' ')
+                                      .map((x) => x[0])
+                                      .slice(0, 2)
+                                      .join('')}
+                                  </span>
+                                  <div>
+                                    <Link
+                                      to={`/students/${s.studentId}`}
+                                      className="font-semibold text-slate-900 dark:text-white hover:text-[#2563EB]"
+                                    >
+                                      {s.name}
+                                    </Link>
+                                    <div className="text-xs text-slate-500 dark:text-slate-400">
+                                      {s.studentId}
+                                    </div>
+                                  </div>
+                                </div>
+                              </td>
+
+                              <td className="px-4 py-3 min-w-[165px]">
+                                <div className="space-y-1">
+                                  <span
+                                    className={cn(
+                                      'inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold',
+                                      s.currentlyOff
+                                        ? 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
+                                        : 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300',
+                                    )}
+                                  >
+                                    {s.currentlyOff ? 'CURRENTLY OFF' : 'NOW ON (Restored)'}
+                                  </span>
+                                  <div>
+                                    {s.currentlyOff ? (
+                                      s.wasBlockedBefore ? (
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 text-[11px] font-bold">
+                                          <History className="w-3 h-3" /> YES — {s.previousBlocksCount}x Earlier
+                                        </span>
+                                      ) : (
+                                        <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">
+                                          No (1st Time OFF)
+                                        </span>
+                                      )
+                                    ) : (
+                                      <span className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                                        Blocked {s.timesBlocked}x in past
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              </td>
+
+                              <td className="px-4 py-3 min-w-[145px]">
+                                <div className="font-bold text-slate-900 dark:text-white text-xs">
+                                  {s.timesBlocked} time{s.timesBlocked !== 1 ? 's' : ''} blocked
+                                </div>
+                                <div className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                                  Total: <span className="font-semibold">{s.totalDaysBlocked}d</span> ({s.totalDurationLabel})
+                                </div>
+                                {s.currentlyOff && (
+                                  <div className="text-[11px] text-rose-600 dark:text-rose-400 mt-0.5">
+                                    Active now: {s.currentBlockLabel}
+                                  </div>
+                                )}
+                              </td>
+
+                              <td className="px-4 py-3 min-w-[160px] max-w-[220px] text-xs text-slate-700 dark:text-slate-300">
+                                {s.accessReason || s.lastReason || '—'}
+                              </td>
+
+                              <td className="px-4 py-3 min-w-[300px]">
+                                {s.intervals && s.intervals.length > 0 ? (
+                                  <div className="space-y-1">
+                                    {s.intervals.map((iv) => (
+                                      <div
+                                        key={iv.index}
+                                        className={cn(
+                                          'text-xs rounded px-2 py-1 border',
+                                          iv.active
+                                            ? 'bg-rose-50/80 border-rose-200 text-rose-900 dark:bg-rose-950/30 dark:border-rose-800 dark:text-rose-200 font-medium'
+                                            : 'bg-slate-50 border-slate-200 text-slate-700 dark:bg-slate-800/50 dark:border-slate-700 dark:text-slate-300',
+                                        )}
+                                      >
+                                        <span className="font-bold">#{iv.index}:</span>{' '}
+                                        {iv.offAtShort || iv.offAtIst} →{' '}
+                                        <span className={cn(iv.active && 'font-bold text-rose-600 dark:text-rose-400')}>
+                                          {iv.onAtShort || iv.onAtIst}
+                                        </span>{' '}
+                                        <span className="font-semibold">[{iv.durationLabel}]</span>
+                                        {iv.reason && iv.reason !== '—' ? (
+                                          <span className="text-slate-500 dark:text-slate-400"> · {iv.reason}</span>
+                                        ) : null}
+                                      </div>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <span className="text-xs text-slate-500">
+                                    {s.accessUpdatedAt ? `Since ${String(s.accessUpdatedAt).slice(0, 16)}` : '—'}
+                                  </span>
+                                )}
+                              </td>
+
+                              <td className="px-4 py-3 text-right whitespace-nowrap">
+                                {s.currentlyOff ? (
+                                  <button
+                                    type="button"
+                                    disabled={isPending}
+                                    onClick={() =>
+                                      accessMutation.mutate({
+                                        id: s.id,
+                                        name: s.name,
+                                        enabled: true,
+                                        reason: '',
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg border border-emerald-200 text-emerald-700 hover:bg-emerald-50 text-xs font-semibold disabled:opacity-50 dark:border-emerald-800 dark:text-emerald-300 dark:hover:bg-emerald-950/30"
+                                    data-testid={`access-turn-on-${s.id}`}
+                                  >
+                                    {isPending ? (
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    ) : (
+                                      <Power className="w-3.5 h-3.5" />
+                                    )}
+                                    {isPending ? 'Turning ON…' : 'Turn ON'}
+                                  </button>
+                                ) : (
+                                  <span className="text-xs font-semibold text-emerald-600 dark:text-emerald-400">
+                                    Access Active
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              ))}
+            </div>
+          ))}
         </div>
       )}
     </div>

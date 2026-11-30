@@ -2211,7 +2211,7 @@ index 469df52..45c1d1b 100644
          }
          setPlanDays([]);
 diff --git a/mobile/src/screens/DashboardScreen.tsx b/mobile/src/screens/DashboardScreen.tsx
-index bb7f7e4..57bd258 100644
+index bb7f7e4..9c60693 100644
 --- a/mobile/src/screens/DashboardScreen.tsx
 +++ b/mobile/src/screens/DashboardScreen.tsx
 @@ -23,6 +23,7 @@ import { useDailyMcq } from '../context/DailyMcqContext';
@@ -2269,7 +2269,7 @@ index bb7f7e4..57bd258 100644
    };
  
    const openNotification = async (item: AppNotification) => {
-@@ -225,47 +244,111 @@ export const DashboardScreen = () => {
+@@ -225,19 +244,111 @@ export const DashboardScreen = () => {
            <View style={[styles.dailyArrow, allMcqComplete && styles.dailyArrowDone]}><Ionicons name="arrow-forward" size={18} color={allMcqComplete ? colors.success : colors.primary} /></View>
          </Pressable>
  
@@ -2286,19 +2286,6 @@ index bb7f7e4..57bd258 100644
 -          <Text style={styles.liveQuizSoonTitle}>Daily Live Quiz</Text>
 -          <View style={styles.liveQuizSoonStatus}><Text style={styles.liveQuizSoonStatusText}>COMING SOON</Text></View>
 -        </View>
--
--        <Pressable
--          onPress={() => navigation.navigate('SolvedQuestions')}
--          style={({ pressed }) => [styles.dailyChallenge, pressed && styles.dailyChallengePressed]}
--        >
--          <View style={styles.dailyAccent} />
--          <View style={styles.dailyChallengeIcon}>
--            <Ionicons name="checkbox-outline" size={24} color={colors.primary} />
--          </View>
--          <View style={styles.dailyChallengeBody}>
--            <View style={styles.dailyChallengeTop}>
--              <Text style={styles.dailyChallengeEyebrow}>CHAPTERWISE TRACKING</Text>
--              <View style={styles.dailyStatus}><Text style={styles.dailyStatusText}>SUBMIT SHEETS</Text></View>
 +        {(liveQuizState.enabled || isTestQuizAccount) ? (
 +          <Pressable
 +            onPress={() => {
@@ -2350,12 +2337,7 @@ index bb7f7e4..57bd258 100644
 +                size={24}
 +                color={liveQuizState.activeQuiz?.attempted ? colors.success : colors.primary}
 +              />
-             </View>
--            <Text style={styles.dailyChallengeTitle}>Chapter Solved Questions</Text>
--            <View style={styles.dailyMetaRow}>
--              <View style={styles.dailyMeta}>
--                <Ionicons name="layers-outline" size={12} color={colors.primary} />
--                <Text style={styles.dailyMetaText}>8 subjects · DT &amp; GST separate</Text>
++            </View>
 +            <View style={styles.dailyChallengeBody}>
 +              <View style={styles.dailyChallengeTop}>
 +                <Text style={styles.dailyChallengeEyebrow}>DAILY LIVE QUIZ</Text>
@@ -2372,10 +2354,7 @@ index bb7f7e4..57bd258 100644
 +                      : 'READY'}
 +                  </Text>
 +                </View>
-               </View>
--              <View style={styles.dailyMeta}>
--                <Ionicons name="document-attach-outline" size={12} color={colors.teal} />
--                <Text style={styles.dailyMetaText}>Optional sheet proof</Text>
++              </View>
 +              <Text style={styles.dailyChallengeTitle} numberOfLines={1}>
 +                {liveQuizState.activeQuiz ? liveQuizState.activeQuiz.title : 'Test-Wise Live & Past Quizzes'}
 +              </Text>
@@ -2394,8 +2373,8 @@ index bb7f7e4..57bd258 100644
 +                      : 'ICAI MCQ · No neg'}
 +                  </Text>
 +                </View>
-               </View>
-             </View>
++              </View>
++            </View>
 +            <View style={[styles.dailyArrow, liveQuizState.activeQuiz?.attempted && styles.dailyArrowDone]}>
 +              <Ionicons
 +                name="arrow-forward"
@@ -2410,13 +2389,28 @@ index bb7f7e4..57bd258 100644
 +            <View style={styles.liveQuizSoonIcon}><Ionicons name="time-outline" size={22} color={colors.amber} /></View>
 +            <Text style={styles.liveQuizSoonTitle}>Daily Live Quiz</Text>
 +            <View style={styles.liveQuizSoonStatus}><Text style={styles.liveQuizSoonStatusText}>COMING SOON</Text></View>
-           </View>
--          <View style={styles.dailyArrow}><Ionicons name="arrow-forward" size={18} color={colors.primary} /></View>
--        </Pressable>
++          </View>
 +        )}
  
-         <SmartTargetHomeSummary />
-         <SectionHeader title="Quick actions" />
+         <Pressable
+           onPress={() => navigation.navigate('SolvedQuestions')}
+@@ -255,12 +366,12 @@ export const DashboardScreen = () => {
+             <Text style={styles.dailyChallengeTitle}>Chapter Solved Questions</Text>
+             <View style={styles.dailyMetaRow}>
+               <View style={styles.dailyMeta}>
+-                <Ionicons name="layers-outline" size={12} color={colors.primary} />
+-                <Text style={styles.dailyMetaText}>8 subjects · DT &amp; GST separate</Text>
++                <Ionicons name="document-text-outline" size={12} color={colors.primary} />
++                <Text style={styles.dailyMetaText}>Question Paper · DT &amp; GST separate</Text>
+               </View>
+               <View style={styles.dailyMeta}>
+-                <Ionicons name="document-attach-outline" size={12} color={colors.teal} />
+-                <Text style={styles.dailyMetaText}>Optional sheet proof</Text>
++                <Ionicons name="lock-open-outline" size={12} color={colors.teal} />
++                <Text style={styles.dailyMetaText}>Submit proof to unlock Key</Text>
+               </View>
+             </View>
+           </View>
 diff --git a/mobile/src/screens/SolvedQuestionsScreen.tsx b/mobile/src/screens/SolvedQuestionsScreen.tsx
 index b4cbf99..c7e8356 100644
 --- a/mobile/src/screens/SolvedQuestionsScreen.tsx
@@ -4795,10 +4789,10 @@ index 29bbfb0..96d7a88 100644
    assert.match(jsx, /liveQuizSoonStatusText}>COMING SOON<\/Text>/, "chip must read COMING SOON");
 diff --git a/test/live-quiz-rollout.test.mjs b/test/live-quiz-rollout.test.mjs
 new file mode 100644
-index 0000000..6d03705
+index 0000000..9d9179f
 --- /dev/null
 +++ b/test/live-quiz-rollout.test.mjs
-@@ -0,0 +1,377 @@
+@@ -0,0 +1,379 @@
 +import test from "node:test";
 +import assert from "node:assert/strict";
 +import fs from "node:fs";
@@ -4821,6 +4815,8 @@ index 0000000..6d03705
 +  for (const screen of ["LiveQuizLobby", "LiveQuizPlayer", "LiveQuizResult", "LiveQuizReview"]) {
 +    assert.ok(nav.includes(`name="${screen}"`), `AppNavigator missing ${screen}`);
 +  }
++  const dash = read("mobile/src/screens/DashboardScreen.tsx");
++  assert.ok(dash.includes("CHAPTERWISE TRACKING") && dash.includes("Chapter Solved Questions"), "Home screen must preserve the Chapter Solved Questions card");
 +  const svc = read("mobile/src/services/liveQuiz.ts");
 +  for (const hook of [
 +    "UMP_LIVE_QUIZ_fetchPaper",
@@ -4913,9 +4909,9 @@ index 0000000..6d03705
 +  assert.match(container.innerHTML, /Start Live Quiz Now/);
 +});
 +
-+test("APK Home removes duplicate Chapter Solved Questions card and lights up Live Quiz for UMP0000", () => {
++test("APK Home shows Chapter Solved Questions card and lights up Live Quiz for UMP0000", () => {
 +  const dash = read("mobile/src/screens/DashboardScreen.tsx");
-+  assert.ok(!dash.includes("CHAPTERWISE TRACKING"), "Duplicate Chapter Solved Questions card under Live Quiz must be removed");
++  assert.ok(dash.includes("CHAPTERWISE TRACKING") && dash.includes("Chapter Solved Questions"), "Chapter Solved Questions card under Live Quiz must be visible on Home");
 +  assert.ok(dash.includes("isTestQuizAccount"), "UMP0000 must always see active Daily Live Quiz card");
 +  const svc = read("mobile/src/services/liveQuiz.ts");
 +  assert.ok(svc.includes("config.mentorApiUrl"), "liveQuiz.ts must route through config.mentorApiUrl");

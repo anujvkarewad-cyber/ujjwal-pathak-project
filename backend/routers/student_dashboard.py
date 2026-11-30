@@ -36,6 +36,7 @@ from db import (
 )
 from routers import attendance as attendance_lib
 from routers import access_events as access_lib
+from routers import access_history_report as access_report_lib
 from routers import ranking as ranking_lib
 # Sunday..Saturday calendar week; `week_start_of` (not `week_start`) because several
 # functions here keep a local `week_start` for their rolling 7-day window.
@@ -379,6 +380,12 @@ async def set_student_access(
             db, sid, bool(body.enabled), reason="" if body.enabled else reason,
             by=mentor.get("sub") or "mentor", at=now,
         )
+        try:
+            asyncio.get_running_loop().create_task(
+                access_report_lib.sync_access_history_to_tracker_sheet(db)
+            )
+        except Exception:
+            pass
         if not now_off:
             # "Access on karte hi unhe dikhna chahiye": tell them what they missed,
             # because they will not have seen any of the pushes sent while locked out.
@@ -4824,7 +4831,8 @@ async def students_access_off(_mentor=Depends(require_mentor)):
     """List all students whose app access is OFF (mentor blocked them).
 
     Returns id, name, batch, group, accessReason and accessUpdatedAt so the
-    mentor can review and turn access back ON for any of them.
+    mentor can review and turn access back ON for any of them, enriched with
+    historical lockout counts and intervals from `student_access_events`.
     """
     db = get_db()
     accounts = await db[STUDENT_ACCOUNTS].find(
@@ -4835,37 +4843,114 @@ async def students_access_off(_mentor=Depends(require_mentor)):
             "studentName": 1,
             "batch": 1,
             "group": 1,
+            "accessEnabled": 1,
             "accessReason": 1,
             "accessUpdatedAt": 1,
             "accessUpdatedBy": 1,
         },
     ).to_list(length=5000)
 
+    sids = [
+        str(acc.get("studentId") or "").strip().upper()
+        for acc in accounts
+        if str(acc.get("studentId") or "").strip()
+    ]
+    events_by_sid: dict[str, list] = {}
+    if sids:
+        from db import STUDENT_ACCESS_EVENTS
+
+        ev_rows = await db[STUDENT_ACCESS_EVENTS].find(
+            {"studentId": {"$in": sids}},
+            {"_id": 0, "studentId": 1, "enabled": 1, "at": 1, "reason": 1, "by": 1},
+        ).to_list(length=20000)
+        for ev in ev_rows:
+            esid = str(ev.get("studentId") or "").strip().upper()
+            if esid:
+                events_by_sid.setdefault(esid, []).append(ev)
+
     stats_by_id: dict[str, dict] = {}
     async for doc in db[DASHBOARD_STUDENTS].find({}, {"_id": 0, "studentId": 1, "stats": 1}):
         stats_by_id[str(doc.get("studentId") or "").upper()] = doc.get("stats") or {}
 
+    now_dt = datetime.now(timezone.utc)
     items = []
     for acc in accounts:
         sid = str(acc.get("studentId") or "").strip().upper()
         if not sid:
             continue
         stats = stats_by_id.get(sid, {})
+        intervals = access_report_lib.build_student_intervals(
+            events_by_sid.get(sid, []), acc, now_utc=now_dt
+        )
+        enriched = access_report_lib._student_record_from_intervals(sid, acc, intervals, stats)
         items.append({
             "id": sid,
             "studentId": sid,
             "name": acc.get("studentName") or sid,
             "batch": acc.get("batch") or "",
             "group": acc.get("group") or "",
+            "canonicalBatch": enriched["batch"],
+            "canonicalGroup": enriched["group"],
             "accessReason": acc.get("accessReason") or "",
             "accessUpdatedAt": acc.get("accessUpdatedAt") or "",
             "accessUpdatedBy": acc.get("accessUpdatedBy") or "",
             "attendance": float((stats or {}).get("attendance") or 0),
             "studyHours": float((stats or {}).get("averageHours") or 0),
+            "timesBlocked": enriched["timesBlocked"],
+            "previousBlocksCount": enriched["previousBlocksCount"],
+            "wasBlockedBefore": enriched["wasBlockedBefore"],
+            "currentBlockLabel": enriched["currentBlockLabel"],
+            "totalDaysBlocked": enriched["totalDaysBlocked"],
+            "totalDurationLabel": enriched["totalDurationLabel"],
+            "blockedSinceIst": enriched["blockedSinceIst"],
+            "intervals": enriched["intervals"],
         })
 
     items.sort(key=lambda r: (r["accessUpdatedAt"] or ""), reverse=True)
     return {"students": items, "count": len(items), "source": "mongo"}
+
+
+@router.get("/students/access-history")
+async def students_access_history(
+    sync_sheet: bool = Query(default=False, alias="syncSheet"),
+    _mentor=Depends(require_mentor),
+):
+    """Full Batch-wise & Group-wise access lockout history (currently OFF + previously OFF)."""
+    db = get_db()
+    report = await access_report_lib.build_access_history_report(db)
+    if sync_sheet:
+        report["sheetSynced"] = await access_report_lib.sync_access_history_to_tracker_sheet(
+            db, report
+        )
+    return JSONResponse(report, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/students/access-history.pdf")
+async def students_access_history_pdf(
+    scope: str = Query(default="all"),
+    batch: str = Query(default=""),
+    group: str = Query(default=""),
+    _mentor=Depends(require_mentor),
+):
+    """Download a multi-page Batch-wise & Group-wise Student Access Block & History PDF."""
+    db = get_db()
+    report = await access_report_lib.build_access_history_report(db)
+    pdf_bytes = access_report_lib.render_access_history_pdf(
+        report,
+        scope=scope,
+        batch_filter=batch,
+        group_filter=group,
+    )
+    stamp = datetime.now(IST).strftime("%Y-%m-%d")
+    filename = f"UPM_Student_Access_History_Batch_Group_{stamp}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.post("/import")

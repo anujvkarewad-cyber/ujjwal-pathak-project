@@ -1,0 +1,181 @@
+import React, { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+
+jest.mock(
+  'react-router-dom',
+  () => ({
+    Link: ({ to, children, ...props }) =>
+      require('react').createElement('a', { href: to, ...props }, children),
+  }),
+  { virtual: true },
+);
+
+jest.mock('sonner', () => ({
+  toast: { success: jest.fn(), error: jest.fn(), info: jest.fn() },
+}));
+
+const mockDownloadPdf = jest.fn().mockResolvedValue('UPM_Student_Access_History_Batch_Group_2026-11-30.pdf');
+const mockSetStudentAccess = jest.fn().mockResolvedValue({ ok: true });
+
+jest.mock('@/api/studentAdmin', () => ({
+  downloadAccessHistoryPdf: (...args) => mockDownloadPdf(...args),
+  setStudentAccess: (...args) => mockSetStudentAccess(...args),
+}));
+
+jest.mock('@/api/hooks', () => ({
+  useAccessOffStudents: jest.fn(),
+  useAccessHistoryReport: jest.fn(),
+}));
+
+import { useAccessHistoryReport, useAccessOffStudents } from '@/api/hooks';
+import AccessOffStudents from './AccessOffStudents';
+
+global.IS_REACT_ACT_ENVIRONMENT = true;
+
+test('renders Batch-wise & Group-wise blocked students, repeat block badges, PDF download, and Turn ON action', async () => {
+  const currStudent = {
+    id: 'UMP0101',
+    studentId: 'UMP0101',
+    name: 'Aarav Sharma',
+    batch: 'Before Result Batch 1',
+    group: 'Group 1',
+    currentlyOff: true,
+    wasBlockedBefore: true,
+    previousBlocksCount: 2,
+    timesBlocked: 3,
+    currentBlockLabel: '2h',
+    totalDaysBlocked: 5.4,
+    totalDurationLabel: '5d 9h',
+    accessReason: 'Daily tracker not submitted',
+    lastReason: 'Daily tracker not submitted',
+    intervals: [
+      {
+        index: 1,
+        offAtShort: '12 Nov 26 09:00 AM',
+        onAtShort: '16 Nov 26 05:00 AM',
+        durationLabel: '3d 20h',
+        reason: 'Missed tracker',
+        active: false,
+      },
+      {
+        index: 2,
+        offAtShort: '23 Nov 26 09:00 AM',
+        onAtShort: '24 Nov 26 09:00 PM',
+        durationLabel: '1d 12h',
+        reason: 'Skipped test',
+        active: false,
+      },
+      {
+        index: 3,
+        offAtShort: '30 Nov 26 08:00 AM',
+        onAtShort: 'STILL OFF',
+        durationLabel: '2h',
+        reason: 'Daily tracker not submitted',
+        active: true,
+      },
+    ],
+  };
+
+  const prevStudent = {
+    id: 'UMP0210',
+    studentId: 'UMP0210',
+    name: 'Neha Verma',
+    batch: 'After Result Batch 1',
+    group: 'Group 2',
+    currentlyOff: false,
+    wasBlockedBefore: true,
+    previousBlocksCount: 1,
+    timesBlocked: 1,
+    currentBlockLabel: '-',
+    totalDaysBlocked: 3.0,
+    totalDurationLabel: '3d',
+    accessReason: '',
+    lastReason: 'No study log',
+    intervals: [
+      {
+        index: 1,
+        offAtShort: '26 Nov 26 09:00 AM',
+        onAtShort: '29 Nov 26 09:00 AM',
+        durationLabel: '3d',
+        reason: 'No study log',
+        active: false,
+      },
+    ],
+  };
+
+  useAccessOffStudents.mockReturnValue({
+    isLoading: false,
+    isError: false,
+    refetch: jest.fn(),
+    data: { students: [currStudent], count: 1 },
+  });
+
+  useAccessHistoryReport.mockReturnValue({
+    isLoading: false,
+    isError: false,
+    refetch: jest.fn(),
+    data: {
+      currentlyOffStudents: [currStudent],
+      previouslyOffStudents: [prevStudent],
+      allEverBlockedStudents: [currStudent, prevStudent],
+      batchGroupBreakdown: [
+        {
+          batch: 'Before Result Batch 1',
+          group: 'Group 1',
+          currentlyOffCount: 1,
+          currentlyOffRepeatCount: 1,
+          currentlyOffFirstTimeCount: 0,
+          previouslyBlockedNowOnCount: 0,
+          totalEverBlockedCount: 1,
+          totalBlockIncidents: 3,
+        },
+      ],
+    },
+  });
+
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={qc}>
+        <AccessOffStudents />
+      </QueryClientProvider>,
+    );
+  });
+
+  expect(container.textContent).toContain('BATCH: Before Result Batch 1');
+  expect(container.textContent).toContain('Before Result Batch 1 → Group 1 (1)');
+  expect(container.textContent).toContain('Aarav Sharma');
+  expect(container.textContent).toContain('YES — 2x Earlier');
+  expect(container.textContent).toContain('3 times blocked');
+  expect(container.textContent).toContain('Daily tracker not submitted');
+
+  // Click Download Full PDF button
+  const pdfBtn = container.querySelector('[data-testid="download-access-history-pdf"]');
+  expect(pdfBtn).not.toBeNull();
+  await act(async () => {
+    pdfBtn.click();
+  });
+  expect(mockDownloadPdf).toHaveBeenCalledWith({
+    scope: 'all',
+    batch: '',
+    group: '',
+  });
+
+  // Click Turn ON button
+  const turnOnBtn = container.querySelector('[data-testid="access-turn-on-UMP0101"]');
+  expect(turnOnBtn).not.toBeNull();
+  await act(async () => {
+    turnOnBtn.click();
+  });
+  expect(mockSetStudentAccess).toHaveBeenCalledWith('UMP0101', true, '');
+
+  await act(async () => {
+    root.unmount();
+  });
+  container.remove();
+});

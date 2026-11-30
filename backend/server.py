@@ -312,6 +312,16 @@ async def startup_db_client():
         except Exception as exc:
             logger.warning("[startup] joinedOn backfill skipped: %s", exc)
 
+        if uses_real_mongo():
+            from routers.access_history_report import sync_access_history_to_tracker_sheet
+
+            try:
+                synced_ah = await sync_access_history_to_tracker_sheet(db)
+                if synced_ah:
+                    logger.info("[startup] AccessHistoryLog snapshot synced to Tracker Sheet")
+            except Exception as exc:
+                logger.warning("[startup] AccessHistoryLog snapshot skipped: %s", exc)
+
     # Dev/demo seed for the analytics channel (memory store + explicit flag).
     if not uses_real_mongo() and os.environ.get("SEED_ANALYTICS_DEMO", "").strip().lower() in ("1", "true", "yes", "on"):
         from seed_analytics_demo import seed_analytics_demo

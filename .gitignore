@@ -78,6 +78,10 @@ agenthub/agents/youtube/db
 
 # Content pipeline artifacts (source caches, work state, published bundles)
 content-pipeline/.cache/
+
+# Generated on-demand audit PDFs
+reports/*.pdf
+
 content-pipeline/state/
 content-pipeline/dist/
 content-pipeline/secrets/
