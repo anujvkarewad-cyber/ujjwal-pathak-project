@@ -84,6 +84,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [ -f Dockerfile ]; then
+            sed -i 's|FROM docker\.io/library/node:|FROM mirror.gcr.io/library/node:|g; s|FROM node:|FROM mirror.gcr.io/library/node:|g' Dockerfile
+          fi
           {
             old=$(gcloud run services describe "$GCP_WEB_SERVICE" --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --format='json(status.traffic,status.url)')
             url=$(jq -er '.status.url | select(startswith("https://"))' <<< "$old")
