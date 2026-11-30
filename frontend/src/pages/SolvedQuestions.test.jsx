@@ -279,7 +279,9 @@ test('scoped BatchWorkspace Create Chapter locks target batch & group, marks exc
         subject: 'DT',
         chapterName: 'Ch 5 — Capital Gains',
         batch: 'Before Result Batch 1',
+        batches: ['Before Result Batch 1'],
         group: 'Group 1',
+        groups: ['Group 1'],
         exclusiveGroup: true,
       }),
     );
@@ -288,4 +290,143 @@ test('scoped BatchWorkspace Create Chapter locks target batch & group, marks exc
     host.remove();
   }
 });
+
+test('multi-select checkboxes publish one chapter across multiple batches & groups with Question Paper and locked Answer Key', async () => {
+  mockCreateChapterAsync.mockClear();
+  useSolvedQuestionsReport.mockReturnValue({
+    isLoading: false,
+    isFetching: false,
+    error: null,
+    refetch: jest.fn(),
+    data: {
+      batches: ['All Batches', 'Before Result Batch 1', 'After Result Batch'],
+      chapters: [
+        {
+          chapterId: 'SQCH-MULTI-01',
+          subject: 'GST',
+          chapterName: 'Ch 2 — Supply under GST',
+          batch: '2 Batches',
+          batches: ['Before Result Batch 1', 'After Result Batch'],
+          group: 'Group 1 + Group 2',
+          groups: ['Group 1', 'Group 2'],
+          hasQuestionPaper: true,
+          hasAnswerKey: true,
+          answerKeyFileId: 'ak-file-01',
+          targetQuestions: 30,
+          submittedCount: 4,
+          notSubmittedCount: 2,
+        },
+      ],
+      summary: {
+        expectedCount: 6,
+        submittedCount: 4,
+        submittedSolvedCount: 4,
+        loggedOnlyCount: 0,
+        notSubmittedCount: 2,
+        excusedCount: 0,
+        submissionRate: 67,
+        totalQuestionsSolved: 120,
+        totalSheetsUploaded: 4,
+      },
+      subjectTotals: [],
+      items: [],
+    },
+  });
+
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => {
+      root.render(
+        <SolvedQuestions
+          scopedBatch="Before Result Batch 1"
+          scopedGroup="Group 1"
+        />,
+      );
+    });
+
+    // Multi-cohort chapter is visible inside Before Result Batch 1 · Group 1 and displays QP + Key badges
+    const pill = host.querySelector('[data-testid="sq-chapter-pill-SQCH-MULTI-01"]');
+    expect(pill).not.toBeNull();
+    expect(pill.textContent).toContain('QP');
+    expect(pill.textContent).toContain('Key');
+
+    // Open Create Chapter form and also tick After Result Batch + Group 2
+    await act(async () => {
+      host.querySelector('[data-testid="sq-open-create-chapter"]').click();
+    });
+
+    await act(async () => {
+      host.querySelector('[data-testid="sq-batch-checkbox-After Result Batch"] input').click();
+      host.querySelector('[data-testid="sq-group-checkbox-Group 2"] input').click();
+    });
+
+    expect(host.querySelector('[data-testid="sq-chapter-locked-cohort"]').textContent).toContain(
+      '2 Batches (Before Result Batch 1, After Result Batch) · Group 1 + Group 2',
+    );
+
+    const nameInput = host.querySelector('[data-testid="sq-chapter-name-input"]');
+    const akTextInput = host.querySelector('[data-testid="sq-chapter-ak-text-input"]');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(
+        nameInput,
+        'Ch 7 — ITC Practice Sheet',
+      );
+      nameInput.dispatchEvent(new Event('input', { bubbles: true }));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(
+        akTextInput,
+        'Refer to ICAI RTP May 26 Q4 working note',
+      );
+      akTextInput.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    const qpFile = new File(['%PDF-1.4 question paper'], 'itc-questions.pdf', {
+      type: 'application/pdf',
+    });
+    const akFile = new File(['%PDF-1.4 answer key'], 'itc-solutions.pdf', {
+      type: 'application/pdf',
+    });
+    const qpInput = host.querySelector('[data-testid="sq-chapter-qp-input"]');
+    const akInput = host.querySelector('[data-testid="sq-chapter-ak-input"]');
+    await act(async () => {
+      Object.defineProperty(qpInput, 'files', { value: [qpFile], configurable: true });
+      qpInput.dispatchEvent(new Event('change', { bubbles: true }));
+      Object.defineProperty(akInput, 'files', { value: [akFile], configurable: true });
+      akInput.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    await act(async () => {
+      host
+        .querySelector('[data-testid="sq-create-chapter-form"]')
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    expect(mockCreateChapterAsync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        chapterName: 'Ch 7 — ITC Practice Sheet',
+        batch: '2 Batches',
+        batches: ['Before Result Batch 1', 'After Result Batch'],
+        group: 'Group 1 + Group 2',
+        groups: ['Group 1', 'Group 2'],
+        exclusiveGroup: true,
+        answerKeyText: 'Refer to ICAI RTP May 26 Q4 working note',
+        requireProofForAnswer: true,
+        questionPaperFile: expect.objectContaining({
+          fileName: 'itc-questions.pdf',
+          mimeType: 'application/pdf',
+        }),
+        answerKeyFile: expect.objectContaining({
+          fileName: 'itc-solutions.pdf',
+          mimeType: 'application/pdf',
+        }),
+      }),
+    );
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
 

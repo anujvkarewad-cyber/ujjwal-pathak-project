@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Bell,
@@ -10,31 +10,83 @@ import {
   ExternalLink,
   FileText,
   Filter,
+  Lock,
+  Paperclip,
+  Pencil,
   PlaneTakeoff,
   Plus,
   RefreshCw,
   RotateCcw,
   Search,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
-import {
-  useCreateSolvedQuestionChapter,
-  useDeleteSolvedQuestionChapter,
-  useRemindSolvedQuestions,
-  useSendFeedback,
-  useSolvedQuestionsReport,
-} from '@/api/hooks';
+import * as Hooks from '@/api/hooks';
 import {
   SOLVED_QUESTION_SUBJECTS,
+  openSolvedChapterMaterial,
   resolveMentorProofUrl,
+  updateSolvedQuestionChapter,
 } from '@/api/tracker';
 import SheetSourceStatus from '@/components/common/SheetSourceStatus';
 import { Skeleton } from '@/components/common/Skeleton';
 import StudentAccessToggle from '@/components/students/StudentAccessToggle';
 import { cn } from '@/utils/format';
 import { TRACKER_GROUP_FILTERS } from '@/utils/studentGroup';
+
+const {
+  useCreateSolvedQuestionChapter,
+  useDeleteSolvedQuestionChapter,
+  useRemindSolvedQuestions,
+  useSendFeedback,
+  useSolvedQuestionsReport,
+} = Hooks;
+
+const useUpdateSolvedQuestionChapterSafe =
+  Hooks.useUpdateSolvedQuestionChapter ||
+  (() => ({ isPending: false, mutateAsync: updateSolvedQuestionChapter }));
+
+const KNOWN_ENROLLMENT_BATCHES = [
+  'Before Result Batch 1',
+  'Before Result Batch 2',
+  'After Result Batch 1',
+  'After Result Batch 1 With Classes',
+  'After Result Batch 2',
+  'Last 25 days planner batch',
+  'Super 30',
+];
+
+const CHAPTER_GROUP_CHOICES = ['Group 1', 'Group 2', 'Both'];
+
+function canonicalChapterGroupLabel(rawGroup) {
+  const b = normalizeChapterGroupBucket(rawGroup);
+  if (b === 'group1') return 'Group 1';
+  if (b === 'group2') return 'Group 2';
+  if (b === 'both') return 'Both';
+  return 'All Groups';
+}
+
+function readChapterAttachmentFile(file) {
+  return new Promise((resolve, reject) => {
+    if (!file) return resolve(null);
+    if (file.size > 15 * 1024 * 1024) {
+      return reject(new Error('File must be 15 MB or smaller (PDF, JPG, PNG, or WebP).'));
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const raw = String(reader.result || '');
+      resolve({
+        fileName: file.name || 'document.pdf',
+        mimeType: file.type || 'application/pdf',
+        base64: raw.includes(',') ? raw.split(',')[1] : raw,
+      });
+    };
+    reader.onerror = () => reject(new Error('Could not read the selected file.'));
+    reader.readAsDataURL(file);
+  });
+}
 
 const IST_FORMATTER = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Asia/Kolkata',
@@ -86,22 +138,46 @@ function normalizeChapterGroupBucket(rawGroup) {
   return value;
 }
 
-function subjectsForTargetGroup(rawGroup) {
-  const bucket = normalizeChapterGroupBucket(rawGroup);
-  if (bucket === 'group1') return GROUP_1_SUBJECTS;
-  if (bucket === 'group2') return GROUP_2_SUBJECTS;
+function subjectsForTargetGroups(selectedGroups) {
+  const buckets = new Set(
+    (Array.isArray(selectedGroups) && selectedGroups.length ? selectedGroups : ['All Groups']).map(
+      normalizeChapterGroupBucket,
+    ),
+  );
+  if (buckets.has('all') || buckets.has('both') || (buckets.has('group1') && buckets.has('group2'))) {
+    return SOLVED_QUESTION_SUBJECTS;
+  }
+  if (buckets.has('group1')) return GROUP_1_SUBJECTS;
+  if (buckets.has('group2')) return GROUP_2_SUBJECTS;
   return SOLVED_QUESTION_SUBJECTS;
+}
+
+function chapterBatchesList(ch) {
+  if (Array.isArray(ch?.batches) && ch.batches.length > 0) {
+    return ch.batches.map((b) => String(b || '').trim()).filter(Boolean);
+  }
+  return [String(ch?.batch || 'All Batches').trim() || 'All Batches'];
+}
+
+function chapterGroupsList(ch) {
+  if (Array.isArray(ch?.groups) && ch.groups.length > 0) {
+    return ch.groups.map(canonicalChapterGroupLabel);
+  }
+  return [canonicalChapterGroupLabel(ch?.group || 'All Groups')];
 }
 
 function chapterMatchesMentorScope(ch, activeBatch, activeGroup) {
   const reqBatch = String(activeBatch || 'All Batches').trim() || 'All Batches';
-  const chapBatch = String(ch?.batch || 'All Batches').trim() || 'All Batches';
-  if (reqBatch !== 'All Batches' && reqBatch !== 'All' && chapBatch !== reqBatch) {
-    return false;
+  const chapBatches = chapterBatchesList(ch);
+  if (reqBatch !== 'All Batches' && reqBatch !== 'All') {
+    const batchMatch = chapBatches.some(
+      (b) => b === 'All Batches' || b === 'All' || b === reqBatch,
+    );
+    if (!batchMatch) return false;
   }
   const reqGroup = normalizeChapterGroupBucket(activeGroup);
-  const chapGroup = normalizeChapterGroupBucket(ch?.group);
-  if (reqGroup !== 'all' && chapGroup !== reqGroup) {
+  const chapGroupBuckets = new Set(chapterGroupsList(ch).map(normalizeChapterGroupBucket));
+  if (reqGroup !== 'all' && !chapGroupBuckets.has('all') && !chapGroupBuckets.has(reqGroup)) {
     return false;
   }
   return true;
@@ -119,13 +195,37 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
   const [statusFilter, setStatusFilter] = useState('all');
   const [search, setSearch] = useState('');
 
+  const defaultSelectedBatches = useMemo(
+    () => (scopedBatch && scopedBatch !== 'All Batches' ? [scopedBatch] : ['All Batches']),
+    [scopedBatch],
+  );
+  const defaultSelectedGroups = useMemo(
+    () =>
+      scopedGroup && normalizeChapterGroupBucket(scopedGroup) !== 'all'
+        ? [canonicalChapterGroupLabel(scopedGroup)]
+        : ['All Groups'],
+    [scopedGroup],
+  );
+
   const [createChapterOpen, setCreateChapterOpen] = useState(false);
+  const [editingChapterId, setEditingChapterId] = useState('');
   const [newChapterSubject, setNewChapterSubject] = useState('DT');
   const [newChapterName, setNewChapterName] = useState('');
-  const [newChapterBatch, setNewChapterBatch] = useState(scopedBatch || 'All Batches');
-  const [newChapterGroup, setNewChapterGroup] = useState(scopedGroup || 'All Groups');
+  const [selectedBatches, setSelectedBatches] = useState(defaultSelectedBatches);
+  const [selectedGroups, setSelectedGroups] = useState(defaultSelectedGroups);
   const [newChapterTarget, setNewChapterTarget] = useState('25');
   const [newChapterDue, setNewChapterDue] = useState('');
+  const [qpFile, setQpFile] = useState(null);
+  const [existingQpName, setExistingQpName] = useState('');
+  const [clearQp, setClearQp] = useState(false);
+  const [akFile, setAkFile] = useState(null);
+  const [existingAkName, setExistingAkName] = useState('');
+  const [clearAk, setClearAk] = useState(false);
+  const [answerKeyText, setAnswerKeyText] = useState('');
+  const [requireProofForAnswer, setRequireProofForAnswer] = useState(true);
+  const [savingChapter, setSavingChapter] = useState(false);
+  const qpInputRef = useRef(null);
+  const akInputRef = useRef(null);
 
   const [remindModalOpen, setRemindModalOpen] = useState(false);
   const [remindTargets, setRemindTargets] = useState([]);
@@ -137,20 +237,28 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
   const effectiveBatch = scopedBatch || batch;
   const effectiveGroup = scopedGroup || group;
 
-  const targetCreateBatch = scopedBatch || newChapterBatch || 'All Batches';
-  const targetCreateGroup = scopedGroup || newChapterGroup || 'All Groups';
   const createSubjectOptions = useMemo(
-    () => subjectsForTargetGroup(targetCreateGroup),
-    [targetCreateGroup],
+    () => subjectsForTargetGroups(selectedGroups),
+    [selectedGroups],
   );
 
   useEffect(() => {
-    setNewChapterBatch(effectiveBatch);
-  }, [effectiveBatch]);
+    if (!editingChapterId) {
+      setSelectedBatches(
+        effectiveBatch && effectiveBatch !== 'All Batches' ? [effectiveBatch] : ['All Batches'],
+      );
+    }
+  }, [effectiveBatch, editingChapterId]);
 
   useEffect(() => {
-    setNewChapterGroup(effectiveGroup);
-  }, [effectiveGroup]);
+    if (!editingChapterId) {
+      setSelectedGroups(
+        effectiveGroup && normalizeChapterGroupBucket(effectiveGroup) !== 'all'
+          ? [canonicalChapterGroupLabel(effectiveGroup)]
+          : ['All Groups'],
+      );
+    }
+  }, [effectiveGroup, editingChapterId]);
 
   useEffect(() => {
     setChapterId('');
@@ -178,9 +286,120 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
   });
 
   const createChapterMutation = useCreateSolvedQuestionChapter();
+  const updateChapterMutation = useUpdateSolvedQuestionChapterSafe();
   const deleteChapterMutation = useDeleteSolvedQuestionChapter();
   const remindMutation = useRemindSolvedQuestions();
   const sendFeedbackMutation = useSendFeedback();
+
+  const selectableBatchChoices = useMemo(() => {
+    const merged = [...KNOWN_ENROLLMENT_BATCHES];
+    (data?.batches || []).forEach((b) => {
+      const clean = String(b || '').trim();
+      if (
+        clean &&
+        !['all', 'all batches', 'unassigned', 'workbook review'].includes(clean.toLowerCase()) &&
+        !merged.includes(clean)
+      ) {
+        merged.push(clean);
+      }
+    });
+    if (
+      effectiveBatch &&
+      !['all', 'all batches', 'unassigned'].includes(effectiveBatch.toLowerCase()) &&
+      !merged.includes(effectiveBatch)
+    ) {
+      merged.push(effectiveBatch);
+    }
+    return merged;
+  }, [data?.batches, effectiveBatch]);
+
+  const toggleTargetBatch = (batchName) => {
+    if (batchName === 'All Batches') {
+      setSelectedBatches(['All Batches']);
+      return;
+    }
+    setSelectedBatches((prev) => {
+      const base = prev.filter((b) => b !== 'All Batches');
+      if (base.includes(batchName)) {
+        const next = base.filter((b) => b !== batchName);
+        return next.length ? next : ['All Batches'];
+      }
+      return [...base, batchName];
+    });
+  };
+
+  const toggleTargetGroup = (groupName) => {
+    if (groupName === 'All Groups') {
+      setSelectedGroups(['All Groups']);
+      return;
+    }
+    setSelectedGroups((prev) => {
+      const base = prev.filter((g) => g !== 'All Groups');
+      if (base.includes(groupName)) {
+        const next = base.filter((g) => g !== groupName);
+        return next.length ? next : ['All Groups'];
+      }
+      const next = [...base, groupName];
+      if (CHAPTER_GROUP_CHOICES.every((g) => next.includes(g))) {
+        return ['All Groups'];
+      }
+      return next;
+    });
+  };
+
+  const selectedCohortSummaryLabel = useMemo(() => {
+    const bLabel = selectedBatches.includes('All Batches')
+      ? 'All Batches'
+      : selectedBatches.length === 1
+        ? selectedBatches[0]
+        : `${selectedBatches.length} Batches (${selectedBatches.join(', ')})`;
+    const gLabel = selectedGroups.includes('All Groups')
+      ? 'All Groups'
+      : selectedGroups.join(' + ');
+    return `${bLabel} · ${gLabel}`;
+  }, [selectedBatches, selectedGroups]);
+
+  const resetChapterForm = () => {
+    setEditingChapterId('');
+    setNewChapterName('');
+    setNewChapterTarget('25');
+    setNewChapterDue('');
+    setQpFile(null);
+    setExistingQpName('');
+    setClearQp(false);
+    setAkFile(null);
+    setExistingAkName('');
+    setClearAk(false);
+    setAnswerKeyText('');
+    setRequireProofForAnswer(true);
+    setSelectedBatches(
+      effectiveBatch && effectiveBatch !== 'All Batches' ? [effectiveBatch] : ['All Batches'],
+    );
+    setSelectedGroups(
+      effectiveGroup && normalizeChapterGroupBucket(effectiveGroup) !== 'all'
+        ? [canonicalChapterGroupLabel(effectiveGroup)]
+        : ['All Groups'],
+    );
+  };
+
+  const startEditChapter = (ch) => {
+    setEditingChapterId(ch.chapterId);
+    setNewChapterSubject(ch.subject || 'DT');
+    setNewChapterName(ch.chapterName || '');
+    setSelectedBatches(chapterBatchesList(ch));
+    setSelectedGroups(chapterGroupsList(ch));
+    setNewChapterTarget(String(ch.targetQuestions ?? 25));
+    setNewChapterDue(ch.dueDate || '');
+    setQpFile(null);
+    setExistingQpName(ch.questionPaperFileName || (ch.hasQuestionPaper ? 'Question paper attached' : ''));
+    setClearQp(false);
+    setAkFile(null);
+    setExistingAkName(ch.answerKeyFileName || (ch.answerKeyFileId ? 'Answer key attached' : ''));
+    setClearAk(false);
+    setAnswerKeyText(ch.answerKeyText || '');
+    setRequireProofForAnswer(ch.requireProofForAnswer !== false);
+    setCreateChapterOpen(true);
+  };
 
   const chapters = useMemo(
     () =>
@@ -210,30 +429,95 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
       toast.error('Enter a chapter name first.');
       return;
     }
+    if (!selectedBatches.length || !selectedGroups.length) {
+      toast.error('Select at least one target batch and group.');
+      return;
+    }
+    setSavingChapter(true);
     try {
-      const targetBatch = scopedBatch || newChapterBatch || 'All Batches';
-      const targetGroup = scopedGroup || newChapterGroup || 'All Groups';
+      const encodedQp = qpFile ? await readChapterAttachmentFile(qpFile) : undefined;
+      const encodedAk = akFile ? await readChapterAttachmentFile(akFile) : undefined;
+      const batchSummary = selectedBatches.includes('All Batches')
+        ? 'All Batches'
+        : selectedBatches.length === 1
+          ? selectedBatches[0]
+          : `${selectedBatches.length} Batches`;
+      const groupSummary = selectedGroups.includes('All Groups')
+        ? 'All Groups'
+        : selectedGroups.length === 1
+          ? selectedGroups[0]
+          : selectedGroups.join(' + ');
+      const isExclusive = batchSummary !== 'All Batches' || groupSummary !== 'All Groups';
+
+      if (editingChapterId) {
+        const updatePayload = {
+          chapterId: editingChapterId,
+          subject: newChapterSubject,
+          chapterName: cleanName,
+          batch: batchSummary,
+          batches: selectedBatches,
+          group: groupSummary,
+          groups: selectedGroups,
+          exclusiveGroup: isExclusive,
+          targetQuestions: Math.max(0, Number(newChapterTarget) || 0),
+          dueDate: newChapterDue || '',
+          answerKeyText: answerKeyText.trim(),
+          requireProofForAnswer,
+          ...(encodedQp ? { questionPaperFile: encodedQp } : {}),
+          ...(clearQp && !encodedQp ? { clearQuestionPaper: true } : {}),
+          ...(encodedAk ? { answerKeyFile: encodedAk } : {}),
+          ...(clearAk && !encodedAk ? { clearAnswerKey: true } : {}),
+        };
+        const res = updateChapterMutation
+          ? await updateChapterMutation.mutateAsync(updatePayload)
+          : await updateSolvedQuestionChapter(updatePayload);
+        const updated = res?.chapter;
+        toast.success(
+          `Updated chapter: ${updated?.subject || newChapterSubject} — ${updated?.chapterName || cleanName}`,
+        );
+        resetChapterForm();
+        setCreateChapterOpen(false);
+        refetch?.();
+        return;
+      }
+
       const res = await createChapterMutation.mutateAsync({
         subject: newChapterSubject,
         chapterName: cleanName,
-        batch: targetBatch,
-        group: targetGroup,
-        exclusiveGroup: normalizeChapterGroupBucket(targetGroup) !== 'all',
+        batch: batchSummary,
+        batches: selectedBatches,
+        group: groupSummary,
+        groups: selectedGroups,
+        exclusiveGroup: isExclusive,
         targetQuestions: Math.max(0, Number(newChapterTarget) || 0),
         dueDate: newChapterDue || '',
+        ...(encodedQp ? { questionPaperFile: encodedQp } : {}),
+        ...(encodedAk ? { answerKeyFile: encodedAk } : {}),
+        ...(answerKeyText.trim() ? { answerKeyText: answerKeyText.trim() } : {}),
+        ...((encodedAk || answerKeyText.trim()) ? { requireProofForAnswer } : {}),
       });
       const created = res?.chapter;
       toast.success(
         `Chapter created: ${created?.subject || newChapterSubject} — ${created?.chapterName || cleanName}`,
       );
-      setNewChapterName('');
+      resetChapterForm();
       setCreateChapterOpen(false);
       if (created?.chapterId) {
         setChapterId(created.chapterId);
         setSubject(created.subject || 'All Subjects');
       }
     } catch (err) {
-      toast.error(err?.message || 'Could not create chapter.');
+      toast.error(err?.message || 'Could not save chapter.');
+    } finally {
+      setSavingChapter(false);
+    }
+  };
+
+  const handleOpenMaterial = async (cid, role) => {
+    try {
+      await openSolvedChapterMaterial(cid, role);
+    } catch (err) {
+      toast.error(err?.message || `Could not open ${role} file.`);
     }
   };
 
@@ -423,7 +707,15 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
           <button
             type="button"
             data-testid="sq-open-create-chapter"
-            onClick={() => setCreateChapterOpen((v) => !v)}
+            onClick={() => {
+              if (createChapterOpen) {
+                resetChapterForm();
+                setCreateChapterOpen(false);
+              } else {
+                resetChapterForm();
+                setCreateChapterOpen(true);
+              }
+            }}
             className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#1E40AF] transition-colors"
           >
             <Plus className="w-3.5 h-3.5" />
@@ -445,10 +737,10 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="font-heading font-bold text-sm text-slate-900 dark:text-white">
-              Mentor-Created Chapters — Check Kisne Kiya &amp; Kisne Nahi Kiya
+              Mentor-Created Chapters — Multi-Batch Publish &amp; Submission-Locked Answer Key
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Create chapters per subject (DT &amp; GST separate) and select any chapter below to immediately view submitted vs pending students.
+              Create a chapter once across multiple Batches &amp; Groups, attach Question Paper + Answer Key, and unlock solutions only for students who submit.
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -466,7 +758,15 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
             )}
             <button
               type="button"
-              onClick={() => setCreateChapterOpen((v) => !v)}
+              onClick={() => {
+                if (createChapterOpen) {
+                  resetChapterForm();
+                  setCreateChapterOpen(false);
+                } else {
+                  resetChapterForm();
+                  setCreateChapterOpen(true);
+                }
+              }}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#1D4ED8] px-3.5 py-2 text-xs font-bold text-white hover:bg-[#1E40AF] transition-colors"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -479,91 +779,77 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
           <form
             onSubmit={handleCreateChapter}
             data-testid="sq-create-chapter-form"
-            className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 rounded-xl border border-blue-200 dark:border-blue-500/30 bg-slate-50 dark:bg-slate-950 p-4"
+            className="space-y-4 rounded-xl border border-blue-200 dark:border-blue-500/30 bg-slate-50 dark:bg-slate-950 p-4"
           >
-            <label className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
-              <span>Subject (DT &amp; GST Separate)</span>
-              <select
-                data-testid="sq-chapter-subject-input"
-                value={newChapterSubject}
-                onChange={(e) => setNewChapterSubject(e.target.value)}
-                className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white"
-              >
-                {createSubjectOptions.map((s) => (
-                  <option key={s} value={s}>{s}</option>
-                ))}
-              </select>
-            </label>
-
-            <label className="sm:col-span-2 space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
-              <span>Chapter Name</span>
-              <input
-                type="text"
-                data-testid="sq-chapter-name-input"
-                placeholder="e.g. Ch 4 — Income under Head PGBP"
-                value={newChapterName}
-                onChange={(e) => setNewChapterName(e.target.value)}
-                className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
-              />
-            </label>
-
-            {!scopedBatch ? (
-              <label className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
-                <span>Batch</span>
-                <select
-                  data-testid="sq-chapter-batch-input"
-                  value={newChapterBatch}
-                  onChange={(e) => setNewChapterBatch(e.target.value)}
-                  className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white"
+            {editingChapterId && (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200 dark:border-amber-500/30 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+                <span className="font-semibold">
+                  Editing chapter — changes apply immediately to all selected batches &amp; groups.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetChapterForm();
+                    setCreateChapterOpen(false);
+                  }}
+                  className="inline-flex items-center gap-1 font-bold text-amber-800 dark:text-amber-200 hover:underline"
                 >
-                  {batchOptions.map((b) => (
-                    <option key={b} value={b}>{b}</option>
-                  ))}
-                </select>
-              </label>
-            ) : (
-              <div className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
-                <span>Target Cohort</span>
-                <div
-                  data-testid="sq-chapter-locked-cohort"
-                  className="flex h-9 items-center rounded-lg border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-950/40 px-2.5 text-xs font-bold text-[#1D4ED8] dark:text-blue-300 truncate"
-                  title={`${targetCreateBatch} · ${targetCreateGroup}`}
-                >
-                  {targetCreateBatch} · {targetCreateGroup}
-                </div>
+                  <X className="w-3.5 h-3.5" /> Cancel Edit
+                </button>
               </div>
             )}
 
-            {!scopedGroup && (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
               <label className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
-                <span>Group</span>
+                <span>Subject (DT &amp; GST Separate)</span>
                 <select
-                  data-testid="sq-chapter-group-input"
-                  value={newChapterGroup}
-                  onChange={(e) => setNewChapterGroup(e.target.value)}
+                  data-testid="sq-chapter-subject-input"
+                  value={newChapterSubject}
+                  onChange={(e) => setNewChapterSubject(e.target.value)}
                   className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white"
                 >
-                  {TRACKER_GROUP_FILTERS.map((g) => (
-                    <option key={g} value={g}>{g}</option>
+                  {createSubjectOptions.map((s) => (
+                    <option key={s} value={s}>{s}</option>
                   ))}
                 </select>
               </label>
-            )}
 
-            <label className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
-              <span>Target Questions</span>
-              <input
-                type="number"
-                min="0"
-                max="500"
-                value={newChapterTarget}
-                onChange={(e) => setNewChapterTarget(e.target.value)}
-                className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white"
-              />
-            </label>
+              <label className="sm:col-span-2 space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span>Chapter / Sheet Name</span>
+                <input
+                  type="text"
+                  data-testid="sq-chapter-name-input"
+                  placeholder="e.g. Ch 4 — Income under Head PGBP"
+                  value={newChapterName}
+                  onChange={(e) => setNewChapterName(e.target.value)}
+                  className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 text-xs text-slate-900 dark:text-white"
+                />
+              </label>
 
-            <div className="flex items-end gap-2">
-              <label className="flex-1 space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
+              <div className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span>Selected Cohort Scope</span>
+                <div
+                  data-testid="sq-chapter-locked-cohort"
+                  className="flex h-9 items-center rounded-lg border border-blue-200 dark:border-blue-500/30 bg-blue-50 dark:bg-blue-950/40 px-2.5 text-xs font-bold text-[#1D4ED8] dark:text-blue-300 truncate"
+                  title={selectedCohortSummaryLabel}
+                >
+                  {selectedCohortSummaryLabel}
+                </div>
+              </div>
+
+              <label className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
+                <span>Target Questions</span>
+                <input
+                  type="number"
+                  min="0"
+                  max="500"
+                  value={newChapterTarget}
+                  onChange={(e) => setNewChapterTarget(e.target.value)}
+                  className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white"
+                />
+              </label>
+
+              <label className="space-y-1 text-xs font-semibold text-slate-600 dark:text-slate-300">
                 <span>Due Date (Opt.)</span>
                 <input
                   type="date"
@@ -572,13 +858,294 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                   className="w-full h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-2 text-xs text-slate-900 dark:text-white"
                 />
               </label>
+            </div>
+
+            {/* Multi-select Batches & Groups Checkboxes */}
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+              <div
+                className="lg:col-span-2 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2"
+                data-testid="sq-chapter-batches-multiselect"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                    Target Batches (Select one, multiple, or All Batches)
+                  </span>
+                  <label
+                    data-testid="sq-batch-checkbox-all"
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-bold cursor-pointer transition-colors',
+                      selectedBatches.includes('All Batches')
+                        ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                        : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-blue-400',
+                    )}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selectedBatches.includes('All Batches')}
+                      onChange={() => toggleTargetBatch('All Batches')}
+                      className="sr-only"
+                    />
+                    All Batches
+                  </label>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {selectableBatchChoices.map((b) => {
+                    const checked =
+                      !selectedBatches.includes('All Batches') && selectedBatches.includes(b);
+                    return (
+                      <label
+                        key={b}
+                        data-testid={`sq-batch-checkbox-${b}`}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold cursor-pointer transition-colors',
+                          checked
+                            ? 'border-[#1D4ED8] bg-blue-50 dark:bg-blue-950/60 text-[#1D4ED8] dark:text-blue-200'
+                            : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-blue-300',
+                        )}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleTargetBatch(b)}
+                          className="h-3.5 w-3.5 rounded border-slate-300 text-[#1D4ED8] focus:ring-[#1D4ED8]"
+                        />
+                        <span>{b}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div
+                className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2"
+                data-testid="sq-chapter-groups-multiselect"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                    Target Groups
+                  </span>
+                  <label
+                    data-testid="sq-group-checkbox-all"
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-bold cursor-pointer transition-colors',
+                      selectedGroups.includes('All Groups')
+                        ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                        : 'border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-blue-400',
+                    )}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selectedGroups.includes('All Groups')}
+                      onChange={() => toggleTargetGroup('All Groups')}
+                      className="sr-only"
+                    />
+                    All Groups
+                  </label>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {CHAPTER_GROUP_CHOICES.map((g) => {
+                    const checked =
+                      !selectedGroups.includes('All Groups') && selectedGroups.includes(g);
+                    return (
+                      <label
+                        key={g}
+                        data-testid={`sq-group-checkbox-${g}`}
+                        className={cn(
+                          'inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold cursor-pointer transition-colors',
+                          checked
+                            ? 'border-[#1D4ED8] bg-blue-50 dark:bg-blue-950/60 text-[#1D4ED8] dark:text-blue-200'
+                            : 'border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-300 hover:border-blue-300',
+                        )}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleTargetGroup(g)}
+                          className="h-3.5 w-3.5 rounded border-slate-300 text-[#1D4ED8] focus:ring-[#1D4ED8]"
+                        />
+                        <span>{g}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
+            {/* Question Paper & Submission-Gated Answer Key Attachments */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100">
+                    <FileText className="w-3.5 h-3.5 text-[#1D4ED8]" />
+                    <span>Question Paper / Sheet (Optional — Visible to Students)</span>
+                  </div>
+                  <span className="text-[10px] font-semibold text-slate-400">PDF / Image ≤ 15 MB</span>
+                </div>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Students in selected batches &amp; groups can open/download the question sheet anytime before submitting.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    ref={qpInputRef}
+                    type="file"
+                    accept=".pdf,image/png,image/jpeg,image/webp,application/pdf"
+                    data-testid="sq-chapter-qp-input"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] || null;
+                      setQpFile(file);
+                      if (file) setClearQp(false);
+                    }}
+                    className="block w-full text-xs text-slate-600 dark:text-slate-300 file:mr-2.5 file:rounded-lg file:border-0 file:bg-blue-50 file:px-3 file:py-1.5 file:text-xs file:font-bold file:text-[#1D4ED8] hover:file:bg-blue-100"
+                  />
+                  {qpFile && (
+                    <div className="inline-flex items-center gap-1.5 rounded-md bg-blue-50 dark:bg-blue-950/50 px-2.5 py-1 text-[11px] font-semibold text-[#1D4ED8] dark:text-blue-200">
+                      <Paperclip className="w-3 h-3" />
+                      <span className="truncate max-w-[200px]">{qpFile.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQpFile(null);
+                          if (qpInputRef.current) qpInputRef.current.value = '';
+                        }}
+                        className="text-slate-400 hover:text-rose-600"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
+                  {!qpFile && existingQpName && !clearQp && (
+                    <div className="inline-flex items-center gap-2 rounded-md bg-slate-100 dark:bg-slate-800 px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200">
+                      <Paperclip className="w-3 h-3 text-[#1D4ED8]" />
+                      <span className="truncate max-w-[180px]">{existingQpName}</span>
+                      {editingChapterId && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenMaterial(editingChapterId, 'question')}
+                          className="text-[#1D4ED8] hover:underline"
+                        >
+                          View
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setClearQp(true)}
+                        className="text-rose-600 hover:underline"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/40 dark:bg-emerald-950/20 p-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-900 dark:text-emerald-200">
+                    <Lock className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
+                    <span>Answer Key / Solutions (Locked Until Student Submits)</span>
+                  </div>
+                  <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
+                    Server-enforced lock
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                  Only students who submit their solved questions for this chapter will unlock and view/download this Answer Key.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    ref={akInputRef}
+                    type="file"
+                    accept=".pdf,image/png,image/jpeg,image/webp,application/pdf"
+                    data-testid="sq-chapter-ak-input"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0] || null;
+                      setAkFile(file);
+                      if (file) setClearAk(false);
+                    }}
+                    className="block w-full text-xs text-slate-600 dark:text-slate-300 file:mr-2.5 file:rounded-lg file:border-0 file:bg-emerald-100 file:px-3 file:py-1.5 file:text-xs file:font-bold file:text-emerald-800 hover:file:bg-emerald-200"
+                  />
+                  {akFile && (
+                    <div className="inline-flex items-center gap-1.5 rounded-md bg-emerald-100 dark:bg-emerald-950/60 px-2.5 py-1 text-[11px] font-semibold text-emerald-900 dark:text-emerald-200">
+                      <Paperclip className="w-3 h-3" />
+                      <span className="truncate max-w-[200px]">{akFile.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAkFile(null);
+                          if (akInputRef.current) akInputRef.current.value = '';
+                        }}
+                        className="text-slate-500 hover:text-rose-600"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )}
+                  {!akFile && existingAkName && !clearAk && (
+                    <div className="inline-flex items-center gap-2 rounded-md bg-emerald-100/80 dark:bg-emerald-950/60 px-2.5 py-1 text-[11px] font-semibold text-emerald-900 dark:text-emerald-200">
+                      <Lock className="w-3 h-3" />
+                      <span className="truncate max-w-[180px]">{existingAkName}</span>
+                      {editingChapterId && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenMaterial(editingChapterId, 'answer')}
+                          className="text-emerald-800 dark:text-emerald-300 hover:underline"
+                        >
+                          Preview
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setClearAk(true)}
+                        className="text-rose-600 hover:underline"
+                      >
+                        Remove
+                      </button>
+                    </div>
+                  )}
+                </div>
+                <input
+                  type="text"
+                  data-testid="sq-chapter-ak-text-input"
+                  placeholder="Optional solution notes / Drive link / key remarks (also hidden until submit)"
+                  value={answerKeyText}
+                  onChange={(e) => setAnswerKeyText(e.target.value)}
+                  className="w-full h-8 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white"
+                />
+                <label className="inline-flex items-center gap-2 text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    data-testid="sq-chapter-require-proof-checkbox"
+                    checked={requireProofForAnswer}
+                    onChange={(e) => setRequireProofForAnswer(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
+                  />
+                  <span>Require student to upload solved sheet photo/PDF proof to unlock Answer Key</span>
+                </label>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  resetChapterForm();
+                  setCreateChapterOpen(false);
+                }}
+                className="h-9 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100"
+              >
+                Cancel
+              </button>
               <button
                 type="submit"
                 data-testid="sq-chapter-submit-btn"
-                disabled={createChapterMutation.isPending}
-                className="h-9 rounded-lg bg-[#1D4ED8] px-4 text-xs font-bold text-white hover:bg-[#1E40AF] disabled:opacity-50"
+                disabled={savingChapter || createChapterMutation.isPending || Boolean(updateChapterMutation?.isPending)}
+                className="h-9 rounded-lg bg-[#1D4ED8] px-5 text-xs font-bold text-white hover:bg-[#1E40AF] disabled:opacity-50"
               >
-                {createChapterMutation.isPending ? 'Saving…' : 'Save'}
+                {savingChapter || createChapterMutation.isPending || updateChapterMutation?.isPending
+                  ? 'Saving…'
+                  : editingChapterId
+                    ? 'Update Chapter'
+                    : 'Save Chapter'}
               </button>
             </div>
           </form>
@@ -608,6 +1175,8 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
 
             {filteredChapters.map((ch) => {
               const active = chapterId === ch.chapterId;
+              const batchText = chapterBatchesList(ch).join(', ');
+              const groupText = chapterGroupsList(ch).join(' + ');
               return (
                 <div
                   key={ch.chapterId}
@@ -627,7 +1196,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                     }}
                     className="px-3.5 py-2.5 text-left"
                   >
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <span
                         className={cn(
                           'px-1.5 py-0.5 rounded text-[10px] font-bold border',
@@ -639,12 +1208,23 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                       <span className="font-bold text-xs text-slate-900 dark:text-white">
                         {ch.chapterName}
                       </span>
+                      {ch.hasQuestionPaper && (
+                        <span className="inline-flex items-center gap-0.5 rounded bg-blue-100 dark:bg-blue-900/50 px-1.5 py-0.5 text-[10px] font-bold text-[#1D4ED8] dark:text-blue-200">
+                          <FileText className="w-2.5 h-2.5" /> QP
+                        </span>
+                      )}
+                      {ch.hasAnswerKey && (
+                        <span className="inline-flex items-center gap-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800 dark:text-emerald-200">
+                          <Lock className="w-2.5 h-2.5" /> Key
+                        </span>
+                      )}
                     </div>
-                    {(effectiveBatch === 'All Batches' || effectiveGroup === 'All Groups') && (
-                      <div className="mt-0.5 text-[10px] font-medium text-slate-500 dark:text-slate-400">
-                        {ch.batch || 'All Batches'} · {ch.group || 'All Groups'}
-                      </div>
-                    )}
+                    <div
+                      className="mt-0.5 text-[10px] font-medium text-slate-500 dark:text-slate-400 max-w-[260px] truncate"
+                      title={`${batchText} · ${groupText}`}
+                    >
+                      {batchText} · {groupText}
+                    </div>
                     <div className="mt-1 flex items-center gap-2 text-[11px]">
                       <span className="font-semibold text-emerald-600 dark:text-emerald-400">
                         {ch.submittedCount ?? 0} Done
@@ -663,9 +1243,18 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                   </button>
                   <button
                     type="button"
+                    title="Edit chapter cohorts or answer key"
+                    data-testid={`sq-chapter-edit-${ch.chapterId}`}
+                    onClick={() => startEditChapter(ch)}
+                    className="px-2 border-l border-slate-100 dark:border-slate-800 text-slate-400 hover:text-[#1D4ED8] hover:bg-blue-50 dark:hover:bg-blue-950/40 transition-colors"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
                     title="Delete chapter"
                     onClick={() => handleDeleteChapter(ch.chapterId, `${ch.subject} — ${ch.chapterName}`)}
-                    className="px-2.5 border-l border-slate-100 dark:border-slate-800 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
+                    className="px-2 border-l border-slate-100 dark:border-slate-800 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -680,7 +1269,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
             data-testid="sq-selected-chapter-banner"
             className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#1D4ED8]/30 bg-[#EFF6FF] dark:bg-blue-950/40 px-4 py-3"
           >
-            <div>
+            <div className="space-y-1">
               <div className="text-[11px] font-bold uppercase tracking-wider text-[#1D4ED8]">
                 Active Chapter Completion Filter · {selectedChapter.subject}
               </div>
@@ -688,6 +1277,46 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                 {selectedChapter.chapterName}
                 {selectedChapter.targetQuestions > 0 ? ` · Target ${selectedChapter.targetQuestions} Qs` : ''}
                 {selectedChapter.dueDate ? ` · Due ${selectedChapter.dueDate}` : ''}
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                <span>
+                  Cohorts: <strong>{chapterBatchesList(selectedChapter).join(', ')}</strong> ·{' '}
+                  <strong>{chapterGroupsList(selectedChapter).join(' + ')}</strong>
+                </span>
+                {selectedChapter.hasQuestionPaper && (
+                  <button
+                    type="button"
+                    onClick={() => handleOpenMaterial(selectedChapter.chapterId, 'question')}
+                    className="inline-flex items-center gap-1 rounded-md bg-white dark:bg-slate-900 border border-blue-200 px-2 py-0.5 text-[11px] font-bold text-[#1D4ED8] hover:bg-blue-50"
+                  >
+                    <FileText className="w-3 h-3" /> View Question Paper
+                  </button>
+                )}
+                {selectedChapter.hasAnswerKey && (
+                  <span className="inline-flex items-center gap-1.5">
+                    {selectedChapter.answerKeyFileId && (
+                      <button
+                        type="button"
+                        onClick={() => handleOpenMaterial(selectedChapter.chapterId, 'answer')}
+                        className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-emerald-700"
+                      >
+                        <Lock className="w-3 h-3" /> Preview Answer Key (Students unlock on submit)
+                      </button>
+                    )}
+                    {!selectedChapter.answerKeyFileId && selectedChapter.answerKeyText && (
+                      <span className="inline-flex items-center gap-1 rounded-md bg-emerald-100 text-emerald-900 px-2 py-0.5 text-[11px] font-bold">
+                        <Lock className="w-3 h-3" /> Answer Key Notes Attached (Locked until submit)
+                      </span>
+                    )}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={() => startEditChapter(selectedChapter)}
+                  className="inline-flex items-center gap-1 rounded-md bg-white dark:bg-slate-900 border border-slate-300 px-2 py-0.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:border-blue-400"
+                >
+                  <Pencil className="w-3 h-3" /> Edit / Attach Key
+                </button>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">

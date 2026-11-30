@@ -1,4 +1,4 @@
-import { apiCall as backendApiCall } from './backendClient';
+import { apiCall as backendApiCall, apiUrl, getToken } from './backendClient';
 
 // The live day view merges current app/Mongo study logs with legacy Google
 // Form responses. Reading Apps Script alone misses submissions made in the APK.
@@ -90,10 +90,16 @@ export const createSolvedQuestionChapter = ({
   subject,
   chapterName,
   batch = 'All Batches',
+  batches = undefined,
   group = 'All Groups',
+  groups = undefined,
   exclusiveGroup = false,
   targetQuestions = 0,
   dueDate = '',
+  questionPaperFile = undefined,
+  answerKeyFile = undefined,
+  answerKeyText = '',
+  requireProofForAnswer = undefined,
 }) =>
   backendApiCall('/api/student-dashboard/solved-question-chapters', {
     method: 'POST',
@@ -101,12 +107,47 @@ export const createSolvedQuestionChapter = ({
       subject,
       chapterName,
       batch,
+      ...(Array.isArray(batches) ? { batches } : {}),
       group,
+      ...(Array.isArray(groups) ? { groups } : {}),
       exclusiveGroup: Boolean(exclusiveGroup),
       targetQuestions,
       dueDate,
+      ...(questionPaperFile ? { questionPaperFile } : {}),
+      ...(answerKeyFile ? { answerKeyFile } : {}),
+      ...(answerKeyText ? { answerKeyText } : {}),
+      ...(typeof requireProofForAnswer === 'boolean' ? { requireProofForAnswer } : {}),
     },
   });
+
+export const updateSolvedQuestionChapter = ({ chapterId, ...body }) =>
+  backendApiCall(`/api/student-dashboard/solved-question-chapters/${encodeURIComponent(chapterId)}`, {
+    method: 'PATCH',
+    body,
+  });
+
+export const openSolvedChapterMaterial = async (chapterId, role = 'question') => {
+  const token = getToken();
+  const res = await fetch(
+    apiUrl(`/api/student-dashboard/solved-chapter-files/${encodeURIComponent(chapterId)}/${encodeURIComponent(role)}`),
+    {
+      method: 'GET',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    },
+  );
+  if (!res.ok) {
+    let msg = `Could not open ${role} file (HTTP ${res.status})`;
+    try {
+      const err = await res.json();
+      if (err?.detail) msg = err.detail;
+    } catch { /* ignore */ }
+    throw new Error(msg);
+  }
+  const blob = await res.blob();
+  const blobUrl = URL.createObjectURL(blob);
+  window.open(blobUrl, '_blank', 'noopener,noreferrer');
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 120000);
+};
 
 export const deleteSolvedQuestionChapter = (chapterId) =>
   backendApiCall(`/api/student-dashboard/solved-question-chapters/${encodeURIComponent(chapterId)}`, {

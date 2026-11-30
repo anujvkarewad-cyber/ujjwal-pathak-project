@@ -1,6 +1,8 @@
 """Student dashboard reads/writes on Mongo, with sheet import merge."""
 import asyncio
+import base64
 import csv
+import hashlib
 import logging
 import io
 import json
@@ -8,11 +10,11 @@ import os
 import re
 import uuid
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import httpx
 import requests
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -25,6 +27,7 @@ from db import (
     DASHBOARD_SHARED,
     DASHBOARD_STUDENTS,
     MENTOR_TESTS,
+    SOLVED_CHAPTER_FILES,
     SOLVED_QUESTION_CHAPTERS,
     STUDENT_ACCOUNTS,
     STUDENT_MCQ_ATTEMPTS,
@@ -2099,14 +2102,53 @@ class SolvedQuestionsRemindBody(BaseModel):
     message: Optional[str] = Field(default=None, max_length=400)
 
 
+SOLVED_CHAPTER_FILE_MAX_BYTES = 15 * 1024 * 1024
+SOLVED_CHAPTER_FILE_MIMES = {
+    "application/pdf",
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+}
+
+
+class SolvedChapterAttachmentInput(BaseModel):
+    fileName: str = Field(default="document.pdf", max_length=200)
+    mimeType: str = Field(default="application/pdf", max_length=120)
+    base64: str = Field(..., min_length=1, max_length=24 * 1024 * 1024)
+
+
 class CreateSolvedQuestionChapterBody(BaseModel):
     subject: str
     chapterName: str = Field(..., min_length=1, max_length=160)
     batch: str = Field(default="All Batches", max_length=120)
+    batches: Optional[list[str]] = Field(default=None, max_length=30)
     group: str = Field(default="All Groups", max_length=60)
+    groups: Optional[list[str]] = Field(default=None, max_length=10)
     exclusiveGroup: Optional[bool] = None
     targetQuestions: int = Field(default=0, ge=0, le=500)
     dueDate: Optional[str] = Field(default="", max_length=20)
+    questionPaperFile: Optional[SolvedChapterAttachmentInput] = None
+    answerKeyFile: Optional[SolvedChapterAttachmentInput] = None
+    answerKeyText: Optional[str] = Field(default="", max_length=4000)
+    requireProofForAnswer: Optional[bool] = None
+
+
+class UpdateSolvedQuestionChapterBody(BaseModel):
+    subject: Optional[str] = None
+    chapterName: Optional[str] = Field(default=None, max_length=160)
+    batch: Optional[str] = Field(default=None, max_length=120)
+    batches: Optional[list[str]] = Field(default=None, max_length=30)
+    group: Optional[str] = Field(default=None, max_length=60)
+    groups: Optional[list[str]] = Field(default=None, max_length=10)
+    exclusiveGroup: Optional[bool] = None
+    targetQuestions: Optional[int] = Field(default=None, ge=0, le=500)
+    dueDate: Optional[str] = Field(default=None, max_length=20)
+    questionPaperFile: Optional[SolvedChapterAttachmentInput] = None
+    answerKeyFile: Optional[SolvedChapterAttachmentInput] = None
+    answerKeyText: Optional[str] = Field(default=None, max_length=4000)
+    requireProofForAnswer: Optional[bool] = None
+    clearQuestionPaper: bool = False
+    clearAnswerKey: bool = False
 
 
 def _chapter_group_bucket(raw_group: Any) -> str:
@@ -2122,6 +2164,93 @@ def _chapter_group_bucket(raw_group: Any) -> str:
     return req
 
 
+def _canonical_chapter_group_label(raw_group: Any) -> str:
+    b = _chapter_group_bucket(raw_group)
+    if b == "group1":
+        return "Group 1"
+    if b == "group2":
+        return "Group 2"
+    if b == "both":
+        return "Both"
+    if b == "all":
+        return "All Groups"
+    return str(raw_group or "All Groups").strip() or "All Groups"
+
+
+def _normalize_chapter_cohorts(
+    raw_batches: Optional[list[str]],
+    fallback_batch: str,
+    raw_groups: Optional[list[str]],
+    fallback_group: str,
+    canon_subj: str = "",
+) -> tuple[list[str], str, list[str], str]:
+    """Return (batches_list, batch_summary, groups_list, group_summary)."""
+    cleaned_batches: list[str] = []
+    for item in (raw_batches if raw_batches is not None else [fallback_batch]):
+        txt = str(item or "").strip()
+        if not txt:
+            continue
+        if txt.lower() in {"all", "all batches"}:
+            cleaned_batches = ["All Batches"]
+            break
+        if txt not in cleaned_batches:
+            cleaned_batches.append(txt)
+    if not cleaned_batches:
+        cleaned_batches = ["All Batches"]
+
+    if cleaned_batches == ["All Batches"]:
+        batch_summary = "All Batches"
+    elif len(cleaned_batches) == 1:
+        batch_summary = cleaned_batches[0]
+    else:
+        batch_summary = f"{len(cleaned_batches)} Batches"
+
+    cleaned_groups: list[str] = []
+    source_groups = raw_groups if raw_groups is not None else [fallback_group]
+    for item in source_groups:
+        txt = str(item or "").strip()
+        if not txt or txt.lower() in {"auto", "subject default"}:
+            subj_grp = SUBJECT_GROUP_KEY.get(canon_subj, "")
+            label = "Group 1" if subj_grp == "group1" else ("Group 2" if subj_grp == "group2" else "All Groups")
+        else:
+            label = _canonical_chapter_group_label(txt)
+        if label == "All Groups":
+            cleaned_groups = ["All Groups"]
+            break
+        if label not in cleaned_groups:
+            cleaned_groups.append(label)
+
+    if not cleaned_groups or set(cleaned_groups) >= {"Group 1", "Group 2", "Both"}:
+        cleaned_groups = ["All Groups"]
+
+    if cleaned_groups == ["All Groups"]:
+        group_summary = "All Groups"
+    elif len(cleaned_groups) == 1:
+        group_summary = cleaned_groups[0]
+    else:
+        group_summary = " + ".join(cleaned_groups)
+
+    return cleaned_batches, batch_summary, cleaned_groups, group_summary
+
+
+def _chapter_batches_list(chapter: dict) -> list[str]:
+    raw = chapter.get("batches")
+    if isinstance(raw, list) and raw:
+        out = [str(x or "").strip() for x in raw if str(x or "").strip()]
+        if out:
+            return out
+    return [str(chapter.get("batch") or "All Batches").strip() or "All Batches"]
+
+
+def _chapter_groups_list(chapter: dict) -> list[str]:
+    raw = chapter.get("groups")
+    if isinstance(raw, list) and raw:
+        out = [_canonical_chapter_group_label(x) for x in raw if str(x or "").strip()]
+        if out:
+            return out
+    return [_canonical_chapter_group_label(chapter.get("group") or "All Groups")]
+
+
 def _chapter_matches_mentor_scope(
     chapter: dict,
     requested_batch: str,
@@ -2129,43 +2258,45 @@ def _chapter_matches_mentor_scope(
 ) -> bool:
     """Return True when a chapter belongs to the mentor's currently selected cohort."""
     req_batch = str(requested_batch or "All Batches").strip()
-    chap_batch = str(chapter.get("batch") or "All Batches").strip() or "All Batches"
-    if req_batch not in {"", "All", "All Batches"} and chap_batch != req_batch:
-        return False
+    chap_batches = _chapter_batches_list(chapter)
+    if req_batch not in {"", "All", "All Batches"}:
+        if not any(b.lower() in {"all", "all batches"} or b == req_batch for b in chap_batches):
+            return False
     req_grp = _chapter_group_bucket(requested_group)
-    chap_grp = _chapter_group_bucket(chapter.get("group"))
-    if req_grp != "all" and chap_grp != req_grp:
+    chap_grp_buckets = {_chapter_group_bucket(g) for g in _chapter_groups_list(chapter)}
+    if req_grp != "all" and "all" not in chap_grp_buckets and req_grp not in chap_grp_buckets:
         return False
     return True
 
 
 def _chapter_applies_to_student(chapter: dict, account_batch: str, account_group: Any) -> bool:
     """Return True when a mentor-created chapter assignment targets this student."""
-    chap_batch = str(chapter.get("batch") or "All Batches").strip() or "All Batches"
-    if chap_batch not in {"", "All", "All Batches"} and account_batch != chap_batch:
+    chap_batches = _chapter_batches_list(chapter)
+    if not any(b.lower() in {"", "all", "all batches"} or b == account_batch for b in chap_batches):
         return False
     subj = str(chapter.get("subject") or "").strip()
     if subj and not _subject_applicable_to_group(subj, account_group):
         return False
-    chap_group = str(chapter.get("group") or "All Groups").strip()
-    chap_grp_bucket = _chapter_group_bucket(chap_group)
-    if chap_grp_bucket == "all":
+    chap_groups = _chapter_groups_list(chapter)
+    chap_grp_buckets = {_chapter_group_bucket(g) for g in chap_groups}
+    if "all" in chap_grp_buckets:
         return True
     is_exclusive = (
         bool(chapter.get("exclusiveGroup"))
-        or chap_batch not in {"", "All", "All Batches"}
-        or chap_grp_bucket == "both"
+        or len(chap_groups) > 1
+        or any(b.lower() not in {"", "all", "all batches"} for b in chap_batches)
+        or "both" in chap_grp_buckets
     )
     if is_exclusive:
-        return _matches_group_filter(account_group, chap_group)
+        return any(_matches_group_filter(account_group, g) for g in chap_groups)
     bucket = _student_group_bucket(account_group)
     if bucket in {"both", "unassigned"}:
         return True
-    if chap_grp_bucket == "group1":
-        return bucket == "group1"
-    if chap_grp_bucket == "group2":
-        return bucket == "group2"
-    return True
+    if "group1" in chap_grp_buckets and bucket == "group1":
+        return True
+    if "group2" in chap_grp_buckets and bucket == "group2":
+        return True
+    return False
 
 
 def _extract_doc_chapter_submissions(doc: dict) -> list[dict]:
@@ -2238,6 +2369,7 @@ def _match_chapter_submission(chapter: dict, submissions: list[dict]) -> Optiona
     target_name = str(chapter.get("chapterName") or "").strip().lower()
     best: Optional[dict] = None
     best_sort = ("", "")
+    latest_proof = ""
     for sub in submissions:
         sub_id = str(sub.get("chapterId") or "").strip()
         sub_subj = str(sub.get("subject") or "").strip()
@@ -2247,12 +2379,76 @@ def _match_chapter_submission(chapter: dict, submissions: list[dict]) -> Optiona
             matched = True
         elif target_subj and sub_subj == target_subj and target_name and sub_name == target_name:
             matched = True
-        if matched and int(sub.get("count") or 0) > 0:
+        if matched and (int(sub.get("count") or 0) > 0 or bool(sub.get("proofUrl"))):
             sort_key = (str(sub.get("date") or ""), str(sub.get("submittedAt") or ""))
+            if sub.get("proofUrl"):
+                latest_proof = str(sub.get("proofUrl"))
             if best is None or sort_key >= best_sort:
-                best = sub
+                best = dict(sub)
                 best_sort = sort_key
+    if best is not None and not best.get("proofUrl") and latest_proof:
+        best["proofUrl"] = latest_proof
     return best
+
+
+def _enrich_mentor_chapter_doc(ch: dict) -> dict:
+    batches = _chapter_batches_list(ch)
+    groups = _chapter_groups_list(ch)
+    has_qp = bool(ch.get("questionPaperFileId"))
+    has_ak = bool(ch.get("answerKeyFileId") or str(ch.get("answerKeyText") or "").strip())
+    return {
+        **ch,
+        "batches": batches,
+        "groups": groups,
+        "hasQuestionPaper": has_qp,
+        "hasAnswerKey": has_ak,
+        "requireProofForAnswer": bool(ch.get("requireProofForAnswer", True)) if has_ak else bool(ch.get("requireProofForAnswer", False)),
+    }
+
+
+async def _store_solved_chapter_attachment(
+    db,
+    chapter_id: str,
+    role: Literal["question", "answer"],
+    attachment: SolvedChapterAttachmentInput,
+    now_iso: str,
+) -> dict:
+    raw_b64 = str(attachment.base64 or "").strip()
+    if "," in raw_b64 and raw_b64.startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1]
+    try:
+        raw_bytes = base64.b64decode(raw_b64)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid {role} file data.") from exc
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail=f"{role.capitalize()} file cannot be empty.")
+    if len(raw_bytes) > SOLVED_CHAPTER_FILE_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Attached file must be 15 MB or smaller.")
+
+    mime = str(attachment.mimeType or "").split(";")[0].strip().lower()
+    fname = re.sub(r"[^a-zA-Z0-9._ ()\-]", "_", str(attachment.fileName or "").strip())[:180] or f"{role}.pdf"
+    if mime not in SOLVED_CHAPTER_FILE_MIMES:
+        ext = fname.lower().rsplit(".", 1)[-1] if "." in fname else ""
+        ext_map = {"pdf": "application/pdf", "jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}
+        mime = ext_map.get(ext, "")
+    if mime not in SOLVED_CHAPTER_FILE_MIMES:
+        raise HTTPException(status_code=415, detail="Only PDF, JPG, PNG, or WebP files are supported.")
+
+    file_id = f"SQF-{role[0].upper()}-{int(datetime.now(timezone.utc).timestamp() * 1000)}-{hashlib.md5(raw_bytes).hexdigest()[:8]}"
+    await db[SOLVED_CHAPTER_FILES].delete_many({"chapterId": chapter_id, "role": role})
+    await db[SOLVED_CHAPTER_FILES].insert_one(
+        {
+            "fileId": file_id,
+            "chapterId": chapter_id,
+            "role": role,
+            "fileName": fname,
+            "mimeType": mime,
+            "size": len(raw_bytes),
+            "data": base64.b64encode(raw_bytes).decode("ascii"),
+            "createdAt": now_iso,
+        }
+    )
+    return {"fileId": file_id, "fileName": fname, "mimeType": mime, "size": len(raw_bytes)}
 
 
 @router.get("/solved-question-chapters")
@@ -2282,7 +2478,9 @@ async def list_solved_question_chapters(
         .to_list(length=500)
     )
     chapters = [
-        ch for ch in raw_chapters if _chapter_matches_mentor_scope(ch, batch, group)
+        _enrich_mentor_chapter_doc(ch)
+        for ch in raw_chapters
+        if _chapter_matches_mentor_scope(ch, batch, group)
     ]
     return {
         "chapters": chapters,
@@ -2295,7 +2493,7 @@ async def create_solved_question_chapter(
     body: CreateSolvedQuestionChapterBody,
     mentor=Depends(require_mentor),
 ):
-    """Mentor creates a chapter assignment so students submit solved Qs against it."""
+    """Mentor creates a chapter assignment once and targets 1 or many batches & groups."""
     canon_subj = _canonical_solved_subject(body.subject)
     if not canon_subj:
         raise HTTPException(
@@ -2305,17 +2503,21 @@ async def create_solved_question_chapter(
     chap_name = str(body.chapterName or "").strip()[:160]
     if not chap_name:
         raise HTTPException(status_code=400, detail="Chapter name is required.")
-    chap_batch = str(body.batch or "All Batches").strip() or "All Batches"
-    raw_group = str(body.group or "").strip()
-    if not raw_group or raw_group.lower() in {"auto", "subject default"}:
-        subj_group = SUBJECT_GROUP_KEY.get(canon_subj, "")
-        chap_group = "Group 1" if subj_group == "group1" else ("Group 2" if subj_group == "group2" else "All Groups")
-    else:
-        chap_group = raw_group
+
+    batches_list, chap_batch, groups_list, chap_group = _normalize_chapter_cohorts(
+        body.batches,
+        body.batch,
+        body.groups,
+        body.group,
+        canon_subj=canon_subj,
+    )
     is_exclusive = (
         bool(body.exclusiveGroup)
         if body.exclusiveGroup is not None
-        else (chap_batch not in {"", "All", "All Batches"} and _chapter_group_bucket(chap_group) != "all")
+        else (
+            (body.batches is not None or body.groups is not None)
+            and (chap_batch not in {"", "All", "All Batches"} or chap_group != "All Groups")
+        )
     )
     due_str = ""
     if body.dueDate and str(body.dueDate).strip():
@@ -2324,9 +2526,21 @@ async def create_solved_question_chapter(
             raise HTTPException(status_code=400, detail="Due date must be YYYY-MM-DD.")
         due_str = parsed_due.isoformat()
 
+    answer_text = str(body.answerKeyText or "").strip()[:4000]
+    has_ak_incoming = bool(body.answerKeyFile or answer_text)
+    req_proof = bool(body.requireProofForAnswer) if body.requireProofForAnswer is not None else has_ak_incoming
+
     db = get_db()
     now = _now()
     existing = await db[SOLVED_QUESTION_CHAPTERS].find_one(
+        {
+            "subject": canon_subj,
+            "batches": batches_list,
+            "groups": groups_list,
+            "chapterNameLower": chap_name.lower(),
+        },
+        {"_id": 0},
+    ) or await db[SOLVED_QUESTION_CHAPTERS].find_one(
         {
             "subject": canon_subj,
             "batch": chap_batch,
@@ -2336,41 +2550,175 @@ async def create_solved_question_chapter(
         {"_id": 0},
     )
     if existing:
-        await db[SOLVED_QUESTION_CHAPTERS].update_one(
-            {"chapterId": existing["chapterId"]},
-            {
-                "$set": {
-                    "chapterName": chap_name,
-                    "group": chap_group,
-                    "exclusiveGroup": is_exclusive,
-                    "targetQuestions": int(body.targetQuestions or 0),
-                    "dueDate": due_str,
-                    "updatedAt": now,
-                }
-            },
-        )
-        updated = await db[SOLVED_QUESTION_CHAPTERS].find_one(
-            {"chapterId": existing["chapterId"]}, {"_id": 0}
-        )
-        return {"ok": True, "chapter": updated, "alreadyExisted": True}
+        cid = existing["chapterId"]
+        updates: dict[str, Any] = {
+            "chapterName": chap_name,
+            "batch": chap_batch,
+            "batches": batches_list,
+            "group": chap_group,
+            "groups": groups_list,
+            "exclusiveGroup": is_exclusive,
+            "targetQuestions": int(body.targetQuestions or 0),
+            "dueDate": due_str,
+            "updatedAt": now,
+        }
+        if body.answerKeyText is not None and answer_text:
+            updates["answerKeyText"] = answer_text
+        if body.requireProofForAnswer is not None:
+            updates["requireProofForAnswer"] = bool(body.requireProofForAnswer)
+        if body.questionPaperFile:
+            qp_meta = await _store_solved_chapter_attachment(db, cid, "question", body.questionPaperFile, now)
+            updates["questionPaperFileId"] = qp_meta["fileId"]
+            updates["questionPaperFileName"] = qp_meta["fileName"]
+            updates["questionPaperMimeType"] = qp_meta["mimeType"]
+        if body.answerKeyFile:
+            ak_meta = await _store_solved_chapter_attachment(db, cid, "answer", body.answerKeyFile, now)
+            updates["answerKeyFileId"] = ak_meta["fileId"]
+            updates["answerKeyFileName"] = ak_meta["fileName"]
+            updates["answerKeyMimeType"] = ak_meta["mimeType"]
+            if body.requireProofForAnswer is None:
+                updates["requireProofForAnswer"] = True
+        await db[SOLVED_QUESTION_CHAPTERS].update_one({"chapterId": cid}, {"$set": updates})
+        updated = await db[SOLVED_QUESTION_CHAPTERS].find_one({"chapterId": cid}, {"_id": 0})
+        return {"ok": True, "chapter": _enrich_mentor_chapter_doc(updated or {}), "alreadyExisted": True}
 
     chapter_id = f"SQCH-{uuid.uuid4().hex[:8].upper()}"
+    qp_meta = (
+        await _store_solved_chapter_attachment(db, chapter_id, "question", body.questionPaperFile, now)
+        if body.questionPaperFile
+        else None
+    )
+    ak_meta = (
+        await _store_solved_chapter_attachment(db, chapter_id, "answer", body.answerKeyFile, now)
+        if body.answerKeyFile
+        else None
+    )
     doc = {
         "chapterId": chapter_id,
         "subject": canon_subj,
         "chapterName": chap_name,
         "chapterNameLower": chap_name.lower(),
         "batch": chap_batch,
+        "batches": batches_list,
         "group": chap_group,
+        "groups": groups_list,
         "exclusiveGroup": is_exclusive,
         "targetQuestions": int(body.targetQuestions or 0),
         "dueDate": due_str,
+        "questionPaperFileId": qp_meta["fileId"] if qp_meta else "",
+        "questionPaperFileName": qp_meta["fileName"] if qp_meta else "",
+        "questionPaperMimeType": qp_meta["mimeType"] if qp_meta else "",
+        "answerKeyFileId": ak_meta["fileId"] if ak_meta else "",
+        "answerKeyFileName": ak_meta["fileName"] if ak_meta else "",
+        "answerKeyMimeType": ak_meta["mimeType"] if ak_meta else "",
+        "answerKeyText": answer_text,
+        "requireProofForAnswer": req_proof,
         "createdAt": now,
         "updatedAt": now,
         "createdBy": str((mentor or {}).get("sub") or "mentor"),
     }
     await db[SOLVED_QUESTION_CHAPTERS].insert_one(dict(doc))
-    return {"ok": True, "chapter": doc, "alreadyExisted": False}
+    return {"ok": True, "chapter": _enrich_mentor_chapter_doc(doc), "alreadyExisted": False}
+
+
+@router.patch("/solved-question-chapters/{chapter_id}")
+async def update_solved_question_chapter(
+    chapter_id: str,
+    body: UpdateSolvedQuestionChapterBody,
+    _mentor=Depends(require_mentor),
+):
+    """Update target batches/groups, metadata, Question Paper, or Answer Key on an existing chapter."""
+    cid = str(chapter_id or "").strip()
+    if not cid:
+        raise HTTPException(status_code=400, detail="Chapter ID is required.")
+    db = get_db()
+    existing = await db[SOLVED_QUESTION_CHAPTERS].find_one({"chapterId": cid}, {"_id": 0})
+    if not existing:
+        raise HTTPException(status_code=404, detail="Chapter not found.")
+
+    now = _now()
+    updates: dict[str, Any] = {"updatedAt": now}
+    canon_subj = existing.get("subject") or "DT"
+    if body.subject is not None:
+        parsed_subj = _canonical_solved_subject(body.subject)
+        if not parsed_subj:
+            raise HTTPException(status_code=400, detail="Invalid subject.")
+        canon_subj = parsed_subj
+        updates["subject"] = canon_subj
+
+    if body.chapterName is not None:
+        cname = str(body.chapterName or "").strip()[:160]
+        if not cname:
+            raise HTTPException(status_code=400, detail="Chapter name cannot be empty.")
+        updates["chapterName"] = cname
+        updates["chapterNameLower"] = cname.lower()
+
+    if any(v is not None for v in (body.batches, body.batch, body.groups, body.group)):
+        b_list, b_sum, g_list, g_sum = _normalize_chapter_cohorts(
+            body.batches if body.batches is not None else _chapter_batches_list(existing) if body.batch is None else None,
+            body.batch if body.batch is not None else existing.get("batch") or "All Batches",
+            body.groups if body.groups is not None else _chapter_groups_list(existing) if body.group is None else None,
+            body.group if body.group is not None else existing.get("group") or "All Groups",
+            canon_subj=canon_subj,
+        )
+        updates["batches"] = b_list
+        updates["batch"] = b_sum
+        updates["groups"] = g_list
+        updates["group"] = g_sum
+        updates["exclusiveGroup"] = (
+            bool(body.exclusiveGroup)
+            if body.exclusiveGroup is not None
+            else (b_sum not in {"", "All", "All Batches"} or g_sum != "All Groups")
+        )
+    elif body.exclusiveGroup is not None:
+        updates["exclusiveGroup"] = bool(body.exclusiveGroup)
+
+    if body.targetQuestions is not None:
+        updates["targetQuestions"] = int(body.targetQuestions)
+    if body.dueDate is not None:
+        raw_due = str(body.dueDate or "").strip()
+        if raw_due:
+            parsed_due = _parse_tracker_day(raw_due)
+            if not parsed_due:
+                raise HTTPException(status_code=400, detail="Due date must be YYYY-MM-DD.")
+            updates["dueDate"] = parsed_due.isoformat()
+        else:
+            updates["dueDate"] = ""
+
+    if body.clearQuestionPaper:
+        await db[SOLVED_CHAPTER_FILES].delete_many({"chapterId": cid, "role": "question"})
+        updates["questionPaperFileId"] = ""
+        updates["questionPaperFileName"] = ""
+        updates["questionPaperMimeType"] = ""
+    elif body.questionPaperFile:
+        qp_meta = await _store_solved_chapter_attachment(db, cid, "question", body.questionPaperFile, now)
+        updates["questionPaperFileId"] = qp_meta["fileId"]
+        updates["questionPaperFileName"] = qp_meta["fileName"]
+        updates["questionPaperMimeType"] = qp_meta["mimeType"]
+
+    if body.clearAnswerKey:
+        await db[SOLVED_CHAPTER_FILES].delete_many({"chapterId": cid, "role": "answer"})
+        updates["answerKeyFileId"] = ""
+        updates["answerKeyFileName"] = ""
+        updates["answerKeyMimeType"] = ""
+        if body.answerKeyText is None:
+            updates["answerKeyText"] = ""
+    elif body.answerKeyFile:
+        ak_meta = await _store_solved_chapter_attachment(db, cid, "answer", body.answerKeyFile, now)
+        updates["answerKeyFileId"] = ak_meta["fileId"]
+        updates["answerKeyFileName"] = ak_meta["fileName"]
+        updates["answerKeyMimeType"] = ak_meta["mimeType"]
+        if body.requireProofForAnswer is None and not existing.get("answerKeyFileId"):
+            updates["requireProofForAnswer"] = True
+
+    if body.answerKeyText is not None:
+        updates["answerKeyText"] = str(body.answerKeyText or "").strip()[:4000]
+    if body.requireProofForAnswer is not None:
+        updates["requireProofForAnswer"] = bool(body.requireProofForAnswer)
+
+    await db[SOLVED_QUESTION_CHAPTERS].update_one({"chapterId": cid}, {"$set": updates})
+    updated = await db[SOLVED_QUESTION_CHAPTERS].find_one({"chapterId": cid}, {"_id": 0})
+    return {"ok": True, "chapter": _enrich_mentor_chapter_doc(updated or {})}
 
 
 @router.delete("/solved-question-chapters/{chapter_id}")
@@ -2378,7 +2726,7 @@ async def delete_solved_question_chapter(
     chapter_id: str,
     _mentor=Depends(require_mentor),
 ):
-    """Remove a mentor-created chapter assignment."""
+    """Remove a mentor-created chapter assignment and its attached files."""
     cid = str(chapter_id or "").strip()
     if not cid:
         raise HTTPException(status_code=400, detail="Chapter ID is required.")
@@ -2386,7 +2734,100 @@ async def delete_solved_question_chapter(
     res = await db[SOLVED_QUESTION_CHAPTERS].delete_one({"chapterId": cid})
     if not res.deleted_count:
         raise HTTPException(status_code=404, detail="Chapter not found.")
+    await db[SOLVED_CHAPTER_FILES].delete_many({"chapterId": cid})
     return {"ok": True, "deleted": True, "chapterId": cid}
+
+
+@router.get("/solved-chapter-files/{chapter_id}/{role}")
+async def get_solved_chapter_file(
+    chapter_id: str,
+    role: Literal["question", "answer"],
+    request: Request,
+    response: Response,
+):
+    """Serve Question Paper or submission-gated Answer Key PDF/image.
+
+    - Mentor JWT (`Authorization: Bearer <token>`) can always preview both.
+    - Student (`X-Student-Id` + `X-Session-Password`) must belong to the target
+      batch/group, and for `role == 'answer'` MUST have already submitted their
+      solved work for this chapter (including proof sheet when required).
+    """
+    cid = str(chapter_id or "").strip()
+    db = get_db()
+    chapter = await db[SOLVED_QUESTION_CHAPTERS].find_one({"chapterId": cid}, {"_id": 0})
+    if not chapter:
+        raise HTTPException(status_code=404, detail="Chapter not found.")
+
+    auth_header = request.headers.get("Authorization", "")
+    is_mentor = False
+    if auth_header.startswith("Bearer "):
+        from auth import decode_token
+
+        try:
+            claims = decode_token(auth_header[len("Bearer "):].strip())
+            if claims.get("role") != "mentor":
+                raise HTTPException(status_code=403, detail="Mentor role required.")
+            is_mentor = True
+        except HTTPException:
+            raise
+        except Exception as exc:
+            raise HTTPException(status_code=401, detail="Invalid or expired mentor token.") from exc
+
+    if not is_mentor:
+        principal = await dashboard_student(request, response)
+        sid = principal["studentId"]
+        account = await db[STUDENT_ACCOUNTS].find_one(
+            {"studentId": sid}, {"_id": 0, "batch": 1, "group": 1}
+        ) or {}
+        if not _chapter_applies_to_student(
+            chapter,
+            str(account.get("batch") or "Unassigned").strip() or "Unassigned",
+            account.get("group") or "",
+        ):
+            raise HTTPException(status_code=403, detail="This chapter is not assigned to your batch/group.")
+
+        if role == "answer":
+            docs = (
+                await db[STUDENT_SOLVED_SHEETS]
+                .find({"studentId": sid}, {"_id": 0})
+                .sort("date", -1)
+                .limit(180)
+                .to_list(length=180)
+            )
+            subs: list[dict] = []
+            for d in docs:
+                subs.extend(_extract_doc_chapter_submissions(d))
+            matched = _match_chapter_submission(chapter, subs)
+            req_proof = bool(chapter.get("requireProofForAnswer", True))
+            if matched is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Submit your solved questions for this chapter first to unlock the answer key.",
+                )
+            if req_proof and not matched.get("proofUrl"):
+                raise HTTPException(
+                    status_code=403,
+                    detail="Upload your solved answer sheet (PDF or photo) for this chapter to unlock the answer key.",
+                )
+
+    file_id = chapter.get("questionPaperFileId" if role == "question" else "answerKeyFileId") or ""
+    if not file_id:
+        raise HTTPException(status_code=404, detail=f"No {role} file attached for this chapter.")
+    file_doc = await db[SOLVED_CHAPTER_FILES].find_one({"fileId": file_id, "chapterId": cid})
+    if not file_doc:
+        raise HTTPException(status_code=404, detail="Attached file not found.")
+
+    raw_bytes = base64.b64decode(file_doc["data"])
+    safe_name = re.sub(r'["\\\r\n]', "_", str(file_doc.get("fileName") or f"{role}.pdf"))
+    return Response(
+        content=raw_bytes,
+        media_type=str(file_doc.get("mimeType") or "application/pdf"),
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_name}"',
+            "Content-Length": str(len(raw_bytes)),
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 async def _fetch_solved_sheets_by_student_day(
@@ -2521,20 +2962,41 @@ async def _student_solved_sheets_summary(db, student_id: str) -> dict:
         if not _chapter_applies_to_student(chap, student_batch, student_group):
             continue
         matched = _match_chapter_submission(chap, all_chapter_subs)
+        cid_val = chap.get("chapterId") or ""
+        has_qp = bool(chap.get("questionPaperFileId"))
+        has_ak = bool(chap.get("answerKeyFileId") or str(chap.get("answerKeyText") or "").strip())
+        req_proof = bool(chap.get("requireProofForAnswer", True)) if has_ak else False
+        is_submitted = matched is not None and (not req_proof or bool(matched.get("proofUrl")))
+        answer_unlocked = bool(has_ak and is_submitted)
         assigned_chapters.append({
-            "chapterId": chap.get("chapterId") or "",
+            "chapterId": cid_val,
             "subject": chap.get("subject") or "",
             "chapterName": chap.get("chapterName") or "",
             "batch": chap.get("batch") or "All Batches",
+            "batches": _chapter_batches_list(chap),
             "group": chap.get("group") or "All Groups",
+            "groups": _chapter_groups_list(chap),
             "targetQuestions": int(chap.get("targetQuestions") or 0),
             "dueDate": chap.get("dueDate") or "",
             "createdAt": chap.get("createdAt") or "",
-            "submitted": matched is not None,
+            "submitted": is_submitted,
             "questionsSolved": int((matched or {}).get("count") or 0),
             "submittedDate": (matched or {}).get("date") or "",
             "proofUrl": (matched or {}).get("proofUrl") or "",
             "notes": (matched or {}).get("notes") or "",
+            "hasQuestionPaper": has_qp,
+            "questionPaperFileName": (chap.get("questionPaperFileName") or "") if has_qp else "",
+            "questionPaperUrl": f"/api/mentor/api/student-dashboard/solved-chapter-files/{cid_val}/question" if has_qp else "",
+            "hasAnswerKey": has_ak,
+            "requireProofForAnswer": req_proof,
+            "answerUnlocked": answer_unlocked,
+            "answerKeyFileName": (chap.get("answerKeyFileName") or "") if answer_unlocked else "",
+            "answerKeyUrl": (
+                f"/api/mentor/api/student-dashboard/solved-chapter-files/{cid_val}/answer"
+                if (answer_unlocked and chap.get("answerKeyFileId"))
+                else ""
+            ),
+            "answerKeyText": (str(chap.get("answerKeyText") or "").strip()) if answer_unlocked else "",
         })
 
     today_date = datetime.now(IST).date()
@@ -2673,6 +3135,8 @@ async def solved_questions_report(
     for ch in all_chapters:
         if not _chapter_matches_mentor_scope(ch, requested_batch, group):
             continue
+        enriched_ch = _enrich_mentor_chapter_doc(ch)
+        ch_req_proof = bool(enriched_ch.get("hasAnswerKey") and enriched_ch.get("requireProofForAnswer", True))
         ch_expected = 0
         ch_submitted = 0
         ch_questions = 0
@@ -2685,12 +3149,12 @@ async def solved_questions_report(
                 continue
             ch_expected += 1
             matched = _match_chapter_submission(ch, all_subs_by_student.get(sid, []))
-            if matched is not None:
+            if matched is not None and (not ch_req_proof or bool(matched.get("proofUrl"))):
                 ch_submitted += 1
                 ch_questions += int(matched.get("count") or 0)
         ch_pending = max(0, ch_expected - ch_submitted)
         chapters_summary.append({
-            **ch,
+            **enriched_ch,
             "expectedCount": ch_expected,
             "submittedCount": ch_submitted,
             "notSubmittedCount": ch_pending,
@@ -2774,9 +3238,12 @@ async def solved_questions_report(
 
         chapter_match: Optional[dict] = None
         if selected_chapter_doc:
-            chapter_match = _match_chapter_submission(
+            raw_match = _match_chapter_submission(
                 selected_chapter_doc, all_subs_by_student.get(sid, [])
             )
+            sel_enriched = _enrich_mentor_chapter_doc(selected_chapter_doc)
+            sel_req_proof = bool(sel_enriched.get("hasAnswerKey") and sel_enriched.get("requireProofForAnswer", True))
+            chapter_match = raw_match if (raw_match and (not sel_req_proof or bool(raw_match.get("proofUrl")))) else None
             not_expected = False
             excused_count = len(leave_days_list) + len(absent_days_list)
             missed_days_count = 0 if chapter_match else 1
@@ -4716,6 +5183,28 @@ async def apply_dashboard_write(action: str, payload: dict, result: Any = None) 
                     continue
                 if cnt <= 0 and not str(entry.get("proofUrl") or entry.get("sheetUrl") or "").strip():
                     continue
+                entry_proof = str(entry.get("proofUrl") or entry.get("sheetUrl") or "").strip()[:500]
+                if chap_doc:
+                    chap_has_ak = bool(chap_doc.get("answerKeyFileId") or str(chap_doc.get("answerKeyText") or "").strip())
+                    if chap_has_ak and bool(chap_doc.get("requireProofForAnswer", True)) and not entry_proof:
+                        prior_docs = (
+                            await db[STUDENT_SOLVED_SHEETS]
+                            .find({"studentId": sid}, {"_id": 0})
+                            .limit(180)
+                            .to_list(length=180)
+                        )
+                        prior_subs: list[dict] = []
+                        for pd in prior_docs:
+                            prior_subs.extend(_extract_doc_chapter_submissions(pd))
+                        prior_match = _match_chapter_submission(chap_doc, prior_subs)
+                        if prior_match and prior_match.get("proofUrl"):
+                            entry_proof = str(prior_match["proofUrl"])[:500]
+                        else:
+                            return {
+                                "ok": False,
+                                "success": False,
+                                "message": "Please upload your solved answer sheet (PDF or photo) to submit this chapter and unlock the answer key.",
+                            }
                 incoming_list.append({
                     "chapterId": entry_cid,
                     "subject": subj,
@@ -4727,7 +5216,7 @@ async def apply_dashboard_write(action: str, payload: dict, result: Any = None) 
                         or ""
                     ).strip()[:160],
                     "count": cnt,
-                    "proofUrl": str(entry.get("proofUrl") or entry.get("sheetUrl") or "").strip()[:500],
+                    "proofUrl": entry_proof,
                     "notes": str(entry.get("notes") or "").strip()[:300],
                     "submittedAt": now,
                 })

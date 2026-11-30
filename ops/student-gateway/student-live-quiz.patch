@@ -11,6 +11,75 @@ index cd56dd1..774cfa4 100644
  COPY practice-vendor ./practice-vendor
  COPY practice-client.js receipt-voice.js receipt-audio-vault.js workbook.html workbook-core.js workbook-objective.js workbook.js ./
  COPY assets ./assets
+diff --git a/api.js b/api.js
+index 30cae9d..dfa5635 100644
+--- a/api.js
++++ b/api.js
+@@ -215,6 +215,55 @@ async function readPrivateStudyProof(value) {
+   if(!size)throw new Error('Proof is empty.');
+   return new Blob(chunks,{type:mimeType});
+ }
++async function readSolvedChapterMaterial(chapterId, role) {
++  const cleanCid = String(chapterId || '').trim();
++  const cleanRole = String(role || '').trim().toLowerCase();
++  if (!/^[A-Za-z0-9_-]{3,64}$/.test(cleanCid) || !['question', 'answer'].includes(cleanRole)) {
++    throw new Error('Invalid chapter material request.');
++  }
++  const actor = savedActor(), epoch = privateGeneration;
++  if (!actor?.studentId || !actor.password) throw privateChanged();
++  const url = `${window.location.origin}/api/mentor/api/student-dashboard/solved-chapter-files/${encodeURIComponent(cleanCid)}/${cleanRole}`;
++  const response = await fetch(url, {
++    headers: { 'X-Student-Id': actor.studentId, 'X-Session-Password': actor.password },
++    cache: 'no-store',
++    redirect: 'error',
++  });
++  if (!response.ok) {
++    let msg = cleanRole === 'answer'
++      ? 'Submit your solved questions for this chapter first to unlock the answer key.'
++      : 'Chapter document is unavailable.';
++    try {
++      const errBody = await response.json();
++      const detail = errBody && (errBody.detail || errBody.error || errBody.message);
++      if (typeof detail === 'string' && detail.trim()) msg = detail.trim();
++    } catch { /* fallback message */ }
++    throw new Error(msg);
++  }
++  const mimeType = (response.headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
++  if (!['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(mimeType) || !response.body) {
++    throw new Error('Invalid chapter document format.');
++  }
++  const reader = response.body.getReader(), chunks = [];
++  let size = 0;
++  try {
++    for (;;) {
++      const { done, value } = await reader.read();
++      if (done) break;
++      size += value.byteLength;
++      if (size > 16 * 1024 * 1024) throw new Error('Document exceeds 15 MB.');
++      chunks.push(value);
++    }
++  } finally {
++    await reader.cancel().catch(() => {});
++  }
++  const current = savedActor();
++  if (epoch !== privateGeneration || current?.studentId !== actor.studentId || current?.password !== actor.password) {
++    throw privateChanged();
++  }
++  if (!size) throw new Error('Document is empty.');
++  return new Blob(chunks, { type: mimeType });
++}
+ 
+ window.UMP_API = {
+ 
+@@ -294,6 +343,8 @@ window.UMP_API = {
+ 
+   getPrivateProof(value) { return readPrivateStudyProof(value); },
+ 
++  getSolvedChapterMaterial(chapterId, role) { return readSolvedChapterMaterial(chapterId, role); },
++
+   deleteStudyLog(studentId, entry) {
+     return callAPI("deleteStudyLog", { studentId, ...entry });
+   },
 diff --git a/api/proxy.js b/api/proxy.js
 index 62db30b..9368449 100644
 --- a/api/proxy.js
@@ -71,7 +140,7 @@ index 62db30b..9368449 100644
          return res.status(200).json({ result: body.result });
        } catch {
 diff --git a/app.js b/app.js
-index 253e2da..81c64fe 100644
+index 253e2da..53c9bf8 100644
 --- a/app.js
 +++ b/app.js
 @@ -1,5 +1,5 @@
@@ -93,8 +162,449 @@ index 253e2da..81c64fe 100644
    }
  
    function lastNDates(n) {
+@@ -3365,6 +3369,142 @@ const LIVE_QUIZ_ENABLED = false;
+     });
+   }
+ 
++  async function openSolvedMaterialViewer(chapterId, role, docTitle, fallbackFileName = "") {
++    let overlay = null;
++    let objectUrl = null;
++    const dispose = () => {
++      overlay?.remove();
++      if (objectUrl) URL.revokeObjectURL(objectUrl);
++      window.removeEventListener("ump:private-invalidated", dispose);
++    };
++    try {
++      const fence = privateFence();
++      const blob = await api.getSolvedChapterMaterial(chapterId, role);
++      if (!fence()) return;
++      objectUrl = URL.createObjectURL(blob);
++      overlay = document.createElement("div");
++      overlay.setAttribute("role", "dialog");
++      overlay.setAttribute("aria-label", docTitle || "Chapter Document");
++      Object.assign(overlay.style, {
++        position: "fixed",
++        inset: "0",
++        background: "#0F172A",
++        zIndex: "100001",
++        display: "flex",
++        flexDirection: "column",
++        padding: "12px",
++        gap: "10px",
++      });
++
++      const headerBar = document.createElement("div");
++      Object.assign(headerBar.style, {
++        display: "flex",
++        alignItems: "center",
++        justifyContent: "space-between",
++        gap: "10px",
++        flexWrap: "wrap",
++        background: "#FFFFFF",
++        borderRadius: "12px",
++        padding: "10px 14px",
++      });
++      const titleEl = document.createElement("strong");
++      titleEl.textContent = docTitle || "Chapter Document";
++      Object.assign(titleEl.style, { fontSize: "14px", color: "#0F172A" });
++
++      const actionsEl = document.createElement("div");
++      Object.assign(actionsEl.style, { display: "flex", gap: "8px", alignItems: "center" });
++
++      const dlLink = document.createElement("a");
++      dlLink.href = objectUrl;
++      const ext = blob.type === "application/pdf" ? ".pdf" : blob.type === "image/png" ? ".png" : ".jpg";
++      dlLink.download = fallbackFileName || `${chapterId}-${role}${ext}`;
++      dlLink.className = "btn-primary sm";
++      dlLink.style.textDecoration = "none";
++      dlLink.innerHTML = '<i class="fa-solid fa-download"></i> Download';
++
++      const closeBtn = document.createElement("button");
++      closeBtn.type = "button";
++      closeBtn.textContent = "Close";
++      closeBtn.className = "btn-secondary sm";
++      closeBtn.onclick = dispose;
++
++      actionsEl.append(dlLink, closeBtn);
++      headerBar.append(titleEl, actionsEl);
++
++      const view = document.createElement(blob.type === "application/pdf" ? "iframe" : "img");
++      view.src = objectUrl;
++      Object.assign(view.style, {
++        flex: "1",
++        minHeight: "0",
++        objectFit: "contain",
++        border: "0",
++        width: "100%",
++        background: "#FFFFFF",
++        borderRadius: "12px",
++      });
++      overlay.append(headerBar, view);
++      document.body.append(overlay);
++      window.addEventListener("ump:private-invalidated", dispose);
++    } catch (err) {
++      dispose();
++      showToast(
++        "fa-lock",
++        role === "answer" ? "Answer Key Locked" : "Document Unavailable",
++        (err && err.message) || "Could not open chapter document.",
++        { tone: "warning" }
++      );
++    }
++  }
++
++  async function openStudentSolvedProof(value) {
++    if (!value) return;
++    let overlay = null;
++    let objectUrl = null;
++    const dispose = () => {
++      overlay?.remove();
++      if (objectUrl) URL.revokeObjectURL(objectUrl);
++      window.removeEventListener("ump:private-invalidated", dispose);
++    };
++    try {
++      const url = new URL(value, window.location.origin);
++      if (url.pathname !== "/api/proof-file") {
++        if (url.protocol !== "https:" || url.username || url.password) throw new Error("Invalid proof link.");
++        window.open(url.href, "_blank", "noopener,noreferrer");
++        return;
++      }
++      const fence = privateFence();
++      const blob = await api.getPrivateProof(url.href);
++      if (!fence()) return;
++      objectUrl = URL.createObjectURL(blob);
++      overlay = document.createElement("div");
++      overlay.setAttribute("role", "dialog");
++      overlay.setAttribute("aria-label", "Private study proof");
++      Object.assign(overlay.style, {
++        position: "fixed",
++        inset: "0",
++        background: "white",
++        zIndex: "100000",
++        display: "flex",
++        flexDirection: "column",
++        padding: "12px",
++      });
++      const close = document.createElement("button");
++      close.textContent = "Close private proof";
++      close.className = "btn btn-secondary";
++      close.onclick = dispose;
++      const view = document.createElement(blob.type === "application/pdf" ? "iframe" : "img");
++      view.src = objectUrl;
++      if (blob.type === "application/pdf") view.setAttribute("sandbox", "");
++      Object.assign(view.style, { flex: "1", minHeight: "0", objectFit: "contain", border: "0", width: "100%" });
++      overlay.append(close, view);
++      document.body.append(overlay);
++      window.addEventListener("ump:private-invalidated", dispose);
++    } catch {
++      dispose();
++      alert("Private proof could not be opened. Sign in again or ask your mentor to check access.");
++    }
++  }
++
+   function openSolvedChapterModal(preselectedChapterId = "", preselectedSubject = "") {
+     const modal = document.getElementById("solved-chapter-modal");
+     if (!modal || !state.student) return;
+@@ -3372,12 +3512,14 @@ const LIVE_QUIZ_ENABLED = false;
+     const assigned = Array.isArray(sq.assignedChapters) ? sq.assignedChapters : [];
+ 
+     const chapterSel = document.getElementById("sq-input-chapter");
++    const matBanner = document.getElementById("sq-chapter-material-banner");
+     const subjWrap = document.getElementById("sq-manual-subject-wrap");
+     const nameWrap = document.getElementById("sq-manual-name-wrap");
+     const subjSel = document.getElementById("sq-input-subject");
+     const nameInput = document.getElementById("sq-input-sheet-name");
+     const countInput = document.getElementById("sq-input-count");
+     const dateInput = document.getElementById("sq-input-date");
++    const proofLabel = document.getElementById("sq-proof-label-text");
+     const proofInput = document.getElementById("sq-input-proof-file");
+     const proofExisting = document.getElementById("sq-proof-existing");
+     const notesInput = document.getElementById("sq-input-notes");
+@@ -3420,7 +3562,51 @@ const LIVE_QUIZ_ENABLED = false;
+         nameInput.value = chosen.chapterName;
+         countInput.value = chosen.questionsSolved > 0 ? chosen.questionsSolved : (chosen.targetQuestions > 0 ? chosen.targetQuestions : "");
+         notesInput.value = chosen.notes || "";
+-        proofExisting.textContent = chosen.proofUrl ? "Existing practice sheet attached (upload new file to replace)." : "";
++        const proofReq = Boolean(chosen.hasAnswerKey && chosen.requireProofForAnswer !== false && !chosen.proofUrl);
++        if (proofLabel) {
++          proofLabel.textContent = proofReq
++            ? "Practice Sheet Proof (PDF / Image — Required to Unlock Answer Key) *"
++            : "Practice Sheet Proof (PDF / Image — Optional)";
++        }
++        proofExisting.textContent = chosen.proofUrl
++          ? "Existing practice sheet attached (upload new file to replace)."
++          : proofReq
++            ? "Upload your solved sheet photo/PDF to unlock the Answer Key upon submission."
++            : "";
++        if (matBanner) {
++          const parts = [];
++          if (chosen.hasQuestionPaper) {
++            parts.push(
++              `<button type="button" class="btn-secondary sm" id="sq-modal-open-qp-btn" style="padding:5px 10px; font-size:12px;"><i class="fa-solid fa-file-pdf"></i> Open Question Paper</button>`
++            );
++          }
++          if (chosen.hasAnswerKey) {
++            parts.push(
++              chosen.answerUnlocked
++                ? `<span style="color:#047857; font-weight:700;"><i class="fa-solid fa-unlock-keyhole"></i> Answer Key Unlocked!</span>`
++                : `<span style="color:#1E40AF; font-weight:600;"><i class="fa-solid fa-lock"></i> Answer Key unlocks automatically right after you submit${chosen.requireProofForAnswer !== false ? " with your solved sheet proof" : ""}.</span>`
++            );
++          }
++          if (parts.length) {
++            matBanner.style.display = "flex";
++            matBanner.style.alignItems = "center";
++            matBanner.style.justifyContent = "space-between";
++            matBanner.style.flexWrap = "wrap";
++            matBanner.style.gap = "8px";
++            matBanner.innerHTML = parts.join("");
++            document.getElementById("sq-modal-open-qp-btn")?.addEventListener("click", () => {
++              void openSolvedMaterialViewer(
++                chosen.chapterId,
++                "question",
++                `${chosen.subject} — ${chosen.chapterName} (Question Paper)`,
++                chosen.questionPaperFileName || ""
++              );
++            });
++          } else {
++            matBanner.style.display = "none";
++            matBanner.innerHTML = "";
++          }
++        }
+       } else {
+         subjWrap.style.display = "";
+         nameWrap.style.display = "";
+@@ -3430,7 +3616,12 @@ const LIVE_QUIZ_ENABLED = false;
+         nameInput.value = "";
+         countInput.value = "";
+         notesInput.value = "";
++        if (proofLabel) proofLabel.textContent = "Practice Sheet Proof (PDF / Image — Optional)";
+         proofExisting.textContent = "";
++        if (matBanner) {
++          matBanner.style.display = "none";
++          matBanner.innerHTML = "";
++        }
+       }
+     };
+ 
+@@ -3464,6 +3655,22 @@ const LIVE_QUIZ_ENABLED = false;
+       return;
+     }
+ 
++    const assignedNow = Array.isArray(state.solvedQuestions?.assignedChapters)
++      ? state.solvedQuestions.assignedChapters
++      : [];
++    const chosenChapter = assignedNow.find((c) => c.chapterId === chapterVal) || null;
++    if (
++      chosenChapter &&
++      chosenChapter.hasAnswerKey &&
++      chosenChapter.requireProofForAnswer !== false &&
++      !proofFile &&
++      !chosenChapter.proofUrl
++    ) {
++      errBox.textContent = "Please attach your solved practice sheet (PDF or photo) to submit this chapter and unlock the Answer Key.";
++      errBox.style.display = "block";
++      return;
++    }
++
+     submitBtn.disabled = true;
+     const origHtml = submitBtn.innerHTML;
+     submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Submitting...';
+@@ -3494,10 +3701,21 @@ const LIVE_QUIZ_ENABLED = false;
+       if (!res || res.success === false) {
+         throw new Error((res && res.message) || "Submission failed.");
+       }
+-      state.solvedQuestions = res.summary || (await api.getSolvedQuestions(state.student.studentId));
++      const nextSummary = res.summary || (await api.getSolvedQuestions(state.student.studentId));
++      state.solvedQuestions = nextSummary;
++      const updatedChap = (nextSummary?.assignedChapters || []).find((c) => c.chapterId === chapterVal);
+       updateHomeSolvedSummary();
+       closeSolvedChapterModal();
+-      showToast("fa-circle-check", "Chapter submitted", `${countVal} solved questions recorded.`, { tone: "success" });
++      showToast(
++        "fa-circle-check",
++        updatedChap?.answerUnlocked && chosenChapter?.hasAnswerKey
++          ? "Submitted · Answer Key Unlocked!"
++          : "Chapter submitted",
++        updatedChap?.answerUnlocked && chosenChapter?.hasAnswerKey
++          ? `${countVal} solved questions recorded. You can now view the Answer Key!`
++          : `${countVal} solved questions recorded.`,
++        { tone: "success" }
++      );
+       if ((location.hash || "#dashboard").slice(1) === "solved") {
+         renderSolvedQuestions();
+       }
+@@ -3571,6 +3789,31 @@ const LIVE_QUIZ_ENABLED = false;
+             if (ch.targetQuestions > 0) metaParts.push(`Target: ${ch.targetQuestions} Qs`);
+             if (ch.dueDate) metaParts.push(`Due: ${dayShort(ch.dueDate)}`);
+             if (ch.submitted && ch.submittedDate) metaParts.push(`Submitted: ${dayShort(ch.submittedDate)}`);
++
++            const materialChips = [];
++            if (ch.hasQuestionPaper) {
++              materialChips.push(
++                `<button type="button" class="btn-secondary sm" data-sq-open-qp="${escapeHtml(ch.chapterId)}" style="padding:5px 10px; font-size:12px;"><i class="fa-solid fa-file-pdf"></i> Question Paper</button>`
++              );
++            }
++            if (ch.hasAnswerKey) {
++              if (ch.answerUnlocked) {
++                if (ch.answerKeyUrl || ch.hasAnswerKeyFile) {
++                  materialChips.push(
++                    `<button type="button" class="btn-primary sm" data-sq-open-ak="${escapeHtml(ch.chapterId)}" style="padding:5px 10px; font-size:12px; background:#059669; border-color:#059669;"><i class="fa-solid fa-unlock-keyhole"></i> Answer Key</button>`
++                  );
++                } else {
++                  materialChips.push(
++                    `<span style="display:inline-flex; align-items:center; gap:5px; padding:4px 9px; border-radius:999px; background:#ECFDF5; color:#047857; font-size:11.5px; font-weight:700;"><i class="fa-solid fa-unlock-keyhole"></i> Key Unlocked</span>`
++                  );
++                }
++              } else {
++                materialChips.push(
++                  `<button type="button" class="btn-secondary sm" data-sq-locked-ak="${escapeHtml(ch.chapterId)}" style="padding:5px 10px; font-size:11.5px; color:#B45309; border-color:#FDE68A; background:#FFFBEB;"><i class="fa-solid fa-lock"></i> Answer Key (Submit to Unlock)</button>`
++                );
++              }
++            }
++
+             return `
+               <div class="sq-chapter-card ${ch.submitted ? "is-done" : "is-pending"}" data-testid="student-chapter-${escapeHtml(ch.chapterId)}">
+                 <div>
+@@ -3582,11 +3825,21 @@ const LIVE_QUIZ_ENABLED = false;
+                   </div>
+                   <div class="sq-chapter-name">${escapeHtml(ch.chapterName)}</div>
+                   <div class="sq-chapter-meta">${escapeHtml(metaParts.join(" · ") || "Assigned by Mentor")}</div>
++                  ${
++                    materialChips.length
++                      ? `<div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:8px;">${materialChips.join("")}</div>`
++                      : ""
++                  }
++                  ${
++                    ch.answerUnlocked && ch.answerKeyText
++                      ? `<div style="margin-top:8px; padding:8px 10px; border-radius:9px; background:#ECFDF5; border:1px solid #A7F3D0; color:#065F46; font-size:12px;"><b>Solution Notes:</b> ${escapeHtml(ch.answerKeyText)}</div>`
++                      : ""
++                  }
+                 </div>
+                 <div class="sq-chapter-actions">
+                   ${
+                     ch.proofUrl
+-                      ? `<a href="${escapeHtml(ch.proofUrl)}" target="_blank" rel="noopener noreferrer" class="btn-secondary sm" style="padding:6px 10px; font-size:12px;"><i class="fa-solid fa-file-lines"></i> Sheet</a>`
++                      ? `<button type="button" class="btn-secondary sm" data-sq-view-proof="${escapeHtml(ch.proofUrl)}" style="padding:6px 10px; font-size:12px;"><i class="fa-solid fa-file-lines"></i> My Sheet</button>`
+                       : `<span></span>`
+                   }
+                   <button type="button" class="${ch.submitted ? "btn-secondary" : "btn-primary"} sm" data-sq-submit-cid="${escapeHtml(ch.chapterId)}" style="padding:7px 14px; font-size:12.5px;">
+@@ -3604,26 +3857,76 @@ const LIVE_QUIZ_ENABLED = false;
+             openSolvedChapterModal(btn.dataset.sqSubmitCid, "");
+           });
+         });
++
++        $$("[data-sq-open-qp]", chapGrid).forEach((btn) => {
++          btn.addEventListener("click", () => {
++            const ch = assigned.find((c) => c.chapterId === btn.dataset.sqOpenQp);
++            if (!ch) return;
++            void openSolvedMaterialViewer(
++              ch.chapterId,
++              "question",
++              `${ch.subject} — ${ch.chapterName} (Question Paper)`,
++              ch.questionPaperFileName || ""
++            );
++          });
++        });
++
++        $$("[data-sq-open-ak]", chapGrid).forEach((btn) => {
++          btn.addEventListener("click", () => {
++            const ch = assigned.find((c) => c.chapterId === btn.dataset.sqOpenAk);
++            if (!ch) return;
++            void openSolvedMaterialViewer(
++              ch.chapterId,
++              "answer",
++              `${ch.subject} — ${ch.chapterName} (Answer Key)`,
++              ch.answerKeyFileName || ""
++            );
++          });
++        });
++
++        $$("[data-sq-locked-ak]", chapGrid).forEach((btn) => {
++          btn.addEventListener("click", () => {
++            const cid = btn.dataset.sqLockedAk;
++            showToast(
++              "fa-lock",
++              "Answer Key Locked",
++              "Submit your solved questions for this chapter first to unlock the Answer Key.",
++              { tone: "warning" }
++            );
++            openSolvedChapterModal(cid, "");
++          });
++        });
++
++        $$("[data-sq-view-proof]", chapGrid).forEach((btn) => {
++          btn.addEventListener("click", () => {
++            void openStudentSolvedProof(btn.dataset.sqViewProof);
++          });
++        });
+       }
+     }
+ 
+-    document.getElementById("sq-open-modal-btn")?.addEventListener("click", () => {
+-      openSolvedChapterModal(
+-        "",
+-        state.solvedSubjectFilter !== "All" ? state.solvedSubjectFilter : ""
+-      );
+-    });
++    const openModalBtn = document.getElementById("sq-open-modal-btn");
++    if (openModalBtn) {
++      openModalBtn.onclick = () => {
++        openSolvedChapterModal(
++          "",
++          state.solvedSubjectFilter !== "All" ? state.solvedSubjectFilter : ""
++        );
++      };
++    }
+ 
+-    document.getElementById("sq-refresh-btn")?.addEventListener("click", async () => {
+-      const btn = document.getElementById("sq-refresh-btn");
+-      if (btn) btn.disabled = true;
+-      try {
+-        state.solvedQuestions = await api.getSolvedQuestions(state.student.studentId);
+-        renderSolvedQuestions();
+-      } finally {
+-        if (btn) btn.disabled = false;
+-      }
+-    });
++    const refreshBtn = document.getElementById("sq-refresh-btn");
++    if (refreshBtn) {
++      refreshBtn.onclick = async () => {
++        refreshBtn.disabled = true;
++        try {
++          state.solvedQuestions = await api.getSolvedQuestions(state.student.studentId);
++          renderSolvedQuestions();
++        } finally {
++          refreshBtn.disabled = false;
++        }
++      };
++    }
+ 
+     const histBody = document.getElementById("sq-history-tbody");
+     if (histBody) {
+@@ -3652,7 +3955,7 @@ const LIVE_QUIZ_ENABLED = false;
+               <td><b class="mono">${r.count} Qs</b></td>
+               <td>${
+                 r.proofUrl
+-                  ? `<a href="${escapeHtml(r.proofUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="padding:4px 10px;font-size:12px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> View</a>`
++                  ? `<button type="button" class="btn btn-secondary" data-sq-hist-proof="${escapeHtml(r.proofUrl)}" style="padding:4px 10px;font-size:12px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> View</button>`
+                   : "—"
+               }</td>
+               <td><button type="button" class="btn btn-secondary" data-sq-del="${idx}" style="padding:4px 10px;font-size:12px;color:#B91C1C;">Delete</button></td>
+@@ -3661,6 +3964,12 @@ const LIVE_QUIZ_ENABLED = false;
+             .join("")
+         : `<tr><td colspan="6" class="muted" style="text-align:center; padding:18px;">No solved question submissions yet. Pick a chapter above to submit!</td></tr>`;
+ 
++      $$("[data-sq-hist-proof]", histBody).forEach((btn) => {
++        btn.addEventListener("click", () => {
++          void openStudentSolvedProof(btn.dataset.sqHistProof);
++        });
++      });
++
+       $$("[data-sq-del]", histBody).forEach((btn) => {
+         btn.addEventListener("click", async () => {
+           const r = flatRows[Number(btn.dataset.sqDel)];
 diff --git a/index.html b/index.html
-index a548f52..3b5c147 100644
+index a548f52..1c14ea8 100644
 --- a/index.html
 +++ b/index.html
 @@ -23,8 +23,8 @@
@@ -108,7 +618,25 @@ index a548f52..3b5c147 100644
  
  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
  </head>
-@@ -1306,10 +1306,10 @@
+@@ -908,6 +908,8 @@
+       <select id="sq-input-chapter" data-testid="sq-input-chapter" style="width:100%; height:44px; border-radius:12px; padding:0 12px;"></select>
+     </div>
+ 
++    <div id="sq-chapter-material-banner" style="display:none; margin-bottom:14px; padding:10px 12px; border-radius:12px; border:1px solid #BFDBFE; background:#EFF6FF; font-size:12.5px;"></div>
++
+     <div class="field" id="sq-manual-subject-wrap">
+       <span class="field-label">Subject (DT &amp; GST Separate)</span>
+       <select id="sq-input-subject" data-testid="sq-input-subject" style="width:100%; height:44px; border-radius:12px; padding:0 12px;">
+@@ -948,7 +950,7 @@
+     </div>
+ 
+     <div class="field">
+-      <span class="field-label">Practice Sheet Proof (PDF / Image — Optional)</span>
++      <span class="field-label" id="sq-proof-label-text">Practice Sheet Proof (PDF / Image — Optional)</span>
+       <input type="file" id="sq-input-proof-file" accept="image/*,application/pdf" style="width:100%; padding:8px;">
+       <div id="sq-proof-existing" class="muted" style="font-size:12px; margin-top:4px;"></div>
+     </div>
+@@ -1306,10 +1308,10 @@
  <!-- =================== SCRIPTS =================== -->
  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js"></script>
@@ -123,7 +651,7 @@ index a548f52..3b5c147 100644
  <script>
    // Provider origins are not exposed to browsers. This guard uses only the
    // same-origin Cloudflare gateway if the resolver failed to load.
-@@ -1317,17 +1317,18 @@
+@@ -1317,17 +1319,18 @@
      window.MENTOR_API_URL = "/api/mentor";
    }
  </script>
@@ -1889,6 +2417,273 @@ index bb7f7e4..57bd258 100644
  
          <SmartTargetHomeSummary />
          <SectionHeader title="Quick actions" />
+diff --git a/mobile/src/screens/SolvedQuestionsScreen.tsx b/mobile/src/screens/SolvedQuestionsScreen.tsx
+index b4cbf99..c7e8356 100644
+--- a/mobile/src/screens/SolvedQuestionsScreen.tsx
++++ b/mobile/src/screens/SolvedQuestionsScreen.tsx
+@@ -24,7 +24,12 @@ import { PrivateProofViewer } from '../components/PrivateProofViewer';
+ import { Card, Chip, EmptyState, ErrorBanner, FormInput, PrimaryButton } from '../components/ui';
+ import { useAuth } from '../context/AuthContext';
+ import type { RootStackParamList } from '../navigation/types';
+-import { isPrivateProofLink, loadPrivateProof, type PrivateProof } from '../services/privateProof';
++import {
++  isPrivateProofLink,
++  loadPrivateProof,
++  loadSolvedChapterMaterial,
++  type PrivateProof,
++} from '../services/privateProof';
+ import { getSavedSession, getSessionGeneration } from '../storage/session';
+ import { colors, radius, shadow, spacing } from '../theme';
+ import type { SolvedAssignedChapter, SolvedQuestionsSummary } from '../types';
+@@ -250,6 +255,19 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+       setSubmitError('Enter how many questions you solved (1 to 500).');
+       return;
+     }
++    const targetChap = assigned.find((c) => c.chapterId === selectedChapterId) || null;
++    if (
++      targetChap &&
++      targetChap.hasAnswerKey &&
++      targetChap.requireProofForAnswer !== false &&
++      !pickedProof &&
++      !targetChap.proofUrl
++    ) {
++      setSubmitError(
++        'Please attach your solved practice sheet photo or PDF to submit and unlock the Answer Key.',
++      );
++      return;
++    }
+     setSubmitError('');
+     setSubmitting(true);
+     try {
+@@ -296,10 +314,20 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+       if (!res || res.success === false) {
+         throw new Error(res?.message || 'Could not submit solved questions.');
+       }
+-      if (res.summary) setSummary(res.summary);
++      const nextSummary = res.summary || null;
++      if (nextSummary) setSummary(nextSummary);
+       else await loadSummary(true);
++      const unlockedNow = Boolean(
++        targetChap?.hasAnswerKey &&
++          nextSummary?.assignedChapters?.find((c) => c.chapterId === selectedChapterId)?.answerUnlocked,
++      );
+       setModalVisible(false);
+-      Alert.alert('Chapter submitted', `${parsedCount} solved questions recorded.`);
++      Alert.alert(
++        unlockedNow ? 'Submitted · Answer Key Unlocked!' : 'Chapter submitted',
++        unlockedNow
++          ? `${parsedCount} solved questions recorded. You can now view the Answer Key on this chapter card.`
++          : `${parsedCount} solved questions recorded.`,
++      );
+     } catch (err) {
+       setSubmitError(err instanceof Error ? err.message : 'Could not submit solved questions.');
+     } finally {
+@@ -307,6 +335,18 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+     }
+   };
+ 
++  const viewChapterMaterial = async (chapterId: string, role: 'question' | 'answer') => {
++    try {
++      const material = await loadSolvedChapterMaterial(chapterId, role);
++      setProofViewer(material);
++    } catch (err) {
++      Alert.alert(
++        role === 'answer' ? 'Answer Key Locked' : 'Document unavailable',
++        err instanceof Error ? err.message : 'Could not open chapter document.',
++      );
++    }
++  };
++
+   const viewProof = async (value: string) => {
+     try {
+       if (isPrivateProofLink(value)) {
+@@ -461,6 +501,61 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+                     .join(' · ') || 'Assigned by Mentor'}
+                 </Text>
+ 
++                {(ch.hasQuestionPaper || ch.hasAnswerKey) ? (
++                  <View style={styles.materialRow}>
++                    {ch.hasQuestionPaper ? (
++                      <Pressable
++                        style={styles.materialChipQp}
++                        onPress={() => void viewChapterMaterial(ch.chapterId, 'question')}
++                      >
++                        <Ionicons name="document-text-outline" size={14} color={colors.primary} />
++                        <Text style={styles.materialChipQpText}>Question Paper</Text>
++                      </Pressable>
++                    ) : null}
++                    {ch.hasAnswerKey ? (
++                      ch.answerUnlocked ? (
++                        ch.answerKeyUrl || ch.hasAnswerKeyFile ? (
++                          <Pressable
++                            style={styles.materialChipAkUnlocked}
++                            onPress={() => void viewChapterMaterial(ch.chapterId, 'answer')}
++                          >
++                            <Ionicons name="lock-open-outline" size={14} color="#FFFFFF" />
++                            <Text style={styles.materialChipAkUnlockedText}>View Answer Key</Text>
++                          </Pressable>
++                        ) : (
++                          <View style={styles.materialChipAkBadge}>
++                            <Ionicons name="lock-open-outline" size={13} color={colors.success} />
++                            <Text style={styles.materialChipAkBadgeText}>Answer Key Unlocked</Text>
++                          </View>
++                        )
++                      ) : (
++                        <Pressable
++                          style={styles.materialChipAkLocked}
++                          onPress={() => {
++                            if (canSubmit) openSubmitModal(ch);
++                            else {
++                              Alert.alert(
++                                'Answer Key Locked',
++                                'Submit your solved questions for this chapter first to unlock the Answer Key.',
++                              );
++                            }
++                          }}
++                        >
++                          <Ionicons name="lock-closed-outline" size={13} color="#B45309" />
++                          <Text style={styles.materialChipAkLockedText}>Answer Key · Submit to Unlock</Text>
++                        </Pressable>
++                      )
++                    ) : null}
++                  </View>
++                ) : null}
++
++                {ch.answerUnlocked && ch.answerKeyText ? (
++                  <View style={styles.answerNotesBox}>
++                    <Text style={styles.answerNotesLabel}>Solution Notes:</Text>
++                    <Text style={styles.answerNotesBody}>{ch.answerKeyText}</Text>
++                  </View>
++                ) : null}
++
+                 <View style={styles.chapterActions}>
+                   {ch.proofUrl ? (
+                     <Pressable style={styles.proofLink} onPress={() => void viewProof(ch.proofUrl!)}>
+@@ -570,6 +665,32 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+                 <View style={styles.selectedChapterBox}>
+                   <Text style={styles.selectedChapterSubj}>{selectedMentorChapter.subject}</Text>
+                   <Text style={styles.selectedChapterTitle}>{selectedMentorChapter.chapterName}</Text>
++                  {(selectedMentorChapter.hasQuestionPaper || selectedMentorChapter.hasAnswerKey) ? (
++                    <View style={styles.modalMaterialBar}>
++                      {selectedMentorChapter.hasQuestionPaper ? (
++                        <Pressable
++                          style={styles.materialChipQp}
++                          onPress={() => {
++                            setModalVisible(false);
++                            setTimeout(
++                              () => void viewChapterMaterial(selectedMentorChapter.chapterId, 'question'),
++                              220,
++                            );
++                          }}
++                        >
++                          <Ionicons name="document-text-outline" size={14} color={colors.primary} />
++                          <Text style={styles.materialChipQpText}>Open Question Paper</Text>
++                        </Pressable>
++                      ) : null}
++                      {selectedMentorChapter.hasAnswerKey ? (
++                        <Text style={styles.modalLockHint}>
++                          {selectedMentorChapter.answerUnlocked
++                            ? '✓ Answer Key Unlocked'
++                            : '🔒 Answer Key unlocks automatically right after you submit.'}
++                        </Text>
++                      ) : null}
++                    </View>
++                  ) : null}
+                 </View>
+               ) : (
+                 <>
+@@ -616,7 +737,13 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+                 placeholder="Any doubt or tricky question numbers"
+               />
+ 
+-              <Text style={styles.fieldLabel}>Practice Sheet Photo / PDF (Optional)</Text>
++              <Text style={styles.fieldLabel}>
++                {selectedMentorChapter?.hasAnswerKey &&
++                selectedMentorChapter.requireProofForAnswer !== false &&
++                !selectedMentorChapter.proofUrl
++                  ? 'Practice Sheet Photo / PDF (Required to Unlock Answer Key) *'
++                  : 'Practice Sheet Photo / PDF (Optional)'}
++              </Text>
+               <Pressable style={styles.proofPicker} onPress={() => void chooseProof()}>
+                 <Ionicons name="attach" size={19} color={colors.primary} />
+                 <Text style={styles.proofPickerText} numberOfLines={1}>
+@@ -791,6 +918,76 @@ const styles = StyleSheet.create({
+   },
+   selectedChapterSubj: { fontSize: 11, fontWeight: '900', color: colors.primary },
+   selectedChapterTitle: { fontSize: 14.5, fontWeight: '800', color: colors.ink },
++  modalMaterialBar: {
++    flexDirection: 'row',
++    flexWrap: 'wrap',
++    alignItems: 'center',
++    gap: 8,
++    marginTop: 6,
++  },
++  modalLockHint: { fontSize: 11.5, fontWeight: '700', color: colors.primary },
++  materialRow: {
++    flexDirection: 'row',
++    flexWrap: 'wrap',
++    alignItems: 'center',
++    gap: 8,
++    marginTop: 4,
++  },
++  materialChipQp: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: 5,
++    paddingHorizontal: 10,
++    paddingVertical: 6,
++    borderRadius: radius.pill,
++    backgroundColor: '#FFFFFF',
++    borderWidth: 1,
++    borderColor: '#BFDBFE',
++  },
++  materialChipQpText: { fontSize: 12, fontWeight: '800', color: colors.primary },
++  materialChipAkUnlocked: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: 5,
++    paddingHorizontal: 11,
++    paddingVertical: 6,
++    borderRadius: radius.pill,
++    backgroundColor: colors.success,
++  },
++  materialChipAkUnlockedText: { fontSize: 12, fontWeight: '800', color: '#FFFFFF' },
++  materialChipAkBadge: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: 4,
++    paddingHorizontal: 10,
++    paddingVertical: 5,
++    borderRadius: radius.pill,
++    backgroundColor: '#ECFDF5',
++  },
++  materialChipAkBadgeText: { fontSize: 11.5, fontWeight: '800', color: colors.success },
++  materialChipAkLocked: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    gap: 5,
++    paddingHorizontal: 10,
++    paddingVertical: 6,
++    borderRadius: radius.pill,
++    backgroundColor: '#FFFBEB',
++    borderWidth: 1,
++    borderColor: '#FDE68A',
++  },
++  materialChipAkLockedText: { fontSize: 11.5, fontWeight: '800', color: '#B45309' },
++  answerNotesBox: {
++    marginTop: 4,
++    padding: 9,
++    borderRadius: radius.md,
++    backgroundColor: '#ECFDF5',
++    borderWidth: 1,
++    borderColor: '#A7F3D0',
++    gap: 2,
++  },
++  answerNotesLabel: { fontSize: 11, fontWeight: '900', color: '#065F46' },
++  answerNotesBody: { fontSize: 12, lineHeight: 17, color: '#065F46', fontWeight: '600' },
+   subjGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: spacing.sm },
+   proofPicker: {
+     flexDirection: 'row',
 diff --git a/mobile/src/screens/livequiz/LiveQuizLobbyScreen.tsx b/mobile/src/screens/livequiz/LiveQuizLobbyScreen.tsx
 index 22debb1..02db21b 100644
 --- a/mobile/src/screens/livequiz/LiveQuizLobbyScreen.tsx
@@ -3758,6 +4553,123 @@ index 0000000..cbe103e
 +}
 +
 +registerLiveQuizGlobalBridge();
+diff --git a/mobile/src/services/privateProof.ts b/mobile/src/services/privateProof.ts
+index 5c2ae77..66b6719 100644
+--- a/mobile/src/services/privateProof.ts
++++ b/mobile/src/services/privateProof.ts
+@@ -34,3 +34,80 @@ export async function loadPrivateProof(value: string): Promise<PrivateProof> {
+   for(let i=0;i<bytes.length;i+=32768) binary+=String.fromCharCode(...bytes.subarray(i,i+32768));
+   return {base64:btoa(binary),mimeType:response.mimeType,generation};
+ }
++
++export async function loadSolvedChapterMaterial(
++  chapterId: string,
++  role: 'question' | 'answer',
++): Promise<PrivateProof> {
++  const cleanCid = String(chapterId || '').trim();
++  if (!/^[A-Za-z0-9_-]{3,64}$/.test(cleanCid) || (role !== 'question' && role !== 'answer')) {
++    throw new Error('Invalid chapter document request.');
++  }
++  const origin = new URL(config.gatewayOrigin);
++  if (origin.protocol !== 'https:') throw new Error('Invalid gateway origin.');
++  const url = `${origin.origin}/api/mentor/api/student-dashboard/solved-chapter-files/${encodeURIComponent(cleanCid)}/${role}`;
++  const generation = getSessionGeneration();
++  const actor = await getSavedSession();
++  if (!actor?.studentId || !actor.password || generation !== getSessionGeneration()) {
++    throw new Error('Sign in again to view this document.');
++  }
++  const response = await new Promise<{ mimeType: string; bytes: ArrayBuffer }>((resolve, reject) => {
++    const xhr = new XMLHttpRequest();
++    xhr.open('GET', url);
++    xhr.responseType = 'arraybuffer';
++    xhr.timeout = 60000;
++    xhr.setRequestHeader('X-Student-Id', actor.studentId);
++    xhr.setRequestHeader('X-Session-Password', actor.password);
++    xhr.onprogress = (e) => {
++      if (e.loaded > 16 * 1024 * 1024) {
++        xhr.abort();
++        reject(new Error('Document exceeds the supported 15 MB limit.'));
++      }
++    };
++    xhr.onerror = xhr.ontimeout = () => reject(new Error('Chapter document could not be loaded.'));
++    xhr.onabort = () => reject(new Error('Document viewing cancelled.'));
++    xhr.onload = () => {
++      const mimeType = String(xhr.getResponseHeader('Content-Type') || '').split(';')[0].trim().toLowerCase();
++      const bytes = xhr.response as ArrayBuffer;
++      if (xhr.status !== 200) {
++        let msg =
++          role === 'answer'
++            ? 'Submit your solved questions for this chapter first to unlock the answer key.'
++            : 'Chapter document is unavailable.';
++        try {
++          if (bytes instanceof ArrayBuffer && bytes.byteLength > 0 && bytes.byteLength < 8192) {
++            const text = String.fromCharCode(...new Uint8Array(bytes));
++            const parsed = JSON.parse(text);
++            const detail = parsed?.detail || parsed?.error || parsed?.message;
++            if (typeof detail === 'string' && detail.trim()) msg = detail.trim();
++          }
++        } catch { /* fallback */ }
++        return reject(new Error(msg));
++      }
++      if (
++        !['image/png', 'image/jpeg', 'image/webp', 'application/pdf'].includes(mimeType) ||
++        !(bytes instanceof ArrayBuffer) ||
++        !bytes.byteLength ||
++        bytes.byteLength > 16 * 1024 * 1024
++      ) {
++        return reject(new Error('Document format is unavailable on this session.'));
++      }
++      resolve({ mimeType, bytes });
++    };
++    xhr.send();
++  });
++  const current = await getSavedSession();
++  if (
++    generation !== getSessionGeneration() ||
++    current?.studentId !== actor.studentId ||
++    current?.password !== actor.password
++  ) {
++    throw new Error('Student session changed.');
++  }
++  const bytes = new Uint8Array(response.bytes);
++  let binary = '';
++  for (let i = 0; i < bytes.length; i += 32768) {
++    binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
++  }
++  return { base64: btoa(binary), mimeType: response.mimeType, generation };
++}
+diff --git a/mobile/src/types.ts b/mobile/src/types.ts
+index abe269c..c6c657e 100644
+--- a/mobile/src/types.ts
++++ b/mobile/src/types.ts
+@@ -168,12 +168,27 @@ export type SolvedAssignedChapter = {
+   chapterId: string;
+   subject: string;
+   chapterName: string;
++  batch?: string;
++  batches?: string[];
++  group?: string;
++  groups?: string[];
+   targetQuestions?: number;
+   dueDate?: string;
+   submitted: boolean;
+   questionsSolved?: number;
+   submittedDate?: string;
+   proofUrl?: string;
++  notes?: string;
++  hasQuestionPaper?: boolean;
++  questionPaperFileName?: string;
++  questionPaperUrl?: string;
++  hasAnswerKey?: boolean;
++  hasAnswerKeyFile?: boolean;
++  requireProofForAnswer?: boolean;
++  answerUnlocked?: boolean;
++  answerKeyFileName?: string;
++  answerKeyUrl?: string;
++  answerKeyText?: string;
+ };
+ 
+ export type SolvedDayItem = {
 diff --git a/service-worker.js b/service-worker.js
 index 32f8fe8..375bca5 100644
 --- a/service-worker.js
@@ -4297,3 +5209,19 @@ index c3bf39b..ca900df 100644
  
    // Owner's call: announcement only. A sneak peek of the lobby is NOT shown.
    for (const banned of ["lqsoon-preview", "lqsoon-stage", "DESIGN PREVIEW", "lqsoon-rail",
+diff --git a/test/solved-sheets-separate.test.mjs b/test/solved-sheets-separate.test.mjs
+index 5860d9b..4a1a8ff 100644
+--- a/test/solved-sheets-separate.test.mjs
++++ b/test/solved-sheets-separate.test.mjs
+@@ -108,7 +108,11 @@ test("original student webapp uses crisp Royal Blue UI with zero glassmorphism,
+   assert.match(html, /data-testid="home-submit-chapter-btn"/, "Home dashboard must display the Submit Chapter Questions button");
+   assert.match(html, /data-view="solved"/, "Sidebar must include dedicated Solved Questions tab");
+   assert.match(html, /id="solved-chapter-modal"/, "Solved chapter submission modal must exist");
++  assert.match(html, /id="sq-chapter-material-banner"/, "Solved chapter modal must include Question Paper / Answer Key lock banner");
+   assert.match(appJs, /function renderSolvedQuestions\(\)/, "app.js must wire renderSolvedQuestions");
++  assert.match(appJs, /openSolvedMaterialViewer/, "app.js must wire Question Paper & unlocked Answer Key viewer");
++  const apiJs = fs.readFileSync(path.join(root, "api.js"), "utf8");
++  assert.match(apiJs, /getSolvedChapterMaterial/, "api.js must expose getSolvedChapterMaterial");
+   const dockerfile = fs.readFileSync(path.join(root, "Dockerfile"), "utf8");
+   assert.match(dockerfile, /midnight\.css/, "Dockerfile must copy midnight.css into Cloud Run image");
+   assert.match(style, /\.lqsoon-banner/, "style.css must also style .lqsoon-banner");
