@@ -107,6 +107,14 @@ export const useCreateSolvedQuestionChapter = () => {
   });
 };
 
+export const useUpdateSolvedQuestionChapter = () => {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: trackerApi.updateSolvedQuestionChapter,
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["tracker"] }),
+  });
+};
+
 export const useDeleteSolvedQuestionChapter = () => {
   const queryClient = useQueryClient();
   return useMutation({

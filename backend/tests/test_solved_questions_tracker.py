@@ -563,3 +563,231 @@ def test_mentor_chapter_creation_is_strictly_scoped_to_target_batch_and_group(
     assert _student_chapters("UMP2004", "Pass@2004") == []
 
 
+def test_multi_cohort_publish_and_submission_gated_answer_key(client, mentor_headers, monkeypatch):
+    import base64
+
+    async def _seed_students():
+        for row in (
+            {
+                "studentId": "UMP3001",
+                "studentName": "BRB1 G1 Submitter",
+                "password": "Pass@3001",
+                "attempt": "Jan 2027",
+                "batch": "Before Result Batch 1",
+                "group": "Group 1",
+                "joinedOn": "2026-10-01",
+            },
+            {
+                "studentId": "UMP3002",
+                "studentName": "ARB1 Both Pending",
+                "password": "Pass@3002",
+                "attempt": "Jan 2027",
+                "batch": "After Result Batch",
+                "group": "Both Groups",
+                "joinedOn": "2026-10-01",
+            },
+            {
+                "studentId": "UMP3003",
+                "studentName": "Super30 G1 OutOfScope",
+                "password": "Pass@3003",
+                "attempt": "Jan 2027",
+                "batch": "Super 30",
+                "group": "Group 1",
+                "joinedOn": "2026-10-01",
+            },
+            {
+                "studentId": "UMP3004",
+                "studentName": "BRB1 G2 OutOfScope",
+                "password": "Pass@3004",
+                "attempt": "Jan 2027",
+                "batch": "Before Result Batch 1",
+                "group": "Group 2",
+                "joinedOn": "2026-10-01",
+            },
+        ):
+            await upsert_student_account(StudentImportItem(**row))
+
+    asyncio.run(_seed_students())
+    monkeypatch.setattr(student_dashboard, "_fetch_tracker_submissions_sync", lambda: [])
+    monkeypatch.setattr(student_dashboard, "_fetch_tracker_roster_sync", lambda: [])
+    today = datetime.now(IST).date().isoformat()
+
+    qp_bytes = b"%PDF-1.4\n% Question Paper for GST ITC\n%%EOF"
+    ak_bytes = b"%PDF-1.4\n% Confidential Answer Key for GST ITC\n%%EOF"
+
+    # 1. Mentor creates ONE chapter targeting 2 batches x 2 groups with Question Paper + locked Answer Key
+    create_res = client.post(
+        "/api/student-dashboard/solved-question-chapters",
+        headers=mentor_headers,
+        json={
+            "subject": "GST",
+            "chapterName": "Ch 7 — ITC Master Practice Sheet",
+            "batches": ["Before Result Batch 1", "After Result Batch"],
+            "groups": ["Group 1", "Both Groups"],
+            "exclusiveGroup": True,
+            "targetQuestions": 20,
+            "dueDate": today,
+            "questionPaperFile": {
+                "fileName": "gst-itc-questions.pdf",
+                "mimeType": "application/pdf",
+                "base64": base64.b64encode(qp_bytes).decode("ascii"),
+            },
+            "answerKeyFile": {
+                "fileName": "gst-itc-solutions.pdf",
+                "mimeType": "application/pdf",
+                "base64": base64.b64encode(ak_bytes).decode("ascii"),
+            },
+            "answerKeyText": "Check Rule 42/43 reversal working note on page 3.",
+            "requireProofForAnswer": True,
+        },
+    )
+    assert create_res.status_code == 200, create_res.text
+    ch = create_res.json()["chapter"]
+    cid = ch["chapterId"]
+    assert ch["batches"] == ["Before Result Batch 1", "After Result Batch"]
+    assert ch["groups"] == ["Group 1", "Both"]
+    assert ch["hasQuestionPaper"] is True
+    assert ch["hasAnswerKey"] is True
+    assert ch["requireProofForAnswer"] is True
+
+    # Mentor can immediately preview both Question Paper and Answer Key
+    m_qp = client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/question", headers=mentor_headers)
+    assert m_qp.status_code == 200
+    assert m_qp.content == qp_bytes
+    m_ak = client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/answer", headers=mentor_headers)
+    assert m_ak.status_code == 200
+    assert m_ak.content == ak_bytes
+
+    # Multi-cohort report shows chapter inside BOTH targeted batch+group scopes, and hides from Super 30
+    rep_brb = client.get(
+        f"/api/student-dashboard/solved-questions-report?from={today}&to={today}&batch=Before+Result+Batch+1&group=Group+1",
+        headers=mentor_headers,
+    ).json()
+    assert any(c["chapterId"] == cid for c in rep_brb["chapters"])
+
+    rep_arb = client.get(
+        f"/api/student-dashboard/solved-questions-report?from={today}&to={today}&batch=After+Result+Batch&group=Both+Groups",
+        headers=mentor_headers,
+    ).json()
+    assert any(c["chapterId"] == cid for c in rep_arb["chapters"])
+
+    rep_s30 = client.get(
+        f"/api/student-dashboard/solved-questions-report?from={today}&to={today}&batch=Super+30&group=Group+1",
+        headers=mentor_headers,
+    ).json()
+    assert rep_s30["chapters"] == []
+
+    s1_headers = {"X-Student-Id": "UMP3001", "X-Session-Password": "Pass@3001"}
+    s2_headers = {"X-Student-Id": "UMP3002", "X-Session-Password": "Pass@3002"}
+    s3_headers = {"X-Student-Id": "UMP3003", "X-Session-Password": "Pass@3003"}
+    s4_headers = {"X-Student-Id": "UMP3004", "X-Session-Password": "Pass@3004"}
+
+    # Out-of-scope students do not see the chapter and get 403 on files
+    for hdrs, sid in ((s3_headers, "UMP3003"), (s4_headers, "UMP3004")):
+        r = client.post(
+            "/api/student-dashboard/get",
+            headers=hdrs,
+            json={"action": "getSolvedQuestions", "payload": {"studentId": sid}},
+        )
+        assert r.status_code == 200
+        assert r.json()["result"]["assignedChapters"] == []
+        assert client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/question", headers=hdrs).status_code == 403
+
+    # 2. Targeted student UMP3001 BEFORE submission:
+    #    - Can view/download Question Paper
+    #    - Answer Key metadata is locked (`answerUnlocked=False`, `answerKeyUrl=""`, `answerKeyText=""`)
+    #    - Direct GET /solved-chapter-files/{cid}/answer returns 403!
+    pre_get = client.post(
+        "/api/student-dashboard/get",
+        headers=s1_headers,
+        json={"action": "getSolvedQuestions", "payload": {"studentId": "UMP3001"}},
+    )
+    assert pre_get.status_code == 200
+    pre_ch = pre_get.json()["result"]["assignedChapters"][0]
+    assert pre_ch["chapterId"] == cid
+    assert pre_ch["hasQuestionPaper"] is True
+    assert pre_ch["questionPaperUrl"].endswith(f"/solved-chapter-files/{cid}/question")
+    assert pre_ch["hasAnswerKey"] is True
+    assert pre_ch["answerUnlocked"] is False
+    assert pre_ch["answerKeyUrl"] == ""
+    assert pre_ch["answerKeyText"] == ""
+
+    s1_qp = client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/question", headers=s1_headers)
+    assert s1_qp.status_code == 200
+    assert s1_qp.content == qp_bytes
+
+    s1_ak_locked = client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/answer", headers=s1_headers)
+    assert s1_ak_locked.status_code == 403
+    assert "unlock" in s1_ak_locked.json()["detail"].lower()
+
+    # 3. Attempting to submit WITHOUT proofUrl when requireProofForAnswer=True is rejected and keeps Answer Key locked
+    no_proof = client.post(
+        "/api/student-dashboard/write",
+        headers=s1_headers,
+        json={
+            "action": "addSolvedQuestions",
+            "payload": {
+                "studentId": "UMP3001",
+                "date": today,
+                "chapterId": cid,
+                "count": 20,
+                "proofUrl": "",
+            },
+        },
+    )
+    assert no_proof.status_code == 200
+    no_proof_body = no_proof.json()
+    assert no_proof_body["ok"] is False
+    assert no_proof_body["result"]["success"] is False
+    assert "upload" in no_proof_body["result"]["message"].lower()
+    assert client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/answer", headers=s1_headers).status_code == 403
+
+    # 4. Student UMP3001 submits solved questions WITH proofUrl -> Answer Key unlocks immediately!
+    sub_ok = client.post(
+        "/api/student-dashboard/write",
+        headers=s1_headers,
+        json={
+            "action": "addSolvedQuestions",
+            "payload": {
+                "studentId": "UMP3001",
+                "date": today,
+                "chapterId": cid,
+                "count": 20,
+                "proofUrl": "https://drive.google.com/file/d/ump3001-itc-proof/view",
+            },
+        },
+    )
+    assert sub_ok.status_code == 200, sub_ok.text
+    post_ch = sub_ok.json()["result"]["summary"]["assignedChapters"][0]
+    assert post_ch["submitted"] is True
+    assert post_ch["answerUnlocked"] is True
+    assert post_ch["answerKeyUrl"].endswith(f"/solved-chapter-files/{cid}/answer")
+    assert post_ch["answerKeyText"] == "Check Rule 42/43 reversal working note on page 3."
+
+    s1_ak_unlocked = client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/answer", headers=s1_headers)
+    assert s1_ak_unlocked.status_code == 200
+    assert s1_ak_unlocked.content == ak_bytes
+
+    # Meanwhile UMP3002 (in After Result Batch · Both Groups) has NOT submitted yet -> still locked!
+    s2_ak_locked = client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/answer", headers=s2_headers)
+    assert s2_ak_locked.status_code == 403
+
+    # 5. Mentor PATCH expands chapter to include Super 30 as well
+    patch_res = client.patch(
+        f"/api/student-dashboard/solved-question-chapters/{cid}",
+        headers=mentor_headers,
+        json={
+            "batches": ["Before Result Batch 1", "After Result Batch", "Super 30"],
+        },
+    )
+    assert patch_res.status_code == 200, patch_res.text
+    assert "Super 30" in patch_res.json()["chapter"]["batches"]
+    s3_after_patch = client.post(
+        "/api/student-dashboard/get",
+        headers=s3_headers,
+        json={"action": "getSolvedQuestions", "payload": {"studentId": "UMP3003"}},
+    )
+    assert [c["chapterId"] for c in s3_after_patch.json()["result"]["assignedChapters"]] == [cid]
+
+
+
