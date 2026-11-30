@@ -148,7 +148,6 @@ jobs:
             if ! bash ../mentor-repo/scripts/verify-deploy.sh; then
               echo "::warning title=Mentor deploy still in progress::student-dashboard promoted cleanly; mentor bundle check will complete in deploy-cloud-run."
             fi
-            echo "::notice title=Student gateway live verification::url=${url} revision=${revision} live_quiz_js=${expected_lq} smart_targets_js=${expected_st}"
           } 2>&1 | tee "$RUNNER_TEMP/student-deploy.log"
 
       - name: Verify mobile APK OTA fingerprint compatibility & publish OTA if EXPO_TOKEN configured
