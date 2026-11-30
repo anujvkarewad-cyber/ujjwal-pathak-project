@@ -1008,6 +1008,14 @@ def render_access_history_pdf(
 
                     reason_txt = s.get("accessReason") or s.get("lastReason") or "-"
                     c5_lines = _wrap_pdf_lines(reason_txt, "helv", 7.4, detail_cols[4][1] - 10)
+                    last_trk_lbl = s.get("lastTrackerLabel") or "Never"
+                    days_ago_lbl = s.get("daysSinceLastTrackerLabel") or "Never"
+                    trk_line = (
+                        "Last Tracker: Never"
+                        if last_trk_lbl == "Never"
+                        else f"Last Tracker: {last_trk_lbl} ({days_ago_lbl})"
+                    )
+                    c5_lines.extend(_wrap_pdf_lines(trk_line, "helv", 6.9, detail_cols[4][1] - 10))
 
                     timeline_raw_lines: List[str] = []
                     for iv in s.get("intervals") or []:
@@ -1021,10 +1029,13 @@ def render_access_history_pdf(
                     if not timeline_raw_lines:
                         timeline_raw_lines = ["-"]
 
+                    recent_days = s.get("recentTrackerDays") or []
+                    strip_extra_h = 22.0 if recent_days else 0.0
                     all_col_lines = [c1_lines, c2_lines, c3_lines, c4_lines, c5_lines, timeline_raw_lines]
                     line_h = 9.8
                     max_lines = max(len(cl) for cl in all_col_lines)
-                    row_h = max(22.0, max_lines * line_h + 7.0)
+                    c2_needed_h = len(c2_lines) * line_h + strip_extra_h + 7.0
+                    row_h = max(22.0, max_lines * line_h + 7.0, c2_needed_h)
 
                     if y + row_h > bottom_limit:
                         page, y = _new_page(f"{section_title} - {batch_name} ({group_name})")
@@ -1082,6 +1093,32 @@ def render_access_history_pdf(
                                 fontsize=fsize,
                                 color=fg,
                             )
+                        if col_i == 1 and recent_days:
+                            strip_y0 = y + 6.0 + len(lines) * line_h
+                            box_sz = 8.4
+                            box_gap = 1.0
+                            for d_idx, d_item in enumerate(recent_days[:20]):
+                                r_idx = d_idx // 10
+                                c_idx = d_idx % 10
+                                bx = cx + 5 + c_idx * (box_sz + box_gap)
+                                by = strip_y0 + r_idx * (box_sz + 1.5)
+                                is_sub = bool(d_item.get("submitted"))
+                                b_fill = (0.86, 0.97, 0.90) if is_sub else (0.99, 0.89, 0.90)
+                                b_fg = (0.04, 0.45, 0.25) if is_sub else (0.78, 0.12, 0.22)
+                                page.draw_rect(
+                                    fitz.Rect(bx, by, bx + box_sz, by + box_sz),
+                                    color=b_fg,
+                                    fill=b_fill,
+                                    width=0.3,
+                                )
+                                day_txt = str(d_item.get("day") or "")
+                                page.insert_text(
+                                    (bx + (1.2 if len(day_txt) > 1 else 2.5), by + 6.3),
+                                    day_txt,
+                                    fontname="hebo",
+                                    fontsize=5.2,
+                                    color=b_fg,
+                                )
                         cx += cw
 
                     y += row_h
