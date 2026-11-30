@@ -60,7 +60,13 @@ jobs:
           fi
           if [ ! -f src/services/liveQuiz.ts ]; then
             mkdir -p src/services
-            echo "export const fetchLiveQuizState = async () => ({ enabled: false }); export default {};" > src/services/liveQuiz.ts
+            cat <<'EOF' > src/services/liveQuiz.ts
+export type StudentLiveQuizSummary = { id: string; title?: string; status?: string };
+export type StudentLiveQuizListState = { enabled: boolean; quizzes: StudentLiveQuizSummary[] };
+export const fetchLiveQuizState = async () => ({ enabled: false });
+export const fetchStudentLiveQuizzes = async (): Promise<StudentLiveQuizListState> => ({ enabled: false, quizzes: [] });
+export default { fetchLiveQuizState, fetchStudentLiveQuizzes };
+EOF
           fi
           npm ci --ignore-scripts --no-audit --no-fund
           npm test
