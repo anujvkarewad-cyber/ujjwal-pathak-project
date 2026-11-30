@@ -338,18 +338,23 @@ async def save_telegram_alert_config(body: dict, claims: dict = Depends(require_
 
 @router.post("/telegram-alert-test")
 async def test_telegram_alert(claims: dict = Depends(require_mentor)):
-    db = get_db()
-    cfg = await db["mentor_settings"].find_one({"key": TELEGRAM_DOC_ID}) or {}
-    tok = str(cfg.get("botToken") or "").strip()
-    cid = str(cfg.get("chatId") or "").strip()
-    if not tok or not cid:
-        raise HTTPException(status_code=400, detail="Save your Telegram Bot Token & Chat ID first.")
-    ok, detail = await _send_telegram_message(
-        tok,
-        cid,
-        "Test Alert: UPM Mentor Dashboard Telegram notifications are active!",
-    )
-    if not ok:
-        raise HTTPException(status_code=502, detail=f"Telegram failed: {detail}")
-    return {"ok": True, "detail": "Test Telegram alert sent!"}
+    try:
+        db = get_db()
+        cfg = await db["mentor_settings"].find_one({"key": TELEGRAM_DOC_ID}) or {}
+        tok = str(cfg.get("botToken") or "").strip()
+        cid = str(cfg.get("chatId") or "").strip()
+        if not tok or not cid:
+            raise HTTPException(status_code=400, detail="Save your Telegram Bot Token & Chat ID first.")
+        ok, detail = await _send_telegram_message(
+            tok,
+            cid,
+            "Test Alert: UPM Mentor Dashboard Telegram notifications are active!",
+        )
+        if not ok:
+            raise HTTPException(status_code=502, detail=f"Telegram failed: {detail}")
+        return {"ok": True, "detail": "Test Telegram alert sent!"}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Test failed: {type(exc).__name__}: {exc}")
     return {"ok": True, "message": message}
