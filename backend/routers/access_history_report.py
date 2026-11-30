@@ -391,7 +391,7 @@ def _student_record_from_intervals(
     tracker_meta = _last_tracker_fields(last_tracker_date, ref_today_ist)
     sub_set = submitted_dates or set()
     recent_tracker_days = []
-    for offset in range(14, -1, -1):
+    for offset in range(19, -1, -1):
         d = ref_today_ist - timedelta(days=offset)
         recent_tracker_days.append({
             "date": d.isoformat(),
