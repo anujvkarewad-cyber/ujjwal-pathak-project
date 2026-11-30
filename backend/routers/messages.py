@@ -42,6 +42,7 @@ logger = logging.getLogger(__name__)
 # account the owner already carries), so no new app build is needed.
 ALERTS = "mentor_alerts"
 CALLMEBOT_DOC_ID = "callmebot_whatsapp_alert"
+TELEGRAM_DOC_ID = "telegram_alert"
 
 
 async def _send_callmebot_whatsapp(phone: str, api_key: str, text: str) -> tuple[bool, str]:
