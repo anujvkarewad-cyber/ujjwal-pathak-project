@@ -59953,10 +59953,10 @@ index 0000000..a12b802
 +}
 diff --git a/companion.js b/companion.js
 new file mode 100644
-index 0000000..71be0ab
+index 0000000..8cac583
 --- /dev/null
 +++ b/companion.js
-@@ -0,0 +1,578 @@
+@@ -0,0 +1,584 @@
 +// UMP 3D Living Study Companion — transparent full-viewport overlay controller.
 +// Classic-script syntax (node --check safe); heavy modules load lazily via dynamic import.
 +// Layers above the existing app (z-index 100010) with pointer-events: none.
@@ -59968,6 +59968,11 @@ index 0000000..71be0ab
 +  var LS_USER = 'ump_student';
 +  var LS_GENDER = 'ump_companion_gender';
 +  var Z = 100010;
++  // Testing rollout: only these student IDs see the 3D companion. Widen after approval.
++  var COMPANION_ALLOWLIST = ['UMP0000'];
++  function companionAllowed(u) {
++    return !!(u && u.studentId && COMPANION_ALLOWLIST.indexOf(String(u.studentId).toUpperCase()) !== -1);
++  }
 +  var reducedMotion = false;
 +  try {
 +    reducedMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
@@ -60467,6 +60472,7 @@ index 0000000..71be0ab
 +      /* ---- user / gender lifecycle ---- */
 +      function syncUser() {
 +        var u = readUser();
++        if (u && !companionAllowed(u)) u = null; // allowlist gate — hidden for everyone else
 +        var changed = (u && u.studentId) !== (S.user && S.user.studentId);
 +        S.user = u;
 +        if (!u) {
