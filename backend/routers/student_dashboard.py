@@ -2837,6 +2837,90 @@ async def get_solved_chapter_file(
     )
 
 
+@router.get("/notes/file/{file_id}")
+async def get_student_note_file(
+    file_id: str,
+    request: Request,
+    response: Response,
+):
+    """Stream a published Notes PDF from Drive after checking student access.
+
+    The annotator must receive PDF bytes, not Drive's HTML preview page. A file
+    id alone is never sufficient: the current student session and note audience
+    are both verified before the server service-account fetches the file.
+    """
+    principal = await dashboard_student(request, response)
+    sid = principal["studentId"]
+    fid = str(file_id or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{5,200}", fid):
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    db = get_db()
+    account = await db[STUDENT_ACCOUNTS].find_one({"studentId": sid}, {"_id": 0}) or {}
+    student_doc = await db[DASHBOARD_STUDENTS].find_one({"studentId": sid})
+    if student_doc and isinstance(student_doc.get("notes"), list):
+        source_notes = student_doc.get("notes") or []
+    else:
+        shared = await db[DASHBOARD_SHARED].find_one({"_id": "shared"}) or {}
+        source_notes = shared.get("notes") or []
+
+    visible_notes = _notes_for_student(await _visible_materials(db, source_notes), account)
+    visible_tests = await _closed_test_materials_for_student(db, sid, account)
+    if not any(str(row.get("fileId") or "").strip() == fid for row in visible_notes + visible_tests):
+        raise HTTPException(status_code=404, detail="Document not found.")
+
+    from routers.notes_inbox import DRIVE, _drive_headers
+
+    def fetch_drive_file():
+        upstream = requests.get(
+            f"{DRIVE}/files/{fid}",
+            headers=_drive_headers(),
+            params={"alt": "media", "supportsAllDrives": "true"},
+            timeout=(10, 90),
+            stream=True,
+        )
+        if upstream.status_code >= 400:
+            upstream.close()
+            return upstream.status_code, b"", ""
+        chunks = []
+        size = 0
+        try:
+            for chunk in upstream.iter_content(chunk_size=1024 * 256):
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > 100 * 1024 * 1024:
+                    return 413, b"", ""
+                chunks.append(chunk)
+        finally:
+            upstream.close()
+        return 200, b"".join(chunks), upstream.headers.get("Content-Type", "application/pdf")
+
+    try:
+        status, pdf_bytes, mime_type = await asyncio.to_thread(fetch_drive_file)
+    except Exception as exc:
+        logger.warning("Student note Drive read failed for %s: %s", fid, exc)
+        raise HTTPException(status_code=502, detail="Document could not be loaded. Please retry.") from exc
+    if status == 413:
+        raise HTTPException(status_code=413, detail="Document is too large to preview.")
+    if status != 200 or not pdf_bytes:
+        raise HTTPException(status_code=404, detail="Document file is unavailable.")
+    mime_type = mime_type.split(";", 1)[0].strip().lower()
+    if mime_type not in {"application/pdf", "application/octet-stream"} or not pdf_bytes.startswith(b"%PDF-"):
+        raise HTTPException(status_code=415, detail="This attachment is not a readable PDF.")
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={
+            "Content-Length": str(len(pdf_bytes)),
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": "inline; filename=protected-note.pdf",
+        },
+    )
+
+
 async def _fetch_solved_sheets_by_student_day(
     db, from_day: date, to_day: date
 ) -> tuple[dict[tuple[str, date], dict], int]:

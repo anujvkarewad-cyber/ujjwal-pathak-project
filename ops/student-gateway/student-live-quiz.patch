@@ -2,22 +2,16 @@ diff --git a/Dockerfile b/Dockerfile
 index cd56dd1..3868d0c 100644
 --- a/Dockerfile
 +++ b/Dockerfile
-@@ -19,7 +19,7 @@ COPY lib ./lib
- COPY index.html manifest.json style.css midnight.css ./
- COPY api.js app.js firebase-init.js firebase-messaging-sw.js learning-data.js \
+@@ -21,3 +21,3 @@ COPY api.js app.js firebase-init.js firebase-messaging-sw.js learning-data.js \
       learning-tools.js live-bank-loader.js mcq-cloud-sync.js mcq-progress-share.js \
 -     mentor-host.js service-worker.js web-tests.js smart-targets-web.js app-extras.js ./
 +     mentor-host.js service-worker.js web-tests.js smart-targets-web.js live-quiz-web.js pdf-annotator.js app-extras.js ./
  COPY practice-vendor ./practice-vendor
- COPY practice-client.js receipt-voice.js receipt-audio-vault.js workbook.html workbook-core.js workbook-objective.js workbook.js ./
- COPY assets ./assets
 diff --git a/api.js b/api.js
 index 30cae9d..dfa5635 100644
 --- a/api.js
 +++ b/api.js
-@@ -215,6 +215,55 @@ async function readPrivateStudyProof(value) {
-   if(!size)throw new Error('Proof is empty.');
-   return new Blob(chunks,{type:mimeType});
+@@ -217,2 +217,51 @@ async function readPrivateStudyProof(value) {
  }
 +async function readSolvedChapterMaterial(chapterId, role) {
 +  const cleanCid = String(chapterId || '').trim();
@@ -69,24 +63,16 @@ index 30cae9d..dfa5635 100644
 +  return new Blob(chunks, { type: mimeType });
 +}
  
- window.UMP_API = {
- 
-@@ -294,6 +343,8 @@ window.UMP_API = {
- 
-   getPrivateProof(value) { return readPrivateStudyProof(value); },
+@@ -296,2 +345,4 @@ window.UMP_API = {
  
 +  getSolvedChapterMaterial(chapterId, role) { return readSolvedChapterMaterial(chapterId, role); },
 +
    deleteStudyLog(studentId, entry) {
-     return callAPI("deleteStudyLog", { studentId, ...entry });
-   },
 diff --git a/api/proxy.js b/api/proxy.js
 index 62db30b..9368449 100644
 --- a/api/proxy.js
 +++ b/api/proxy.js
-@@ -593,14 +593,51 @@ const updateAction = req.body?.action || req.query?.action;
- 
-     if (STUDENT_WRITES.has(updateAction)) {
+@@ -595,10 +595,47 @@ const updateAction = req.body?.action || req.query?.action;
        try {
 +        let writePayload = studyLogPayload(req);
 +        if (
@@ -137,65 +123,64 @@ index 62db30b..9368449 100644
 +            result: { success: false, message: "The change could not be confirmed." },
 +          });
          }
-         return res.status(200).json({ result: body.result });
-       } catch {
 diff --git a/app.js b/app.js
-index 253e2da..88f2448 100644
+index 253e2da..e3b01c7 100644
 --- a/app.js
 +++ b/app.js
-@@ -1,5 +1,5 @@
+@@ -1,3 +1,3 @@
 -const APP_VERSION = "2.9.2";
 -const LIVE_QUIZ_ENABLED = false;
 +const APP_VERSION = "2.9.3";
 +const LIVE_QUIZ_ENABLED = true;
  
- (function () {
-   "use strict";
-@@ -675,6 +675,10 @@ const LIVE_QUIZ_ENABLED = false;
-       }
-     });
+@@ -677,2 +677,6 @@ const LIVE_QUIZ_ENABLED = false;
  
 +    if (LIVE_QUIZ_ENABLED && window.UMP_LIVE_QUIZ && typeof window.UMP_LIVE_QUIZ.syncHomeBanner === "function") {
 +      window.UMP_LIVE_QUIZ.syncHomeBanner();
 +    }
 +
    }
- 
-   function lastNDates(n) {
-@@ -1604,18 +1608,26 @@ const LIVE_QUIZ_ENABLED = false;
-   }
-   
+@@ -1606,16 +1610,25 @@ const LIVE_QUIZ_ENABLED = false;
    function openNoteViewer(note) {
-+    const pdfUrl = note.previewUrl || note.viewUrl || (note.fileId ? `/api/notes/file/${note.fileId}` : "");
+-    const overlay = document.getElementById("note-viewer-overlay");
+-    const frame = document.getElementById("note-viewer-frame");
+-    const title = document.getElementById("note-viewer-title");
+-    const newTabLink = document.getElementById("note-viewer-newtab");
+-
+-    // 9 Oct 2026: backend ab har note ke saath previewUrl/viewUrl bhejta hai
+-    // (hamara proxy — Drive ka raw link student ko dikhta hi nahi). Purane
+-    // notes ke liye Drive link fallback waise hi rehta hai.
+-    const previewUrl = note.previewUrl || `https://drive.google.com/file/d/${note.fileId}/preview`;
+-    frame.src = previewUrl;
+-    title.textContent = note.title;
+-    newTabLink.href = note.viewUrl || `https://drive.google.com/file/d/${note.fileId}/view`;
+-    overlay.hidden = false;
+-    overlay.style.display = "flex";
++    const sourceUrl = note.fileUrl || note.viewUrl || note.previewUrl || "";
++    let driveId = String(note.fileId || "").trim();
++    if (!driveId && sourceUrl) {
++      try {
++        const u = new URL(sourceUrl, window.location.href);
++        if (u.hostname === "drive.google.com" || u.hostname === "www.drive.google.com") {
++          driveId = u.pathname.match(/\/d\/([A-Za-z0-9_-]+)/)?.[1] || u.searchParams.get("id") || "";
++        }
++      } catch (_) { /* Ignore malformed attachment links. */ }
++    }
++    const pdfUrl = driveId
++      ? `/api/mentor/api/student-dashboard/notes/file/${encodeURIComponent(driveId)}`
++      : sourceUrl;
 +    if (typeof window.openProtectedPdfAnnotator === "function" && pdfUrl) {
 +      window.openProtectedPdfAnnotator({
 +        url: pdfUrl,
 +        title: note.title || "Protected Document",
 +        studentId: (state.student && state.student.studentId) || "STUDENT",
-+        docKey: note.fileId || note.id || note.title || "note",
++        docKey: driveId || note.id || note.title || "note",
 +      });
 +      return;
 +    }
-+
-     const overlay = document.getElementById("note-viewer-overlay");
-     const frame = document.getElementById("note-viewer-frame");
-     const title = document.getElementById("note-viewer-title");
-     const newTabLink = document.getElementById("note-viewer-newtab");
- 
--    // 9 Oct 2026: backend ab har note ke saath previewUrl/viewUrl bhejta hai
--    // (hamara proxy — Drive ka raw link student ko dikhta hi nahi). Purane
--    // notes ke liye Drive link fallback waise hi rehta hai.
-     const previewUrl = note.previewUrl || `https://drive.google.com/file/d/${note.fileId}/preview`;
-     frame.src = previewUrl;
-     title.textContent = note.title;
--    newTabLink.href = note.viewUrl || `https://drive.google.com/file/d/${note.fileId}/view`;
-+    if (newTabLink) newTabLink.style.display = "none";
-     overlay.hidden = false;
-     overlay.style.display = "flex";
++    window.alert("This document cannot be opened securely. Please ask your mentor to check the PDF attachment.");
    }
-@@ -3365,6 +3377,142 @@ const LIVE_QUIZ_ENABLED = false;
-     });
-   }
+@@ -3367,2 +3380,138 @@ const LIVE_QUIZ_ENABLED = false;
  
 +  async function openSolvedMaterialViewer(chapterId, role, docTitle, fallbackFileName = "") {
 +    let overlay = null;
@@ -334,26 +319,15 @@ index 253e2da..88f2448 100644
 +  }
 +
    function openSolvedChapterModal(preselectedChapterId = "", preselectedSubject = "") {
-     const modal = document.getElementById("solved-chapter-modal");
-     if (!modal || !state.student) return;
-@@ -3372,12 +3520,14 @@ const LIVE_QUIZ_ENABLED = false;
-     const assigned = Array.isArray(sq.assignedChapters) ? sq.assignedChapters : [];
- 
+@@ -3374,2 +3523,3 @@ const LIVE_QUIZ_ENABLED = false;
      const chapterSel = document.getElementById("sq-input-chapter");
 +    const matBanner = document.getElementById("sq-chapter-material-banner");
      const subjWrap = document.getElementById("sq-manual-subject-wrap");
-     const nameWrap = document.getElementById("sq-manual-name-wrap");
-     const subjSel = document.getElementById("sq-input-subject");
-     const nameInput = document.getElementById("sq-input-sheet-name");
-     const countInput = document.getElementById("sq-input-count");
+@@ -3380,2 +3530,3 @@ const LIVE_QUIZ_ENABLED = false;
      const dateInput = document.getElementById("sq-input-date");
 +    const proofLabel = document.getElementById("sq-proof-label-text");
      const proofInput = document.getElementById("sq-input-proof-file");
-     const proofExisting = document.getElementById("sq-proof-existing");
-     const notesInput = document.getElementById("sq-input-notes");
-@@ -3420,7 +3570,51 @@ const LIVE_QUIZ_ENABLED = false;
-         nameInput.value = chosen.chapterName;
-         countInput.value = chosen.questionsSolved > 0 ? chosen.questionsSolved : (chosen.targetQuestions > 0 ? chosen.targetQuestions : "");
+@@ -3422,3 +3573,47 @@ const LIVE_QUIZ_ENABLED = false;
          notesInput.value = chosen.notes || "";
 -        proofExisting.textContent = chosen.proofUrl ? "Existing practice sheet attached (upload new file to replace)." : "";
 +        const proofReq = Boolean(chosen.hasAnswerKey && chosen.requireProofForAnswer !== false && !chosen.proofUrl);
@@ -402,11 +376,7 @@ index 253e2da..88f2448 100644
 +          }
 +        }
        } else {
-         subjWrap.style.display = "";
-         nameWrap.style.display = "";
-@@ -3430,7 +3624,12 @@ const LIVE_QUIZ_ENABLED = false;
-         nameInput.value = "";
-         countInput.value = "";
+@@ -3432,3 +3627,8 @@ const LIVE_QUIZ_ENABLED = false;
          notesInput.value = "";
 +        if (proofLabel) proofLabel.textContent = "Practice Sheet Proof (PDF / Image — Optional)";
          proofExisting.textContent = "";
@@ -415,11 +385,7 @@ index 253e2da..88f2448 100644
 +          matBanner.innerHTML = "";
 +        }
        }
-     };
- 
-@@ -3464,6 +3663,22 @@ const LIVE_QUIZ_ENABLED = false;
-       return;
-     }
+@@ -3466,2 +3666,18 @@ const LIVE_QUIZ_ENABLED = false;
  
 +    const assignedNow = Array.isArray(state.solvedQuestions?.assignedChapters)
 +      ? state.solvedQuestions.assignedChapters
@@ -438,11 +404,7 @@ index 253e2da..88f2448 100644
 +    }
 +
      submitBtn.disabled = true;
-     const origHtml = submitBtn.innerHTML;
-     submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Submitting...';
-@@ -3494,10 +3709,21 @@ const LIVE_QUIZ_ENABLED = false;
-       if (!res || res.success === false) {
-         throw new Error((res && res.message) || "Submission failed.");
+@@ -3496,6 +3712,17 @@ const LIVE_QUIZ_ENABLED = false;
        }
 -      state.solvedQuestions = res.summary || (await api.getSolvedQuestions(state.student.studentId));
 +      const nextSummary = res.summary || (await api.getSolvedQuestions(state.student.studentId));
@@ -462,11 +424,7 @@ index 253e2da..88f2448 100644
 +        { tone: "success" }
 +      );
        if ((location.hash || "#dashboard").slice(1) === "solved") {
-         renderSolvedQuestions();
-       }
-@@ -3571,6 +3797,31 @@ const LIVE_QUIZ_ENABLED = false;
-             if (ch.targetQuestions > 0) metaParts.push(`Target: ${ch.targetQuestions} Qs`);
-             if (ch.dueDate) metaParts.push(`Due: ${dayShort(ch.dueDate)}`);
+@@ -3573,2 +3800,27 @@ const LIVE_QUIZ_ENABLED = false;
              if (ch.submitted && ch.submittedDate) metaParts.push(`Submitted: ${dayShort(ch.submittedDate)}`);
 +
 +            const materialChips = [];
@@ -494,11 +452,7 @@ index 253e2da..88f2448 100644
 +            }
 +
              return `
-               <div class="sq-chapter-card ${ch.submitted ? "is-done" : "is-pending"}" data-testid="student-chapter-${escapeHtml(ch.chapterId)}">
-                 <div>
-@@ -3582,11 +3833,21 @@ const LIVE_QUIZ_ENABLED = false;
-                   </div>
-                   <div class="sq-chapter-name">${escapeHtml(ch.chapterName)}</div>
+@@ -3584,2 +3836,12 @@ const LIVE_QUIZ_ENABLED = false;
                    <div class="sq-chapter-meta">${escapeHtml(metaParts.join(" · ") || "Assigned by Mentor")}</div>
 +                  ${
 +                    materialChips.length
@@ -511,17 +465,12 @@ index 253e2da..88f2448 100644
 +                      : ""
 +                  }
                  </div>
-                 <div class="sq-chapter-actions">
-                   ${
+@@ -3588,3 +3850,3 @@ const LIVE_QUIZ_ENABLED = false;
                      ch.proofUrl
 -                      ? `<a href="${escapeHtml(ch.proofUrl)}" target="_blank" rel="noopener noreferrer" class="btn-secondary sm" style="padding:6px 10px; font-size:12px;"><i class="fa-solid fa-file-lines"></i> Sheet</a>`
 +                      ? `<button type="button" class="btn-secondary sm" data-sq-view-proof="${escapeHtml(ch.proofUrl)}" style="padding:6px 10px; font-size:12px;"><i class="fa-solid fa-file-lines"></i> My Sheet</button>`
                        : `<span></span>`
-                   }
-                   <button type="button" class="${ch.submitted ? "btn-secondary" : "btn-primary"} sm" data-sq-submit-cid="${escapeHtml(ch.chapterId)}" style="padding:7px 14px; font-size:12.5px;">
-@@ -3604,26 +3865,76 @@ const LIVE_QUIZ_ENABLED = false;
-             openSolvedChapterModal(btn.dataset.sqSubmitCid, "");
-           });
+@@ -3606,2 +3868,47 @@ const LIVE_QUIZ_ENABLED = false;
          });
 +
 +        $$("[data-sq-open-qp]", chapGrid).forEach((btn) => {
@@ -569,7 +518,7 @@ index 253e2da..88f2448 100644
 +          });
 +        });
        }
-     }
+@@ -3609,19 +3916,24 @@ const LIVE_QUIZ_ENABLED = false;
  
 -    document.getElementById("sq-open-modal-btn")?.addEventListener("click", () => {
 -      openSolvedChapterModal(
@@ -610,20 +559,12 @@ index 253e2da..88f2448 100644
 +      };
 +    }
  
-     const histBody = document.getElementById("sq-history-tbody");
-     if (histBody) {
-@@ -3652,7 +3963,7 @@ const LIVE_QUIZ_ENABLED = false;
-               <td><b class="mono">${r.count} Qs</b></td>
-               <td>${
+@@ -3654,3 +3966,3 @@ const LIVE_QUIZ_ENABLED = false;
                  r.proofUrl
 -                  ? `<a href="${escapeHtml(r.proofUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="padding:4px 10px;font-size:12px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> View</a>`
 +                  ? `<button type="button" class="btn btn-secondary" data-sq-hist-proof="${escapeHtml(r.proofUrl)}" style="padding:4px 10px;font-size:12px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> View</button>`
                    : "—"
-               }</td>
-               <td><button type="button" class="btn btn-secondary" data-sq-del="${idx}" style="padding:4px 10px;font-size:12px;color:#B91C1C;">Delete</button></td>
-@@ -3661,6 +3972,12 @@ const LIVE_QUIZ_ENABLED = false;
-             .join("")
-         : `<tr><td colspan="6" class="muted" style="text-align:center; padding:18px;">No solved question submissions yet. Pick a chapter above to submit!</td></tr>`;
+@@ -3663,2 +3975,8 @@ const LIVE_QUIZ_ENABLED = false;
  
 +      $$("[data-sq-hist-proof]", histBody).forEach((btn) => {
 +        btn.addEventListener("click", () => {
@@ -632,44 +573,28 @@ index 253e2da..88f2448 100644
 +      });
 +
        $$("[data-sq-del]", histBody).forEach((btn) => {
-         btn.addEventListener("click", async () => {
-           const r = flatRows[Number(btn.dataset.sqDel)];
 diff --git a/index.html b/index.html
-index a548f52..3f8662e 100644
+index a548f52..a018f52 100644
 --- a/index.html
 +++ b/index.html
-@@ -23,8 +23,8 @@
- <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
- <meta name="theme-color" content="#1D4ED8">
+@@ -25,4 +25,4 @@
  
 -<link rel="stylesheet" href="style.css?v=2.9.2">
 -<link rel="stylesheet" href="midnight.css?v=2.9.2">
 +<link rel="stylesheet" href="style.css?v=2.9.3">
 +<link rel="stylesheet" href="midnight.css?v=2.9.3">
  
- <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
- </head>
-@@ -908,6 +908,8 @@
-       <select id="sq-input-chapter" data-testid="sq-input-chapter" style="width:100%; height:44px; border-radius:12px; padding:0 12px;"></select>
-     </div>
+@@ -910,2 +910,4 @@
  
 +    <div id="sq-chapter-material-banner" style="display:none; margin-bottom:14px; padding:10px 12px; border-radius:12px; border:1px solid #BFDBFE; background:#EFF6FF; font-size:12.5px;"></div>
 +
      <div class="field" id="sq-manual-subject-wrap">
-       <span class="field-label">Subject (DT &amp; GST Separate)</span>
-       <select id="sq-input-subject" data-testid="sq-input-subject" style="width:100%; height:44px; border-radius:12px; padding:0 12px;">
-@@ -948,7 +950,7 @@
-     </div>
- 
+@@ -950,3 +952,3 @@
      <div class="field">
 -      <span class="field-label">Practice Sheet Proof (PDF / Image — Optional)</span>
 +      <span class="field-label" id="sq-proof-label-text">Practice Sheet Proof (PDF / Image — Optional)</span>
        <input type="file" id="sq-input-proof-file" accept="image/*,application/pdf" style="width:100%; padding:8px;">
-       <div id="sq-proof-existing" class="muted" style="font-size:12px; margin-top:4px;"></div>
-     </div>
-@@ -1306,10 +1308,10 @@
- <!-- =================== SCRIPTS =================== -->
- <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+@@ -1308,6 +1310,6 @@
  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js"></script>
 -<script src="api.js?v=2.9.2"></script>
 -<script src="firebase-init.js?v=2.9.2"></script>
@@ -680,11 +605,7 @@ index a548f52..3f8662e 100644
 +<script src="learning-data.js?v=2.9.3"></script>
 +<script src="mentor-host.js?v=2.9.3"></script>
  <script>
-   // Provider origins are not exposed to browsers. This guard uses only the
-   // same-origin Cloudflare gateway if the resolver failed to load.
-@@ -1317,17 +1319,19 @@
-     window.MENTOR_API_URL = "/api/mentor";
-   }
+@@ -1319,13 +1321,15 @@
  </script>
 -<script src="live-bank-loader.js?v=2.9.2"></script>
 -<script src="mcq-cloud-sync.js?v=2.9.2"></script>
@@ -708,31 +629,24 @@ index a548f52..3f8662e 100644
 +<script src="app-extras.js?v=2.9.3"></script>
 +    <script src="smart-targets-web.js?v=2.9.3"></script>
 +    <script src="live-quiz-web.js?v=2.9.3"></script>
-+    <script src="pdf-annotator.js?v=2.9.3"></script>
-+  <script src="app.js?v=2.9.3"></script>
++    <script src="pdf-annotator.js?v=2.9.4"></script>
++  <script src="app.js?v=2.9.4"></script>
  <script>
- 
- if ("serviceWorker" in navigator) {
 diff --git a/mobile/src/components/LeaveAbsentCard.tsx b/mobile/src/components/LeaveAbsentCard.tsx
 index 5442ca3..0030a91 100644
 --- a/mobile/src/components/LeaveAbsentCard.tsx
 +++ b/mobile/src/components/LeaveAbsentCard.tsx
-@@ -1,5 +1,5 @@
+@@ -1,3 +1,3 @@
  import { Ionicons } from '@expo/vector-icons';
 -import React, { useCallback, useEffect, useMemo, useState } from 'react';
 +import React, { useCallback, useEffect, useState } from 'react';
  import {
-   ActivityIndicator,
-   Alert,
-@@ -40,12 +40,20 @@ const shortDate = (iso: string) => {
- 
- const addDays = (base: Date, days: number) => {
+@@ -42,3 +42,3 @@ const addDays = (base: Date, days: number) => {
    const next = new Date(base.getTime());
 -  next.setDate(next.getDate() + days);
 +  next.setUTCDate(next.getUTCDate() + days);
    return next;
- };
- 
+@@ -47,3 +47,11 @@ const addDays = (base: Date, days: number) => {
  const isoOf = (date: Date) =>
 -  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 +  `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`;
@@ -745,42 +659,26 @@ index 5442ca3..0030a91 100644
 +
 +const addUtcDays = addDays;
  
- const ABSENT_OPTIONS = [
-   { label: 'Today', offset: 0 },
-@@ -99,7 +107,7 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
-     void load();
-   }, [load]);
+@@ -101,3 +109,3 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
  
 -  const today = useMemo(() => new Date(), []);
 +  const today = istToday();
    const backfillDays = status?.limits?.backfillDays ?? 3;
-   const maxLeaveDays = status?.limits?.maxLeaveDays ?? 21;
-   const absentOptions = ABSENT_OPTIONS.filter((option) => option.offset <= backfillDays);
-@@ -110,8 +118,8 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
-   const upcomingLeave =
-     activeLeave || ownStatus?.leaves?.find((row) => row.from > (ownStatus?.today || '')) || null;
+@@ -112,4 +120,4 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
  
 -  const startIso = isoOf(addDays(today, leaveStart));
 -  const endIso = isoOf(addDays(today, leaveStart + Math.max(0, leaveDays - 1)));
 +  const startIso = isoOf(addUtcDays(today, leaveStart));
 +  const endIso = isoOf(addUtcDays(today, leaveStart + Math.max(0, leaveDays - 1)));
  
-   const close = () => {
-     setMode('none');
-@@ -123,7 +131,9 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
-     if (!studentId) return;
-     setSaving(true);
+@@ -125,3 +133,5 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
      setError('');
 -    const dateIso = isoOf(addDays(today, absentOffset));
 +    // Subtract `absentOffset` from fresh IST today so "Yesterday" / "2 days ago" / "3 days ago"
 +    // map to past calendar days (-1, -2, -3), never future days (+1, +2, +3).
 +    const dateIso = isoOf(addUtcDays(istToday(), -Math.abs(absentOffset)));
      try {
-       await api.markAbsent(studentId, { date: dateIso, reason: reason.trim() });
-       setNotice(`Absent marked for ${shortDate(dateIso)}. Saved — your mentor can see it.`);
-@@ -146,15 +156,18 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
-     if (!studentId) return;
-     setSaving(true);
+@@ -148,5 +158,8 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
      setError('');
 +    const baseToday = istToday();
 +    const freshStartIso = isoOf(addUtcDays(baseToday, leaveStart));
@@ -791,22 +689,16 @@ index 5442ca3..0030a91 100644
 +      await api.requestLeave(studentId, { from: freshStartIso, to: freshEndIso, reason: reason.trim() });
 +      setNotice(`Leave saved: ${shortDate(freshStartIso)} – ${shortDate(freshEndIso)}. Your mentor can see it.`);
        close();
-       await load();
-       onChanged?.();
-       Alert.alert(
+@@ -156,3 +169,3 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
          'Leave saved',
 -        `Leave saved: ${shortDate(startIso)} to ${shortDate(endIso)}.\nYour mentor sees these days as "Leave" in the dashboard.`,
 +        `Leave saved: ${shortDate(freshStartIso)} to ${shortDate(freshEndIso)}.\nYour mentor sees these days as "Leave" in the dashboard.`,
        );
-     } catch (err) {
-       setError((err as Error)?.message || 'Could not save. Please try again.');
 diff --git a/mobile/src/components/SmartTargetsPanel.tsx b/mobile/src/components/SmartTargetsPanel.tsx
 index 02200b4..71b0a18 100644
 --- a/mobile/src/components/SmartTargetsPanel.tsx
 +++ b/mobile/src/components/SmartTargetsPanel.tsx
-@@ -115,13 +115,13 @@ function PlanProgress({ progress: p, busy, run, study }: { progress: SmartProgre
-     await run('extension', { planId: p.planId, days: n, reason: reason.trim(), requestId: retry.current.id });
-   };
+@@ -117,9 +117,9 @@ function PlanProgress({ progress: p, busy, run, study }: { progress: SmartProgre
  
 -  const current = p.days.find(d => d.day === p.currentDay);
 +  const current = !p.complete ? p.days.find(d => d.day === p.currentDay) : undefined;
@@ -819,11 +711,7 @@ index 02200b4..71b0a18 100644
 -    if (d.done || d.day === p.currentDay) setViewed(d.day);
 +    if (d.done || (!p.complete && d.day === p.currentDay)) setViewed(d.day);
      else setGateDay(d.day);
-   };
- 
-@@ -144,17 +144,17 @@ function PlanProgress({ progress: p, busy, run, study }: { progress: SmartProgre
-     )}
-     {p.complete && (
+@@ -146,9 +146,9 @@ function PlanProgress({ progress: p, busy, run, study }: { progress: SmartProgre
        <Nudge tone="teal" icon="trophy" title="Plan complete"
 -        text={`You worked ${p.completedDays} days in total. Early finish or backup — both are a win.`} />
 +        text={`You worked ${p.completedDays} days in total. Tap any day chip below to review your completed targets.`} />
@@ -836,16 +724,12 @@ index 02200b4..71b0a18 100644
 -          <DayChip key={d.day} d={d} isCurrent={d.day === p.currentDay} isViewed={viewed === d.day && viewingPast} onPress={() => onChipPress(d)} />
 +          <DayChip key={d.day} d={d} isCurrent={!p.complete && d.day === p.currentDay} isViewed={selected?.day === d.day} onPress={() => onChipPress(d)} />
          ))}
-       </ScrollView>
+@@ -156,3 +156,3 @@ function PlanProgress({ progress: p, busy, run, study }: { progress: SmartProgre
  
 -      {gateDay != null && (
 +      {gateDay != null && !p.complete && (
          <Nudge icon="lock-closed" title={`Day ${gateDay} is locked`}
-           text={`Finish Day ${p.currentDay} first — Day ${gateDay} unlocks only after that.`} />
-       )}
-@@ -169,12 +169,31 @@ function PlanProgress({ progress: p, busy, run, study }: { progress: SmartProgre
-             text={isBackupDay(selected) ? 'A backup day was used — that is why the date shifted.' : `Completed ${selected.completedOn ? selected.completedOn.slice(0, 10) : ''}`} />
-         )}
+@@ -171,8 +171,27 @@ function PlanProgress({ progress: p, busy, run, study }: { progress: SmartProgre
          {selected.tasks.map(t => (
 -          <TaskRow key={t.id} task={t} actions={!t.done && !viewingPast && selected.day === p.currentDay ? <>
 +          <TaskRow key={t.id} task={t} actions={!t.done && !viewingPast && !p.complete && selected.day === p.currentDay ? <>
@@ -876,15 +760,11 @@ index 02200b4..71b0a18 100644
 +        )}
 +        {viewingPast && <Text style={styles.readOnlyNote}>Completed targets stay saved here for review.</Text>}
        </>}
-     </>}
- 
 diff --git a/mobile/src/navigation/AppNavigator.tsx b/mobile/src/navigation/AppNavigator.tsx
 index 4cef6ad..8277b88 100644
 --- a/mobile/src/navigation/AppNavigator.tsx
 +++ b/mobile/src/navigation/AppNavigator.tsx
-@@ -38,6 +38,11 @@ import { TestResultScreen } from '../screens/TestResultScreen';
- import { TestsScreen } from '../screens/TestsScreen';
- import { TrackerScreen } from '../screens/TrackerScreen';
+@@ -40,2 +40,7 @@ import { TrackerScreen } from '../screens/TrackerScreen';
  import { WeeklyReportScreen } from '../screens/WeeklyReportScreen';
 +import { LiveQuizLobbyScreen } from '../screens/livequiz/LiveQuizLobbyScreen';
 +import { LiveQuizPlayerScreen } from '../screens/livequiz/LiveQuizPlayerScreen';
@@ -892,26 +772,18 @@ index 4cef6ad..8277b88 100644
 +import { LiveQuizReviewScreen } from '../screens/livequiz/LiveQuizReviewScreen';
 +import '../services/liveQuiz';
  import { notificationLink } from '../services/pushNotifications';
- import { colors, radius } from '../theme';
- import type { MainTabParamList, RootStackParamList } from './types';
-@@ -240,6 +245,10 @@ export const AppNavigator = () => {
-             <RootStack.Screen name="Messages" component={MessagesScreen} options={{ title: 'Mentor Messages' }} />
-             <RootStack.Screen name="Reminders" component={RemindersScreen} options={{ title: 'Reminders' }} />
+@@ -242,2 +247,6 @@ export const AppNavigator = () => {
              <RootStack.Screen name="ChangePassword" component={ChangePasswordScreen} options={{ title: 'Change password' }} />
 +            <RootStack.Screen name="LiveQuizLobby" component={LiveQuizLobbyScreen} options={{ headerShown: false }} />
 +            <RootStack.Screen name="LiveQuizPlayer" component={LiveQuizPlayerScreen} options={{ headerShown: false }} />
 +            <RootStack.Screen name="LiveQuizResult" component={LiveQuizResultScreen} options={{ headerShown: false }} />
 +            <RootStack.Screen name="LiveQuizReview" component={LiveQuizReviewScreen} options={{ headerShown: false }} />
            </>
-         ) : (
-           <>
 diff --git a/mobile/src/navigation/types.ts b/mobile/src/navigation/types.ts
 index bf76f27..e1ea29c 100644
 --- a/mobile/src/navigation/types.ts
 +++ b/mobile/src/navigation/types.ts
-@@ -50,8 +50,13 @@ export type RootStackParamList = {
-     windowStart: string;
-     windowEnd: string;
+@@ -52,4 +52,9 @@ export type RootStackParamList = {
      durationMinutes: number;
 +    lobbyMinutes?: number;
 +    lobbyOpenEpoch?: number;
@@ -921,15 +793,11 @@ index bf76f27..e1ea29c 100644
      joiningCount?: number;
 +    attempted?: boolean;
      /** Server clock at list time, used to correct device skew. */
-     serverNow?: number;
-   };
 diff --git a/mobile/src/screens/DailyTargetScreen.tsx b/mobile/src/screens/DailyTargetScreen.tsx
 index 469df52..45c1d1b 100644
 --- a/mobile/src/screens/DailyTargetScreen.tsx
 +++ b/mobile/src/screens/DailyTargetScreen.tsx
-@@ -78,39 +78,35 @@ export const DailyTargetScreen = () => {
-     setPlanLoading(true);
-     (async () => {
+@@ -80,35 +80,31 @@ export const DailyTargetScreen = () => {
        if (student) {
 -        const remote = await fetchDailyTarget(student.studentId);
 -        if (remote) {
@@ -991,23 +859,15 @@ index 469df52..45c1d1b 100644
 +          setPlanDays([]);
 +          setPlanLoading(false);
            return;
-         }
-         setPlanDays([]);
 diff --git a/mobile/src/screens/DashboardScreen.tsx b/mobile/src/screens/DashboardScreen.tsx
 index bb7f7e4..9c60693 100644
 --- a/mobile/src/screens/DashboardScreen.tsx
 +++ b/mobile/src/screens/DashboardScreen.tsx
-@@ -23,6 +23,7 @@ import { useDailyMcq } from '../context/DailyMcqContext';
- import { useData } from '../context/DataContext';
- import { AppNotification, NotificationType, useNotifications } from '../context/NotificationsContext';
+@@ -25,2 +25,3 @@ import { AppNotification, NotificationType, useNotifications } from '../context/
  import { useWeatherTheme } from '../hooks/useWeatherTheme';
 +import { fetchStudentLiveQuizzes, type StudentLiveQuizListState } from '../services/liveQuiz';
  import { colors, radius, spacing } from '../theme';
- import { groupsForStudent } from '../utils/caGroups';
- 
-@@ -70,16 +71,28 @@ export const DashboardScreen = () => {
-   const { weather, theme, loading: weatherLoading, weatherError, refreshWeather, isLive } = useWeatherTheme();
-   const [feedbackVisible, setFeedbackVisible] = useState(true);
+@@ -72,2 +73,9 @@ export const DashboardScreen = () => {
    const [notificationsVisible, setNotificationsVisible] = useState(false);
 +  const isTestQuizAccount = (student?.studentId || '').trim().toUpperCase() === 'UMP0000';
 +  const [liveQuizState, setLiveQuizState] = useState<StudentLiveQuizListState>({
@@ -1017,15 +877,14 @@ index bb7f7e4..9c60693 100644
 +    quizzes: [],
 +  });
    const heroTarget = useRef<View | null>(null);
-   const feedback = data.feedback[0];
-   const stats = data.stats;
+@@ -76,4 +84,4 @@ export const DashboardScreen = () => {
  
 -  // Keep the home screen's daily numbers (hours, streak, last-7 chart) fresh
 -  // every time the tab is opened - silent, so no spinner flashes.
 +  // Keep the home screen's daily numbers (hours, streak, last-7 chart) and
 +  // gated Daily Live Quiz state fresh every time the tab is opened.
    useFocusEffect(
-     useCallback(() => {
+@@ -81,3 +89,8 @@ export const DashboardScreen = () => {
        refreshTracker(true).catch(() => undefined);
 -    }, [refreshTracker]),
 +      if (student?.studentId) {
@@ -1035,11 +894,7 @@ index bb7f7e4..9c60693 100644
 +      }
 +    }, [refreshTracker, student?.studentId]),
    );
- 
-   const maxBar = Math.max(...(stats.last7 || [1]), 1);
-@@ -91,7 +104,13 @@ export const DashboardScreen = () => {
-   };
- 
+@@ -93,3 +106,9 @@ export const DashboardScreen = () => {
    const refreshDashboard = async () => {
 -    await Promise.allSettled([refreshAll(), refreshWeather()]);
 +    await Promise.allSettled([
@@ -1050,11 +905,7 @@ index bb7f7e4..9c60693 100644
 +        : Promise.resolve(),
 +    ]);
    };
- 
-   const openNotification = async (item: AppNotification) => {
-@@ -225,19 +244,111 @@ export const DashboardScreen = () => {
-           <View style={[styles.dailyArrow, allMcqComplete && styles.dailyArrowDone]}><Ionicons name="arrow-forward" size={18} color={allMcqComplete ? colors.success : colors.primary} /></View>
-         </Pressable>
+@@ -227,15 +246,107 @@ export const DashboardScreen = () => {
  
 -        {/* Daily Live Quiz — announcement only (2026-11-26).
 -            The lobby/player/result UI is final but the test-taking backend is
@@ -1175,11 +1026,7 @@ index bb7f7e4..9c60693 100644
 +          </View>
 +        )}
  
-         <Pressable
-           onPress={() => navigation.navigate('SolvedQuestions')}
-@@ -255,12 +366,12 @@ export const DashboardScreen = () => {
-             <Text style={styles.dailyChallengeTitle}>Chapter Solved Questions</Text>
-             <View style={styles.dailyMetaRow}>
+@@ -257,8 +368,8 @@ export const DashboardScreen = () => {
                <View style={styles.dailyMeta}>
 -                <Ionicons name="layers-outline" size={12} color={colors.primary} />
 -                <Text style={styles.dailyMetaText}>8 subjects · DT &amp; GST separate</Text>
@@ -1192,15 +1039,11 @@ index bb7f7e4..9c60693 100644
 +                <Ionicons name="lock-open-outline" size={12} color={colors.teal} />
 +                <Text style={styles.dailyMetaText}>Submit proof to unlock Key</Text>
                </View>
-             </View>
-           </View>
 diff --git a/mobile/src/screens/SolvedQuestionsScreen.tsx b/mobile/src/screens/SolvedQuestionsScreen.tsx
 index b4cbf99..c7e8356 100644
 --- a/mobile/src/screens/SolvedQuestionsScreen.tsx
 +++ b/mobile/src/screens/SolvedQuestionsScreen.tsx
-@@ -24,7 +24,12 @@ import { PrivateProofViewer } from '../components/PrivateProofViewer';
- import { Card, Chip, EmptyState, ErrorBanner, FormInput, PrimaryButton } from '../components/ui';
- import { useAuth } from '../context/AuthContext';
+@@ -26,3 +26,8 @@ import { useAuth } from '../context/AuthContext';
  import type { RootStackParamList } from '../navigation/types';
 -import { isPrivateProofLink, loadPrivateProof, type PrivateProof } from '../services/privateProof';
 +import {
@@ -1210,11 +1053,7 @@ index b4cbf99..c7e8356 100644
 +  type PrivateProof,
 +} from '../services/privateProof';
  import { getSavedSession, getSessionGeneration } from '../storage/session';
- import { colors, radius, shadow, spacing } from '../theme';
- import type { SolvedAssignedChapter, SolvedQuestionsSummary } from '../types';
-@@ -250,6 +255,19 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
-       setSubmitError('Enter how many questions you solved (1 to 500).');
-       return;
+@@ -252,2 +257,15 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
      }
 +    const targetChap = assigned.find((c) => c.chapterId === selectedChapterId) || null;
 +    if (
@@ -1230,11 +1069,7 @@ index b4cbf99..c7e8356 100644
 +      return;
 +    }
      setSubmitError('');
-     setSubmitting(true);
-     try {
-@@ -296,10 +314,20 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
-       if (!res || res.success === false) {
-         throw new Error(res?.message || 'Could not submit solved questions.');
+@@ -298,6 +316,16 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
        }
 -      if (res.summary) setSummary(res.summary);
 +      const nextSummary = res.summary || null;
@@ -1253,11 +1088,7 @@ index b4cbf99..c7e8356 100644
 +          : `${parsedCount} solved questions recorded.`,
 +      );
      } catch (err) {
-       setSubmitError(err instanceof Error ? err.message : 'Could not submit solved questions.');
-     } finally {
-@@ -307,6 +335,18 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
-     }
-   };
+@@ -309,2 +337,14 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
  
 +  const viewChapterMaterial = async (chapterId: string, role: 'question' | 'answer') => {
 +    try {
@@ -1272,11 +1103,7 @@ index b4cbf99..c7e8356 100644
 +  };
 +
    const viewProof = async (value: string) => {
-     try {
-       if (isPrivateProofLink(value)) {
-@@ -461,6 +501,61 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
-                     .join(' · ') || 'Assigned by Mentor'}
-                 </Text>
+@@ -463,2 +503,57 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
  
 +                {(ch.hasQuestionPaper || ch.hasAnswerKey) ? (
 +                  <View style={styles.materialRow}>
@@ -1334,11 +1161,7 @@ index b4cbf99..c7e8356 100644
 +                ) : null}
 +
                  <View style={styles.chapterActions}>
-                   {ch.proofUrl ? (
-                     <Pressable style={styles.proofLink} onPress={() => void viewProof(ch.proofUrl!)}>
-@@ -570,6 +665,32 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
-                 <View style={styles.selectedChapterBox}>
-                   <Text style={styles.selectedChapterSubj}>{selectedMentorChapter.subject}</Text>
+@@ -572,2 +667,28 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
                    <Text style={styles.selectedChapterTitle}>{selectedMentorChapter.chapterName}</Text>
 +                  {(selectedMentorChapter.hasQuestionPaper || selectedMentorChapter.hasAnswerKey) ? (
 +                    <View style={styles.modalMaterialBar}>
@@ -1367,11 +1190,7 @@ index b4cbf99..c7e8356 100644
 +                    </View>
 +                  ) : null}
                  </View>
-               ) : (
-                 <>
-@@ -616,7 +737,13 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
-                 placeholder="Any doubt or tricky question numbers"
-               />
+@@ -618,3 +739,9 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
  
 -              <Text style={styles.fieldLabel}>Practice Sheet Photo / PDF (Optional)</Text>
 +              <Text style={styles.fieldLabel}>
@@ -1382,11 +1201,7 @@ index b4cbf99..c7e8356 100644
 +                  : 'Practice Sheet Photo / PDF (Optional)'}
 +              </Text>
                <Pressable style={styles.proofPicker} onPress={() => void chooseProof()}>
-                 <Ionicons name="attach" size={19} color={colors.primary} />
-                 <Text style={styles.proofPickerText} numberOfLines={1}>
-@@ -791,6 +918,76 @@ const styles = StyleSheet.create({
-   },
-   selectedChapterSubj: { fontSize: 11, fontWeight: '900', color: colors.primary },
+@@ -793,2 +920,72 @@ const styles = StyleSheet.create({
    selectedChapterTitle: { fontSize: 14.5, fontWeight: '800', color: colors.ink },
 +  modalMaterialBar: {
 +    flexDirection: 'row',
@@ -1459,20 +1274,16 @@ index b4cbf99..c7e8356 100644
 +  answerNotesLabel: { fontSize: 11, fontWeight: '900', color: '#065F46' },
 +  answerNotesBody: { fontSize: 12, lineHeight: 17, color: '#065F46', fontWeight: '600' },
    subjGrid: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: spacing.sm },
-   proofPicker: {
-     flexDirection: 'row',
 diff --git a/mobile/src/screens/livequiz/LiveQuizLobbyScreen.tsx b/mobile/src/screens/livequiz/LiveQuizLobbyScreen.tsx
 index 22debb1..02db21b 100644
 --- a/mobile/src/screens/livequiz/LiveQuizLobbyScreen.tsx
 +++ b/mobile/src/screens/livequiz/LiveQuizLobbyScreen.tsx
-@@ -1,24 +1,25 @@
+@@ -1,3 +1,3 @@
  /**
 - * LiveQuizLobbyScreen — 5 minute waiting room for a scheduled live quiz.
 + * LiveQuizLobbyScreen — Test-wise Live Quiz Hub & Configurable Waiting Room.
   *
-  * Styled with the EXISTING APK theme (src/theme.ts): light canvas, white cards
-  * with the shared shadow, navy ink and the blue primary. No new palette.
-  *
+@@ -7,7 +7,7 @@
   * Rules enforced here:
 - *   1. Join opens JOIN_LEAD_MS before window_start and closes at window_end.
 + *   1. Join opens `lobbyMinutes` (default 5m) before window_start and closes at window_end.
@@ -1483,10 +1294,7 @@ index 22debb1..02db21b 100644
 + *   3. Students waiting in the lobby auto-transition into Question 1 at 00:00.
 + *   4. Students can switch across Live / Upcoming / Completed quizzes test-wise.
   */
- import { Ionicons } from '@expo/vector-icons';
- import type { RouteProp } from '@react-navigation/native';
- import { useNavigation, useRoute } from '@react-navigation/native';
- import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
+@@ -18,5 +18,6 @@ import type { NativeStackNavigationProp } from '@react-navigation/native-stack';
  import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 -import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 +import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
@@ -1494,19 +1302,12 @@ index 22debb1..02db21b 100644
  import type { RootStackParamList } from '../../navigation/types';
 +import type { StudentLiveQuizSummary } from '../../services/liveQuiz';
  import { colors, radius, spacing } from '../../theme';
- 
- export const JOIN_LEAD_MS = 5 * 60 * 1000;
-@@ -28,53 +29,188 @@ type Phase = 'too-early' | 'joining' | 'starting' | 'closed';
- const pad = (n: number) => String(n).padStart(2, '0');
- 
+@@ -30,3 +31,3 @@ const pad = (n: number) => String(n).padStart(2, '0');
  export function formatCountdown(ms: number) {
 -  const t = Math.max(0, Math.floor(ms / 1000));
 +  const t = Math.max(0, Math.ceil(ms / 1000));
    const h = Math.floor(t / 3600);
-   const m = Math.floor((t % 3600) / 60);
-   const s = t % 60;
-   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
- }
+@@ -37,6 +38,6 @@ export function formatCountdown(ms: number) {
  
 -function phaseFor(now: number, start: number, end: number): Phase {
 +function phaseFor(now: number, start: number, end: number, lobbyOpen: number, lobbyMinutes: number): Phase {
@@ -1515,10 +1316,7 @@ index 22debb1..02db21b 100644
 -  if (now >= start - JOIN_LEAD_MS) return 'joining';
 +  if (lobbyMinutes > 0 && now >= lobbyOpen) return 'joining';
    return 'too-early';
- }
- 
- export const LiveQuizLobbyScreen = () => {
-   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
+@@ -47,9 +48,68 @@ export const LiveQuizLobbyScreen = () => {
    const route = useRoute<RouteProp<RootStackParamList, 'LiveQuizLobby'>>();
 -  const cfg = route.params;
 +  const initialCfg = route.params;
@@ -1592,8 +1390,7 @@ index 22debb1..02db21b 100644
 +    [selectedCfg.serverNow],
 +  );
    const skewRef = useRef(skew);
-   skewRef.current = skew;
- 
+@@ -58,3 +118,22 @@ export const LiveQuizLobbyScreen = () => {
    const [now, setNow] = useState(() => Date.now() + skew);
 -  const [phase, setPhase] = useState<Phase>(() => phaseFor(Date.now() + skew, start, end));
 +  const [phase, setPhase] = useState<Phase>(() =>
@@ -1617,8 +1414,7 @@ index 22debb1..02db21b 100644
 +    autoLaunchedRef.current = false;
 +  }, [selectedCfg.testId, selectedCfg.joiningCount, selectedCfg.attempted, start, end, lobbyOpen, lobbyMinutes]);
  
-   useEffect(() => {
-     const id = setInterval(() => {
+@@ -63,16 +142,73 @@ export const LiveQuizLobbyScreen = () => {
        const t = Date.now() + skewRef.current;
 +      const nextPh = phaseFor(t, start, end, lobbyOpen, lobbyMinutes);
        setNow(t);
@@ -1699,20 +1495,14 @@ index 22debb1..02db21b 100644
 +      ? Math.max(4, Math.min(100, ((lobbyLeadMs - msToStart) / lobbyLeadMs) * 100))
 +      : 0;
  
-   return (
-     <View style={styles.page}>
-@@ -85,86 +221,239 @@ export const LiveQuizLobbyScreen = () => {
-         <View style={{ flex: 1, minWidth: 0 }}>
-           <Text style={styles.title}>Daily Live Quiz</Text>
+@@ -87,3 +223,5 @@ export const LiveQuizLobbyScreen = () => {
            <Text style={styles.subtitle} numberOfLines={1}>
 -            {cfg.group || 'All Groups'} · {cfg.questionCount} questions
 +            {hasSelectedQuiz
 +              ? `${selectedCfg.group || 'All Groups'} · ${selectedCfg.questionCount} questions`
 +              : 'Test-Wise Live & Scheduled Quizzes'}
            </Text>
-         </View>
-       </View>
- 
+@@ -93,76 +231,227 @@ export const LiveQuizLobbyScreen = () => {
        <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
 -        {/* ---- hero ---- */}
 -        <Card style={styles.hero}>
@@ -2008,20 +1798,12 @@ index 22debb1..02db21b 100644
 +            })}
 +          </Card>
          )}
-       </ScrollView>
-     </View>
-@@ -191,7 +480,7 @@ const styles = StyleSheet.create({
- 
-   hero: { alignItems: 'center', paddingVertical: spacing.xxl, gap: 0 },
+@@ -193,3 +482,3 @@ const styles = StyleSheet.create({
    pill: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: colors.amberSoft, paddingHorizontal: spacing.md, paddingVertical: 5, borderRadius: radius.pill },
 -  pillLive: { backgroundColor: colors.primarySoft },
 +  pillLive: { backgroundColor: colors.primarySoft, borderRadius: radius.pill },
    pillDot: { width: 7, height: 7, borderRadius: 4, backgroundColor: colors.amber },
-   pillDotLive: { backgroundColor: colors.primary },
-   pillText: { color: '#8A5A00', fontSize: 10.5, fontWeight: '800', letterSpacing: 0.4 },
-@@ -201,6 +490,11 @@ const styles = StyleSheet.create({
-   countdown: { color: colors.primary, fontSize: 54, fontWeight: '900', letterSpacing: -2, marginTop: spacing.xl, fontVariant: ['tabular-nums'] },
-   countdownLabel: { color: colors.muted, fontSize: 10, fontWeight: '800', letterSpacing: 1.3, marginTop: 6 },
+@@ -203,2 +492,7 @@ const styles = StyleSheet.create({
  
 +  lobbyProgWrap: { alignSelf: 'stretch', paddingHorizontal: spacing.xl, marginTop: spacing.lg, alignItems: 'center' },
 +  lobbyProgTrack: { alignSelf: 'stretch', height: 6, borderRadius: radius.pill, backgroundColor: colors.border, overflow: 'hidden' },
@@ -2029,11 +1811,7 @@ index 22debb1..02db21b 100644
 +  lobbyProgText: { color: colors.inkSoft, fontSize: 11, fontWeight: '700', marginTop: 6, textAlign: 'center' },
 +
    joinCard: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, padding: spacing.md },
-   avatarRow: { flexDirection: 'row' },
-   avatar: { width: 30, height: 30, borderRadius: 15, backgroundColor: colors.primarySoft, borderWidth: 2, borderColor: colors.surface, alignItems: 'center', justifyContent: 'center', marginLeft: -9 },
-@@ -217,4 +511,14 @@ const styles = StyleSheet.create({
-   ctaOff: { backgroundColor: colors.primarySoft, borderWidth: 1, borderColor: '#CFDAFF' },
-   ctaOffText: { color: colors.primary, fontSize: 14, fontWeight: '800' },
+@@ -219,2 +513,12 @@ const styles = StyleSheet.create({
    hint: { color: colors.muted, fontSize: 11.5, textAlign: 'center', marginTop: spacing.sm },
 +
 +  quizListCard: { padding: spacing.md, gap: spacing.sm, marginTop: spacing.xs },
@@ -2050,9 +1828,7 @@ diff --git a/mobile/src/screens/livequiz/LiveQuizPlayerScreen.tsx b/mobile/src/s
 index 837ede8..54c9ee7 100644
 --- a/mobile/src/screens/livequiz/LiveQuizPlayerScreen.tsx
 +++ b/mobile/src/screens/livequiz/LiveQuizPlayerScreen.tsx
-@@ -2,15 +2,15 @@
-  * LiveQuizPlayerScreen — the live quiz, styled with the existing APK theme.
-  *
+@@ -4,11 +4,11 @@
   * Enforced rules:
 - *   1. The clock counts down from windowStart + durationMinutes, so the
 - *      staggered fetch never costs a student any answering time.
@@ -2073,11 +1849,7 @@ index 837ede8..54c9ee7 100644
 + *   4. In Full-Paper mode (`questionTimeSeconds === 0`), students can navigate
 + *      freely and submit anytime before the window closes.
   */
- import { Ionicons } from '@expo/vector-icons';
- import type { RouteProp } from '@react-navigation/native';
-@@ -22,18 +22,37 @@ import { Card, PrimaryButton } from '../../components/ui';
- import type { RootStackParamList } from '../../navigation/types';
- import { colors, radius, spacing } from '../../theme';
+@@ -24,14 +24,33 @@ import { colors, radius, spacing } from '../../theme';
  
 -export type LiveQuestion = { id: string; prompt: string; options: { id: string; text: string }[] };
 -export type LivePaper = { testId: string; windowStart: string; durationMinutes: number; questions: LiveQuestion[] };
@@ -2117,30 +1889,24 @@ index 837ede8..54c9ee7 100644
 -  const t = Math.max(0, Math.floor(ms / 1000));
 +  const t = Math.max(0, Math.ceil(ms / 1000));
    return `${pad(Math.floor(t / 60))}:${pad(t % 60)}`;
- };
- 
-@@ -47,27 +66,41 @@ export const LiveQuizPlayerScreen = () => {
-   const [index, setIndex] = useState(0);
-   const [answers, setAnswers] = useState<Record<string, string>>({});
+@@ -49,2 +68,3 @@ export const LiveQuizPlayerScreen = () => {
    const [msLeft, setMsLeft] = useState<number | null>(null);
 +  const [qMsLeft, setQMsLeft] = useState<number | null>(null);
    const [submitting, setSubmitting] = useState(false);
- 
-   const submittedRef = useRef(false);
+@@ -53,2 +73,6 @@ export const LiveQuizPlayerScreen = () => {
    const deadlineRef = useRef<number | null>(null);
 +  const qDeadlineRef = useRef<number | null>(null);
 +  const skewRef = useRef(0);
 +  const answersRef = useRef<Record<string, string>>({});
 +  answersRef.current = answers;
  
-   useEffect(() => {
+@@ -56,3 +80,4 @@ export const LiveQuizPlayerScreen = () => {
      let cancelled = false;
 -    const delay = staggerDelayMs(testId);
 +    // Fast 0–350ms jitter spreads 300 simultaneous taps smoothly without stalling the student.
 +    const delay = Math.floor(Math.random() * 350);
      const timer = setTimeout(async () => {
-       try {
-         const next = await (globalThis as any).UMP_LIVE_QUIZ_fetchPaper?.(testId);
+@@ -61,11 +86,19 @@ export const LiveQuizPlayerScreen = () => {
          if (cancelled) return;
 -        if (!next) throw new Error('Paper available nahi hai');
 +        if (!next) throw new Error('Paper is not available yet.');
@@ -2165,16 +1931,12 @@ index 837ede8..54c9ee7 100644
 +      clearTimeout(timer);
 +    };
    }, [testId]);
- 
-   const submit = useCallback(async (auto = false) => {
-@@ -75,29 +108,63 @@ export const LiveQuizPlayerScreen = () => {
-     submittedRef.current = true;
-     setSubmitting(true);
+@@ -77,3 +110,3 @@ export const LiveQuizPlayerScreen = () => {
      try {
 -      await (globalThis as any).UMP_LIVE_QUIZ_submit?.(testId, answers, auto);
 +      await (globalThis as any).UMP_LIVE_QUIZ_submit?.(testId, answersRef.current, auto);
      } finally {
-       navigation.replace('LiveQuizResult', { testId });
+@@ -81,13 +114,47 @@ export const LiveQuizPlayerScreen = () => {
      }
 -  }, [answers, navigation, testId]);
 +  }, [navigation, testId]);
@@ -2229,9 +1991,7 @@ index 837ede8..54c9ee7 100644
 -  }, [paper, submit]);
 +  }, [paper, index, submit]);
  
-   if (error) {
-     return (
-       <View style={[styles.page, styles.center]}>
+@@ -97,5 +164,5 @@ export const LiveQuizPlayerScreen = () => {
          <Ionicons name="cloud-offline-outline" size={42} color={colors.red} />
 -        <Text style={styles.errTitle}>Paper load nahi hua</Text>
 +        <Text style={styles.errTitle}>Could not load quiz paper</Text>
@@ -2239,22 +1999,14 @@ index 837ede8..54c9ee7 100644
 -        <PrimaryButton label="Wapas jao" onPress={() => navigation.goBack()} style={{ marginTop: spacing.lg, paddingHorizontal: spacing.xxl }} />
 +        <PrimaryButton label="Back to Lobby" onPress={() => navigation.goBack()} style={{ marginTop: spacing.lg, paddingHorizontal: spacing.xxl }} />
        </View>
-     );
-   }
-@@ -107,8 +174,8 @@ export const LiveQuizPlayerScreen = () => {
-     return (
-       <View style={[styles.page, styles.center]}>
+@@ -109,4 +176,4 @@ export const LiveQuizPlayerScreen = () => {
          <ActivityIndicator color={colors.primary} size="large" />
 -        <Text style={styles.errTitle}>Paper aa raha hai…</Text>
 -        <Text style={styles.errText}>Timer already chalu hai — yeh wait count nahi hoga.</Text>
 +        <Text style={styles.errTitle}>Loading Live Quiz paper…</Text>
 +        <Text style={styles.errText}>Preparing your ICAI MCQ questions.</Text>
        </View>
-     );
-   }
-@@ -118,23 +185,47 @@ export const LiveQuizPlayerScreen = () => {
-   const last = index === total - 1;
-   const warn = msLeft <= 5 * 60_000 && msLeft > 60_000;
+@@ -120,2 +187,9 @@ export const LiveQuizPlayerScreen = () => {
    const danger = msLeft <= 60_000;
 +  const qDanger = qMsLeft != null && qMsLeft <= 5_000;
 +  const qWarn = qMsLeft != null && qMsLeft <= 10_000 && !qDanger;
@@ -2264,10 +2016,7 @@ index 837ede8..54c9ee7 100644
 +      ? Math.max(0, Math.min(100, (qMsLeft / (perQuestionSec * 1000)) * 100))
 +      : 100;
  
-   const pick = (optionId: string) => {
-     if (submittedRef.current) return;
-     setAnswers((prev) => ({ ...prev, [q.id]: optionId }));
-   };
+@@ -126,2 +200,11 @@ export const LiveQuizPlayerScreen = () => {
  
 +  const clearCurrent = () => {
 +    if (submittedRef.current) return;
@@ -2279,10 +2028,7 @@ index 837ede8..54c9ee7 100644
 +  };
 +
    return (
-     <View style={styles.page}>
-       <View style={styles.top}>
-         <View style={[styles.chip, warn && styles.chipWarn, danger && styles.chipDanger]}>
-           <Ionicons name="time-outline" size={15} color={danger ? colors.red : warn ? colors.amber : colors.primary} />
+@@ -132,7 +215,15 @@ export const LiveQuizPlayerScreen = () => {
            <Text style={[styles.chipText, warn && { color: '#8A5A00' }, danger && { color: colors.red }]}>
 -            {formatClock(msLeft)}
 +            {hasPerQuestionTimer ? `Total ${formatClock(msLeft)}` : formatClock(msLeft)}
@@ -2300,11 +2046,7 @@ index 837ede8..54c9ee7 100644
 -          {index + 1}/{total} · <Text style={{ color: colors.primary, fontWeight: '900' }}>{answered}</Text> answered
 +          {index + 1}/{total} · <Text style={{ color: colors.primary, fontWeight: '900' }}>{answered}</Text> ans
          </Text>
-       </View>
- 
-@@ -143,13 +234,41 @@ export const LiveQuizPlayerScreen = () => {
-       </View>
- 
+@@ -145,4 +236,32 @@ export const LiveQuizPlayerScreen = () => {
        <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
 +        {Boolean(q.caseStudy && q.caseStudy.trim()) && (
 +          <Card style={styles.caseCard}>
@@ -2338,17 +2080,12 @@ index 837ede8..54c9ee7 100644
 +            <Text style={styles.marksLabel}>+{Number(q.marks || 1)} Mark{Number(q.marks || 1) > 1 ? 's' : ''}</Text>
 +          </View>
            <Text style={styles.qText}>{q.prompt}</Text>
- 
-           <View style={styles.opts}>
+@@ -151,3 +270,3 @@ export const LiveQuizPlayerScreen = () => {
              {q.options.map((o, i) => {
 -              const sel = answers[q.id] === o.id;
 +              const sel = pickedOptionId === o.id;
                return (
-                 <Pressable
-                   key={o.id}
-@@ -157,58 +276,126 @@ export const LiveQuizPlayerScreen = () => {
-                   style={({ pressed }) => [styles.opt, sel && styles.optSel, pressed && { opacity: 0.9 }]}
-                 >
+@@ -159,5 +278,6 @@ export const LiveQuizPlayerScreen = () => {
                    <View style={[styles.optBadge, sel && styles.optBadgeSel]}>
 -                    <Text style={[styles.optBadgeText, sel && { color: colors.surface }]}>{'ABCD'[i]}</Text>
 +                    <Text style={[styles.optBadgeText, sel && { color: colors.surface }]}>{'ABCD'[i] || o.id}</Text>
@@ -2356,8 +2093,7 @@ index 837ede8..54c9ee7 100644
                    <Text style={styles.optText}>{o.text}</Text>
 +                  {sel && <Ionicons name="checkmark-circle" size={18} color={colors.primary} />}
                  </Pressable>
-               );
-             })}
+@@ -166,2 +286,23 @@ export const LiveQuizPlayerScreen = () => {
            </View>
 +
 +          {hasPerQuestionTimer && pickedOptionId && (
@@ -2381,7 +2117,7 @@ index 837ede8..54c9ee7 100644
 +            </View>
 +          )}
          </Card>
- 
+@@ -169,13 +310,24 @@ export const LiveQuizPlayerScreen = () => {
          <View style={styles.dots}>
 -          {paper.questions.map((qq, i) => (
 -            <Pressable
@@ -2417,8 +2153,7 @@ index 837ede8..54c9ee7 100644
 +            );
 +          })}
          </View>
-         <View style={{ height: spacing.sm }} />
-       </ScrollView>
+@@ -184,29 +336,64 @@ export const LiveQuizPlayerScreen = () => {
  
 -      <View style={styles.navRow}>
 -        <Pressable
@@ -2509,11 +2244,7 @@ index 837ede8..54c9ee7 100644
 +          )}
 +        </>
        )}
-     </View>
-   );
-@@ -220,40 +407,63 @@ const styles = StyleSheet.create({
-   errTitle: { color: colors.ink, fontSize: 17, fontWeight: '800', marginTop: spacing.sm },
-   errText: { color: colors.muted, fontSize: 12.5, textAlign: 'center', lineHeight: 19 },
+@@ -222,7 +409,7 @@ const styles = StyleSheet.create({
  
 -  top: { flexDirection: 'row', alignItems: 'center', paddingHorizontal: spacing.lg, paddingTop: spacing.lg, gap: spacing.md },
 -  chip: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: colors.primarySoft, borderWidth: 1, borderColor: '#CFDAFF', paddingHorizontal: spacing.md, paddingVertical: 7, borderRadius: radius.pill },
@@ -2524,10 +2255,7 @@ index 837ede8..54c9ee7 100644
 -  chipText: { color: colors.primary, fontSize: 14, fontWeight: '900', fontVariant: ['tabular-nums'] },
 +  chipText: { color: colors.primary, fontSize: 13.5, fontWeight: '900', fontVariant: ['tabular-nums'] },
    progText: { color: colors.muted, fontSize: 11.5, fontWeight: '700', marginLeft: 'auto' },
- 
-   progTrack: { height: 6, borderRadius: 999, backgroundColor: '#E3EAF4', marginHorizontal: spacing.lg, marginTop: spacing.md, overflow: 'hidden' },
-   progFill: { height: 6, borderRadius: 999, backgroundColor: colors.primary },
- 
+@@ -233,4 +420,13 @@ const styles = StyleSheet.create({
    content: { paddingHorizontal: spacing.lg, paddingTop: spacing.md, gap: spacing.md },
 +  caseCard: { padding: spacing.md, backgroundColor: colors.primarySoft, borderColor: '#CFDAFF', borderWidth: 1 },
 +  caseHeaderRow: { flexDirection: 'row', alignItems: 'center', gap: 6, marginBottom: 6 },
@@ -2542,8 +2270,7 @@ index 837ede8..54c9ee7 100644
 +  kicker: { color: colors.inkSoft, fontSize: 11, fontWeight: '900', letterSpacing: 1 },
 +  marksLabel: { color: colors.primaryDark, fontSize: 11, fontWeight: '800' },
    qText: { color: colors.ink, fontSize: 14.5, fontWeight: '700', lineHeight: 22 },
-   opts: { gap: spacing.sm, marginTop: spacing.lg },
-   opt: { flexDirection: 'row', gap: spacing.md, alignItems: 'center', backgroundColor: colors.surface, borderRadius: radius.md, borderWidth: 1.5, borderColor: colors.border, padding: spacing.md },
+@@ -239,21 +435,35 @@ const styles = StyleSheet.create({
    optSel: { borderColor: colors.primary, backgroundColor: colors.primarySoft },
 -  optBadge: { width: 26, height: 26, borderRadius: 8, backgroundColor: colors.canvas, alignItems: 'center', justifyContent: 'center' },
 +  optBadge: { width: 28, height: 28, borderRadius: 9, backgroundColor: colors.canvas, alignItems: 'center', justifyContent: 'center' },
@@ -2597,9 +2324,7 @@ diff --git a/mobile/src/screens/livequiz/LiveQuizResultScreen.tsx b/mobile/src/s
 index d5e2de4..07d75a6 100644
 --- a/mobile/src/screens/livequiz/LiveQuizResultScreen.tsx
 +++ b/mobile/src/screens/livequiz/LiveQuizResultScreen.tsx
-@@ -5,9 +5,8 @@
-  * for positive results, amber for the pending tone. Styled to sit beside
-  * LeaderboardScreen and TestsScreen without looking like a different app.
+@@ -7,5 +7,4 @@
   *
 - * The student's own row is always rendered, even when it falls below the fold,
 - * and ties break on answer time ascending so two 30/30 students rank
@@ -2607,11 +2332,7 @@ index d5e2de4..07d75a6 100644
 + * The student's own row is always rendered, even when fewer than 3 participants
 + * have attempted, and ties break on answer time ascending.
   */
- import { Ionicons } from '@expo/vector-icons';
- import type { RouteProp } from '@react-navigation/native';
-@@ -20,15 +19,34 @@ import type { RootStackParamList } from '../../navigation/types';
- import { colors, radius, spacing } from '../../theme';
- 
+@@ -22,11 +21,30 @@ import { colors, radius, spacing } from '../../theme';
  export type LiveLeaderboardRow = {
 -  studentId: string; name: string; score: number; total: number; timeSeconds: number; isMe?: boolean;
 +  studentId: string;
@@ -2647,11 +2368,7 @@ index d5e2de4..07d75a6 100644
 +  return `${pad(Math.floor(t / 60))}:${pad(t % 60)}`;
 +};
  
- export const LiveQuizResultScreen = () => {
-   const navigation = useNavigation<NativeStackNavigationProp<RootStackParamList>>();
-@@ -37,6 +55,13 @@ export const LiveQuizResultScreen = () => {
- 
-   const [data, setData] = useState<LiveQuizResult | null>(null);
+@@ -39,2 +57,9 @@ export const LiveQuizResultScreen = () => {
    const [error, setError] = useState<string | null>(null);
 +  const [skew, setSkew] = useState(0);
 +  const [now, setNow] = useState(Date.now());
@@ -2661,11 +2378,7 @@ index d5e2de4..07d75a6 100644
 +    return () => clearInterval(id);
 +  }, [skew]);
  
-   useEffect(() => {
-     let cancelled = false;
-@@ -44,13 +69,18 @@ export const LiveQuizResultScreen = () => {
-       try {
-         const res = await (globalThis as any).UMP_LIVE_QUIZ_fetchResult?.(testId);
+@@ -46,9 +71,14 @@ export const LiveQuizResultScreen = () => {
          if (cancelled) return;
 -        if (!res) throw new Error('Result available nahi hai');
 +        if (!res) throw new Error('Leaderboard result is not available yet.');
@@ -2683,18 +2396,12 @@ index d5e2de4..07d75a6 100644
 +      cancelled = true;
 +    };
    }, [testId]);
- 
-   if (error) {
-@@ -65,29 +95,36 @@ export const LiveQuizResultScreen = () => {
-     return (
-       <View style={[styles.page, styles.center]}>
+@@ -67,3 +97,3 @@ export const LiveQuizResultScreen = () => {
          <ActivityIndicator color={colors.primary} size="large" />
 -        <Text style={styles.errText}>Leaderboard ban raha hai…</Text>
 +        <Text style={styles.errText}>Loading Live Leaderboard…</Text>
        </View>
-     );
-   }
- 
+@@ -73,6 +103,10 @@ export const LiveQuizResultScreen = () => {
    const top3 = data.rows.slice(0, 3);
 -  const rest = data.rows.slice(3);
 -  const pct = data.total ? Math.round((data.score / data.total) * 100) : 0;
@@ -2708,8 +2415,7 @@ index d5e2de4..07d75a6 100644
 +  const unlockAt = Number(data.solutionUnlockAt || 0);
 +  const solutionsUnlocked = !unlockAt || now >= unlockAt;
  
-   return (
-     <View style={styles.page}>
+@@ -81,4 +115,7 @@ export const LiveQuizResultScreen = () => {
        <View style={styles.header}>
 +        <Pressable onPress={() => navigation.goBack()} style={styles.back} hitSlop={10}>
 +          <Ionicons name="chevron-back" size={20} color={colors.inkSoft} />
@@ -2718,28 +2424,17 @@ index d5e2de4..07d75a6 100644
 -          <Text style={styles.title}>Leaderboard</Text>
 +          <Text style={styles.title}>Live Leaderboard</Text>
            <Text style={styles.subtitle} numberOfLines={1}>
-             {data.title}{data.group ? ` · ${data.group}` : ''}
-           </Text>
-         </View>
-         <View style={styles.finalPill}>
+@@ -89,3 +126,3 @@ export const LiveQuizResultScreen = () => {
            <View style={styles.finalDot} />
 -          <Text style={styles.finalText}>FINAL</Text>
 +          <Text style={styles.finalText}>RANKED</Text>
          </View>
-       </View>
- 
-@@ -110,7 +147,7 @@ export const LiveQuizResultScreen = () => {
-         )}
- 
+@@ -112,3 +149,3 @@ export const LiveQuizResultScreen = () => {
          <Card style={styles.summary}>
 -          <Text style={styles.sumLabel}>TUMHARA SCORE</Text>
 +          <Text style={styles.sumLabel}>YOUR SCORE</Text>
            <Text style={styles.sumBig}>{data.score}<Text style={styles.sumTotal}>/{data.total}</Text></Text>
-           <View style={styles.sumGrid}>
-             <View style={styles.sumCell}>
-@@ -126,16 +163,18 @@ export const LiveQuizResultScreen = () => {
-               <Text style={styles.sumKey}>TIME</Text>
-             </View>
+@@ -128,12 +165,14 @@ export const LiveQuizResultScreen = () => {
            </View>
 -          <Text style={styles.sumNote}>{data.participants} students mein se</Text>
 +          <Text style={styles.sumNote}>
@@ -2759,11 +2454,7 @@ index d5e2de4..07d75a6 100644
 +              <Text style={styles.name} numberOfLines={1}>{r.name}{r.isMe ? ' (You)' : ''}</Text>
 +              <Text style={styles.rowMeta}>{r.score}/{r.total} marks · {mmss(r.timeSeconds)}</Text>
              </View>
-             <Text style={[styles.rowScore, r.isMe && { color: colors.primary }]}>{r.score}</Text>
-           </Card>
-@@ -148,7 +187,12 @@ export const LiveQuizResultScreen = () => {
-           <Text style={styles.ghostText}>Tests</Text>
-         </Pressable>
+@@ -150,3 +189,8 @@ export const LiveQuizResultScreen = () => {
          <Pressable style={styles.cta} onPress={() => navigation.navigate('LiveQuizReview', { testId })}>
 -          <Text style={styles.ctaText}>Solutions dekho</Text>
 +          <Ionicons name="book-outline" size={17} color={colors.surface} />
@@ -2773,11 +2464,7 @@ index d5e2de4..07d75a6 100644
 +              : `Solutions (${fmtCountdown(unlockAt - now)})`}
 +          </Text>
          </Pressable>
-       </View>
-     </View>
-@@ -160,8 +204,9 @@ const styles = StyleSheet.create({
-   center: { alignItems: 'center', justifyContent: 'center', gap: spacing.sm, paddingHorizontal: spacing.xxl },
-   errText: { color: colors.muted, fontSize: 12.5, textAlign: 'center' },
+@@ -162,4 +206,5 @@ const styles = StyleSheet.create({
  
 -  header: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, paddingHorizontal: spacing.xl, paddingTop: spacing.xl, paddingBottom: spacing.sm },
 -  title: { color: colors.ink, fontSize: 26, fontWeight: '900' },
@@ -2785,32 +2472,21 @@ index d5e2de4..07d75a6 100644
 +  back: { width: 38, height: 38, borderRadius: radius.md, backgroundColor: colors.surface, borderWidth: 1, borderColor: colors.border, alignItems: 'center', justifyContent: 'center' },
 +  title: { color: colors.ink, fontSize: 22, fontWeight: '900' },
    subtitle: { color: colors.muted, fontSize: 11, marginTop: 2 },
-   finalPill: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: colors.tealSoft, paddingHorizontal: spacing.md, paddingVertical: 5, borderRadius: radius.pill },
-   finalDot: { width: 6, height: 6, borderRadius: 3, backgroundColor: colors.teal },
-@@ -188,7 +233,7 @@ const styles = StyleSheet.create({
- 
-   row: { flexDirection: 'row', alignItems: 'center', gap: spacing.md, padding: spacing.md },
+@@ -190,3 +235,3 @@ const styles = StyleSheet.create({
    rowMe: { borderColor: colors.primary, backgroundColor: colors.primarySoft },
 -  rank: { width: 22, textAlign: 'center', color: colors.muted, fontSize: 12, fontWeight: '900' },
 +  rank: { width: 28, textAlign: 'center', color: colors.muted, fontSize: 12, fontWeight: '900' },
    name: { color: colors.ink, fontSize: 13, fontWeight: '800' },
-   rowMeta: { color: colors.muted, fontSize: 10.5, marginTop: 2 },
-   rowScore: { color: colors.ink, fontSize: 14, fontWeight: '900', fontVariant: ['tabular-nums'] },
-@@ -196,6 +241,6 @@ const styles = StyleSheet.create({
-   footer: { flexDirection: 'row', gap: spacing.sm, paddingHorizontal: spacing.lg, paddingBottom: spacing.xxl, paddingTop: spacing.sm },
-   ghost: { paddingHorizontal: spacing.lg, backgroundColor: colors.primarySoft, borderWidth: 1, borderColor: '#CFDAFF', borderRadius: radius.md, alignItems: 'center', justifyContent: 'center' },
+@@ -198,3 +243,3 @@ const styles = StyleSheet.create({
    ghostText: { color: colors.primary, fontSize: 14, fontWeight: '800' },
 -  cta: { flex: 1, minHeight: 52, backgroundColor: colors.primary, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center' },
 +  cta: { flex: 1, flexDirection: 'row', gap: 8, minHeight: 52, backgroundColor: colors.primary, borderRadius: radius.md, alignItems: 'center', justifyContent: 'center' },
    ctaText: { color: colors.surface, fontSize: 15, fontWeight: '800' },
- });
 diff --git a/mobile/src/screens/livequiz/LiveQuizReviewScreen.tsx b/mobile/src/screens/livequiz/LiveQuizReviewScreen.tsx
 index 931ad87..d896b3c 100644
 --- a/mobile/src/screens/livequiz/LiveQuizReviewScreen.tsx
 +++ b/mobile/src/screens/livequiz/LiveQuizReviewScreen.tsx
-@@ -1,20 +1,12 @@
- /**
-  * LiveQuizReviewScreen — question-wise solutions after a live quiz.
+@@ -3,16 +3,8 @@
   *
 - * WHY THERE ARE TWO STATES
 - * A live quiz runs inside a fixed window (e.g. 20:00–20:40). A fast student can
@@ -2833,11 +2509,7 @@ index 931ad87..d896b3c 100644
 + *     question immediately, then auto-fetches full answer key & explanations the
 + *     second `solutionUnlockAt` passes.
   */
- import { Ionicons } from '@expo/vector-icons';
- import type { RouteProp } from '@react-navigation/native';
-@@ -30,9 +22,11 @@ export type ReviewOption = { id: string; text: string };
- export type ReviewQuestion = {
-   id: string;
+@@ -32,5 +24,7 @@ export type ReviewQuestion = {
    prompt: string;
 +  caseTitle?: string | null;
 +  caseStudy?: string | null;
@@ -2846,16 +2518,12 @@ index 931ad87..d896b3c 100644
 -  /** Absent until the backend unlocks solutions. */
 +  isCorrect?: boolean | null;
    correctOptionId?: string | null;
-   explanation?: string | null;
- };
-@@ -44,19 +38,22 @@ export type LiveQuizReview = {
-   total: number;
-   /** Epoch ms. Solutions stay locked until this passes. */
+@@ -46,2 +40,4 @@ export type LiveQuizReview = {
    solutionUnlockAt: number;
 +  serverNow?: number;
 +  unlocked?: boolean;
    questions: ReviewQuestion[];
- };
+@@ -49,5 +45,6 @@ export type LiveQuizReview = {
  
 -/** A question is "answered correctly" only when the key is available. */
 +/** Right/wrong is shown immediately via `isCorrect`; full answer key waits for `unlocked`. */
@@ -2863,8 +2531,7 @@ index 931ad87..d896b3c 100644
    if (!q.chosenOptionId) return 'skipped';
 +  if (typeof q.isCorrect === 'boolean') return q.isCorrect ? 'correct' : 'wrong';
    if (!unlocked || !q.correctOptionId) return 'unknown';
-   return q.chosenOptionId === q.correctOptionId ? 'correct' : 'wrong';
- }
+@@ -56,5 +53,5 @@ function statusOf(q: ReviewQuestion, unlocked: boolean): 'correct' | 'wrong' | '
  
 -const pad = (n: number) => String(n).padStart(2, '0');
 +const pad = (n: number) => String(Math.max(0, Math.floor(n))).padStart(2, '0');
@@ -2872,16 +2539,11 @@ index 931ad87..d896b3c 100644
 -  const t = Math.max(0, Math.floor(ms / 1000));
 +  const t = Math.max(0, Math.ceil(ms / 1000));
    const h = Math.floor(t / 3600);
-   const m = Math.floor((t % 3600) / 60);
-   const s = t % 60;
-@@ -70,13 +67,14 @@ export const LiveQuizReviewScreen = () => {
- 
-   const [data, setData] = useState<LiveQuizReview | null>(null);
+@@ -72,2 +69,3 @@ export const LiveQuizReviewScreen = () => {
    const [error, setError] = useState<string | null>(null);
 +  const [skew, setSkew] = useState(0);
    const [now, setNow] = useState(Date.now());
-   const [filter, setFilter] = useState<'all' | 'wrong' | 'skipped'>('all');
- 
+@@ -76,5 +74,5 @@ export const LiveQuizReviewScreen = () => {
    useEffect(() => {
 -    const id = setInterval(() => setNow(Date.now()), 1000);
 +    const id = setInterval(() => setNow(Date.now() + skew), 500);
@@ -2889,11 +2551,7 @@ index 931ad87..d896b3c 100644
 -  }, []);
 +  }, [skew]);
  
-   useEffect(() => {
-     let cancelled = false;
-@@ -84,21 +82,46 @@ export const LiveQuizReviewScreen = () => {
-       try {
-         const res = await (globalThis as any).UMP_LIVE_QUIZ_fetchReview?.(testId);
+@@ -86,17 +84,42 @@ export const LiveQuizReviewScreen = () => {
          if (cancelled) return;
 -        if (!res) throw new Error('Review available nahi hai');
 +        if (!res) throw new Error('Solutions are not available yet.');
@@ -2941,31 +2599,19 @@ index 931ad87..d896b3c 100644
 +    let wrong = 0;
 +    let skipped = 0;
      data.questions.forEach((q) => {
-       const st = statusOf(q, unlocked);
-       if (st === 'correct') correct++;
-@@ -126,7 +149,7 @@ export const LiveQuizReviewScreen = () => {
-     return (
-       <View style={[styles.page, styles.center]}>
+@@ -128,3 +151,3 @@ export const LiveQuizReviewScreen = () => {
          <ActivityIndicator color={colors.primary} size="large" />
 -        <Text style={styles.errText}>Solutions load ho rahe hain…</Text>
 +        <Text style={styles.errText}>Loading Solutions & Explanations…</Text>
        </View>
-     );
-   }
-@@ -155,8 +178,8 @@ export const LiveQuizReviewScreen = () => {
-               <Text style={styles.scoreKey}>CORRECT</Text>
-             </View>
+@@ -157,4 +180,4 @@ export const LiveQuizReviewScreen = () => {
              <View style={styles.scoreCell}>
 -              <Text style={[styles.scoreVal, { color: colors.red }]}>{unlocked ? counts.wrong : '—'}</Text>
 -              <Text style={styles.scoreKey}>WRONG</Text>
 +              <Text style={[styles.scoreVal, { color: colors.red }]}>{counts.wrong}</Text>
 +              <Text style={styles.scoreKey}>INCORRECT</Text>
              </View>
-             <View style={styles.scoreCell}>
-               <Text style={[styles.scoreVal, { color: colors.muted }]}>{counts.skipped}</Text>
-@@ -171,33 +194,34 @@ export const LiveQuizReviewScreen = () => {
-             <Ionicons name="lock-closed" size={17} color="#8A5A00" />
-             <View style={{ flex: 1 }}>
+@@ -173,7 +196,6 @@ export const LiveQuizReviewScreen = () => {
                <Text style={styles.lockTitle}>
 -                Solutions {countdown(lockLeft)} baad khulenge
 +                Answer key unlocks in {countdown(lockLeft)}
@@ -2975,10 +2621,7 @@ index 931ad87..d896b3c 100644
 -                answers bhej diye jaate.
 +                Waiting for the active live round to finish so batchmates can complete fairly. Full explanations appear automatically at 00:00.
                </Text>
-             </View>
-           </View>
-         )}
- 
+@@ -184,18 +206,20 @@ export const LiveQuizReviewScreen = () => {
          {/* ---- filters ---- */}
 -        {unlocked && (
 -          <View style={styles.filters}>
@@ -3013,11 +2656,7 @@ index 931ad87..d896b3c 100644
 -        {visible.map((q, i) => {
 +        {visible.map((q) => {
            const st = statusOf(q, unlocked);
-           const idx = data.questions.indexOf(q) + 1;
-           return (
-@@ -206,16 +230,33 @@ export const LiveQuizReviewScreen = () => {
-                 <Text style={styles.qIndex}>Q{idx}</Text>
-                 <View style={[styles.statusPill, st === 'correct' ? styles.pillOk : st === 'wrong' ? styles.pillBad : styles.pillSkip]}>
+@@ -208,3 +232,11 @@ export const LiveQuizReviewScreen = () => {
                    <Ionicons
 -                    name={st === 'correct' ? 'checkmark-circle' : st === 'wrong' ? 'close-circle' : st === 'skipped' ? 'remove-circle-outline' : 'help-circle-outline'}
 +                    name={
@@ -3030,14 +2669,12 @@ index 931ad87..d896b3c 100644
 +                        : 'help-circle-outline'
 +                    }
                      size={13}
-                     color={st === 'correct' ? colors.success : st === 'wrong' ? colors.red : colors.muted}
-                   />
+@@ -213,3 +245,3 @@ export const LiveQuizReviewScreen = () => {
                    <Text style={[styles.statusText, st === 'correct' ? { color: colors.success } : st === 'wrong' ? { color: colors.red } : { color: colors.muted }]}>
 -                    {st === 'correct' ? 'Sahi' : st === 'wrong' ? 'Galat' : st === 'skipped' ? 'Chhoda' : 'Under review'}
 +                    {st === 'correct' ? 'Correct' : st === 'wrong' ? 'Incorrect' : st === 'skipped' ? 'Skipped' : 'Pending'}
                    </Text>
-                 </View>
-               </View>
+@@ -218,2 +250,11 @@ export const LiveQuizReviewScreen = () => {
  
 +              {Boolean(q.caseStudy && q.caseStudy.trim()) && (
 +                <View style={styles.explainBox}>
@@ -3049,64 +2686,42 @@ index 931ad87..d896b3c 100644
 +              )}
 +
                <Text style={styles.qPrompt}>{q.prompt}</Text>
- 
-               <View style={styles.optList}>
-@@ -229,7 +270,7 @@ export const LiveQuizReviewScreen = () => {
-                     >
-                       <View style={[styles.optKey, isCorrect && { backgroundColor: colors.success }, isChosen && !isCorrect && { backgroundColor: colors.red }]}>
+@@ -231,3 +272,3 @@ export const LiveQuizReviewScreen = () => {
                          <Text style={[styles.optKeyText, (isCorrect || (isChosen && !isCorrect)) && { color: '#fff' }]}>
 -                          {'ABCD'[oi]}
 +                          {'ABCD'[oi] || o.id}
                          </Text>
-                       </View>
-                       <Text style={styles.optText}>{o.text}</Text>
-@@ -242,13 +283,13 @@ export const LiveQuizReviewScreen = () => {
- 
-               {unlocked && q.explanation ? (
+@@ -244,3 +285,3 @@ export const LiveQuizReviewScreen = () => {
                  <View style={styles.explainBox}>
 -                  <Text style={styles.explainLabel}>SOLUTION</Text>
 +                  <Text style={styles.explainLabel}>EXPLANATION</Text>
                    <Text style={styles.explainText}>{q.explanation}</Text>
-                 </View>
-               ) : !unlocked ? (
-                 <View style={styles.explainLocked}>
+@@ -250,3 +291,3 @@ export const LiveQuizReviewScreen = () => {
                    <Ionicons name="lock-closed-outline" size={13} color={colors.muted} />
 -                  <Text style={styles.explainLockedText}>Solution window band hone par</Text>
 +                  <Text style={styles.explainLockedText}>Explanation unlocks when countdown ends</Text>
                  </View>
-               ) : null}
-             </Card>
-@@ -284,8 +325,8 @@ const styles = StyleSheet.create({
-   lockTitle: { color: '#8A5A00', fontSize: 12.5, fontWeight: '800' },
-   lockBody: { color: '#8A5A00', fontSize: 11, lineHeight: 16, marginTop: 3, opacity: 0.85 },
+@@ -286,4 +327,4 @@ const styles = StyleSheet.create({
  
 -  filters: { flexDirection: 'row', gap: spacing.sm },
 -  filterChip: { paddingHorizontal: 15, paddingVertical: 9, borderRadius: radius.pill, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
 +  filters: { flexDirection: 'row', gap: spacing.sm, flexWrap: 'wrap' },
 +  filterChip: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: radius.pill, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface },
    filterChipOn: { borderColor: colors.primary, backgroundColor: colors.primarySoft },
-   filterText: { color: colors.inkSoft, fontSize: 12.5, fontWeight: '700' },
-   filterTextOn: { color: colors.primaryDark, fontWeight: '800' },
 diff --git a/mobile/src/services/pdfViewerBundle.ts b/mobile/src/services/pdfViewerBundle.ts
 index 4a9fcfc..f00c5a5 100644
 --- a/mobile/src/services/pdfViewerBundle.ts
 +++ b/mobile/src/services/pdfViewerBundle.ts
-@@ -42,7 +42,7 @@ window.__render=function(){
-   pdfjsLib.GlobalWorkerOptions.workerSrc=URL.createObjectURL(new Blob([window.__WORKER_SRC__],{type:'text/javascript'}));
-   pdfjsLib.getDocument({data:arr}).promise.then(function(doc){
+@@ -44,3 +44,3 @@ window.__render=function(){
      var chain=Promise.resolve();
 -    for(var p=1;p<=doc.numPages;p++){(function(p){chain=chain.then(function(){return doc.getPage(p).then(function(page){var vp=page.getViewport({scale:1.7});var c=document.createElement('canvas');c.width=vp.width;c.height=vp.height;document.getElementById('pages').appendChild(c);return page.render({canvasContext:c,viewport:vp}).promise;});});})(p);}
 +    for(var p=1;p<=doc.numPages;p++){(function(p){chain=chain.then(function(){return doc.getPage(p).then(function(page){var vp=page.getViewport({scale:1.7});var c=document.createElement('canvas');c.width=vp.width;c.height=vp.height;document.getElementById('pages').appendChild(c);return page.render({canvasContext:c.getContext('2d'),viewport:vp}).promise;});});})(p);}
      return chain;
-   }).then(function(){if(window.ReactNativeWebView){window.ReactNativeWebView.postMessage('rendered');}})
-   .catch(function(e){document.getElementById('err').textContent='Render failed: '+e;if(window.ReactNativeWebView){window.ReactNativeWebView.postMessage('error:'+e);}});
 diff --git a/mobile/src/services/privateProof.ts b/mobile/src/services/privateProof.ts
 index 5c2ae77..66b6719 100644
 --- a/mobile/src/services/privateProof.ts
 +++ b/mobile/src/services/privateProof.ts
-@@ -34,3 +34,80 @@ export async function loadPrivateProof(value: string): Promise<PrivateProof> {
-   for(let i=0;i<bytes.length;i+=32768) binary+=String.fromCharCode(...bytes.subarray(i,i+32768));
-   return {base64:btoa(binary),mimeType:response.mimeType,generation};
+@@ -36 +36,78 @@ export async function loadPrivateProof(value: string): Promise<PrivateProof> {
  }
 +
 +export async function loadSolvedChapterMaterial(
@@ -3189,19 +2804,14 @@ diff --git a/mobile/src/types.ts b/mobile/src/types.ts
 index abe269c..c6c657e 100644
 --- a/mobile/src/types.ts
 +++ b/mobile/src/types.ts
-@@ -168,12 +168,27 @@ export type SolvedAssignedChapter = {
-   chapterId: string;
-   subject: string;
+@@ -170,2 +170,6 @@ export type SolvedAssignedChapter = {
    chapterName: string;
 +  batch?: string;
 +  batches?: string[];
 +  group?: string;
 +  groups?: string[];
    targetQuestions?: number;
-   dueDate?: string;
-   submitted: boolean;
-   questionsSolved?: number;
-   submittedDate?: string;
+@@ -176,2 +180,13 @@ export type SolvedAssignedChapter = {
    proofUrl?: string;
 +  notes?: string;
 +  hasQuestionPaper?: boolean;
@@ -3215,14 +2825,12 @@ index abe269c..c6c657e 100644
 +  answerKeyUrl?: string;
 +  answerKeyText?: string;
  };
- 
- export type SolvedDayItem = {
 diff --git a/pdf-annotator.js b/pdf-annotator.js
 new file mode 100644
-index 0000000..7f842fc
+index 0000000..e59216b
 --- /dev/null
 +++ b/pdf-annotator.js
-@@ -0,0 +1,540 @@
+@@ -0,0 +1,589 @@
 +(function (global) {
 +  'use strict';
 +
@@ -3371,7 +2979,7 @@ index 0000000..7f842fc
 +    let color = '#2563EB';
 +    let penSize = 2.5; // S=1.5, M=2.5, L=4.5
 +    let eraserRadius = 0.025; // S=0.015, M=0.028, L=0.05
-+    let scale = savedPos.scale || 0; // 0 = auto-fit width
++    let scale = 0; // Always fit the current viewport; zoom is session-local
 +    let pdfDoc = null;
 +    const pageStates = {};
 +
@@ -3388,7 +2996,7 @@ index 0000000..7f842fc
 +    overlay.innerHTML = `
 +      <div class="upm-ann-topbar">
 +        <div class="upm-ann-title">
-+          <span>📄 ${title}</span>
++          <span id="upm-ann-title-text">📄 Protected Document</span>
 +        </div>
 +        <div style="display:flex;align-items:center;gap:6px;">
 +          <span class="upm-ann-page-pill" id="upm-ann-page-lbl">Page 1</span>
@@ -3438,7 +3046,8 @@ index 0000000..7f842fc
 +    const dockEl = overlay.querySelector('#upm-ann-dock');
 +    const fabEl = overlay.querySelector('#upm-ann-fab');
 +    const pageLbl = overlay.querySelector('#upm-ann-page-lbl');
-+    let activePage = savedPos.page || 1;
++    overlay.querySelector('#upm-ann-title-text').textContent = `📄 ${title}`;
++    let activePage = Math.max(1, Number(savedPos.page) || 1);
 +
 +    const setTool = (nextTool) => {
 +      tool = nextTool;
@@ -3462,7 +3071,11 @@ index 0000000..7f842fc
 +      }
 +    };
 +
-+    overlay.querySelector('#upm-ann-close').onclick = () => overlay.remove();
++    overlay.querySelector('#upm-ann-close').onclick = () => {
++      saveAll();
++      savePosition();
++      overlay.remove();
++    };
 +
 +    overlay.querySelectorAll('[data-tool]').forEach((btn) => {
 +      btn.onclick = () => setTool(btn.getAttribute('data-tool'));
@@ -3502,10 +3115,11 @@ index 0000000..7f842fc
 +        ctx.lineJoin = 'round';
 +        ctx.strokeStyle = s.color;
 +        if (s.highlighter) {
-+          ctx.globalCompositeOperation = 'multiply';
-+          ctx.globalAlpha = 0.35;
++          ctx.globalCompositeOperation = 'source-over';
++          ctx.globalAlpha = 0.32;
 +          ctx.lineCap = 'butt';
-+          ctx.lineWidth = (s.width * 7.5) * (drawCanvas.width / 800);
++          const markerWidth = s.width <= 1.6 ? 16 : (s.width <= 3.2 ? 24 : 32);
++          ctx.lineWidth = markerWidth * (drawCanvas.width / 800);
 +        } else {
 +          ctx.globalAlpha = 1;
 +          ctx.lineWidth = s.width * (drawCanvas.width / 800);
@@ -3549,25 +3163,29 @@ index 0000000..7f842fc
 +      }
 +    };
 +
++    const savePosition = () => {
++      const wraps = [...viewportEl.querySelectorAll('.upm-ann-page-wrap')];
++      if (!wraps.length) return;
++      const anchorY = viewportEl.scrollTop + 80;
++      let current = wraps[0];
++      for (const wrap of wraps) {
++        if (wrap.offsetTop <= anchorY) current = wrap;
++        else break;
++      }
++      activePage = Number(current.getAttribute('data-page')) || activePage || 1;
++      const offsetRatio = current.offsetHeight > 0
++        ? Math.max(0, Math.min(1, (anchorY - current.offsetTop) / current.offsetHeight))
++        : 0;
++      savedPos = { page: activePage, offsetRatio };
++      try { localStorage.setItem(posKey, JSON.stringify(savedPos)); } catch { /* ignore */ }
++    };
++
 +    let scrollTimer = null;
 +    viewportEl.addEventListener('scroll', () => {
 +      if (scrollTimer) clearTimeout(scrollTimer);
 +      scrollTimer = setTimeout(() => {
-+        const wraps = [...viewportEl.querySelectorAll('.upm-ann-page-wrap')];
-+        const vTop = viewportEl.scrollTop + 80;
-+        let cur = 1;
-+        for (const w of wraps) {
-+          if (w.offsetTop <= vTop) cur = Number(w.getAttribute('data-page')) || 1;
-+        }
-+        activePage = cur;
-+        if (pdfDoc) pageLbl.textContent = `Page ${cur} / ${pdfDoc.numPages}`;
-+        try {
-+          localStorage.setItem(posKey, JSON.stringify({
-+            scrollTop: viewportEl.scrollTop,
-+            page: cur,
-+            scale,
-+          }));
-+        } catch { /* ignore */ }
++        savePosition();
++        if (pdfDoc) pageLbl.textContent = `Page ${activePage} / ${pdfDoc.numPages}`;
 +      }, 120);
 +    });
 +
@@ -3620,20 +3238,28 @@ index 0000000..7f842fc
 +        const addNoteEl = (noteObj) => {
 +          const pin = document.createElement('div');
 +          pin.style.cssText = `position:absolute;left:${noteObj.x * 100}%;top:${noteObj.y * 100}%;transform:translate(-50%,-50%);z-index:20;`;
-+          pin.innerHTML = `
-+            <button type="button" style="width:24px;height:24px;border-radius:999px;background:#facc15;border:2px solid #ca8a04;color:#1e293b;font-size:12px;cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;" title="${noteObj.text.replace(/"/g, '&quot;')}">📌</button>
-+            <div style="display:none;position:absolute;top:28px;left:0;min-width:190px;max-width:240px;background:#fef9c3;color:#1e293b;border:1px solid #eab308;border-radius:8px;padding:8px;font-size:12px;box-shadow:0 8px 20px rgba(0,0,0,0.28);z-index:30;">
-+              <div style="white-space:pre-wrap;margin-bottom:6px;font-weight:600;">${noteObj.text}</div>
-+              <button type="button" class="upm-note-del-btn" style="background:#dc2626;color:#fff;border:none;border-radius:5px;padding:3px 8px;font-size:11px;font-weight:700;cursor:pointer;">Delete</button>
-+            </div>
-+          `;
-+          const btn = pin.querySelector('button');
-+          const pop = pin.querySelector('div');
++          const btn = document.createElement('button');
++          btn.type = 'button';
++          btn.textContent = '📌';
++          btn.title = String(noteObj.text || 'Open note');
++          btn.style.cssText = 'width:24px;height:24px;border-radius:999px;background:#facc15;border:2px solid #ca8a04;color:#1e293b;font-size:12px;cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,0.3);display:flex;align-items:center;justify-content:center;';
++          const pop = document.createElement('div');
++          pop.style.cssText = 'display:none;position:absolute;top:28px;left:0;min-width:190px;max-width:240px;background:#fef9c3;color:#1e293b;border:1px solid #eab308;border-radius:8px;padding:8px;font-size:12px;box-shadow:0 8px 20px rgba(0,0,0,0.28);z-index:30;';
++          const text = document.createElement('div');
++          text.textContent = String(noteObj.text || '');
++          text.style.cssText = 'white-space:pre-wrap;margin-bottom:6px;font-weight:600;';
++          const del = document.createElement('button');
++          del.type = 'button';
++          del.className = 'upm-note-del-btn';
++          del.textContent = 'Delete';
++          del.style.cssText = 'background:#dc2626;color:#fff;border:none;border-radius:5px;padding:3px 8px;font-size:11px;font-weight:700;cursor:pointer;';
++          pop.append(text, del);
++          pin.append(btn, pop);
 +          btn.onclick = (ev) => {
 +            ev.stopPropagation();
 +            pop.style.display = pop.style.display === 'none' ? 'block' : 'none';
 +          };
-+          pin.querySelector('.upm-note-del-btn').onclick = (ev) => {
++          del.onclick = (ev) => {
 +            ev.stopPropagation();
 +            pageStates[p].notes = pageStates[p].notes.filter((n) => n !== noteObj);
 +            pin.remove();
@@ -3658,6 +3284,10 @@ index 0000000..7f842fc
 +        const startDraw = (e) => {
 +          activePage = p;
 +          if (tool === 'hand') return;
++          if (e.cancelable) e.preventDefault();
++          if (tool !== 'text' && e.pointerId !== undefined && drawCanvas.setPointerCapture) {
++            try { drawCanvas.setPointerCapture(e.pointerId); } catch { /* pointer may already be canceled */ }
++          }
 +          const pt = getPt(e);
 +          if (tool === 'text') {
 +            const existingBox = wrap.querySelector('.upm-edge-note-box');
@@ -3734,24 +3364,51 @@ index 0000000..7f842fc
 +        drawCanvas.addEventListener('pointerdown', startDraw);
 +        drawCanvas.addEventListener('pointermove', moveDraw);
 +        window.addEventListener('pointerup', endDraw);
++        window.addEventListener('pointercancel', endDraw);
 +      }
 +
-+      if (restoreScroll && savedPos.scrollTop) {
-+        viewportEl.scrollTop = savedPos.scrollTop;
++      if (restoreScroll) {
++        const targetPage = Math.max(1, Math.min(pdfDoc.numPages, Number(savedPos.page) || 1));
++        const target = viewportEl.querySelector(`[data-page="${targetPage}"]`);
++        if (target) {
++          const ratio = Math.max(0, Math.min(1, Number(savedPos.offsetRatio) || 0));
++          viewportEl.scrollTop = Math.max(0, target.offsetTop + ratio * target.offsetHeight - 80);
++          activePage = targetPage;
++          pageLbl.textContent = `Page ${targetPage} / ${pdfDoc.numPages}`;
++        }
 +      }
 +    };
 +
 +    overlay.querySelector('#upm-ann-zoom-in').onclick = () => {
++      savePosition();
 +      scale = Math.min(2.5, scale + 0.2);
-+      renderAllPages(false);
++      renderAllPages(true);
 +    };
 +    overlay.querySelector('#upm-ann-zoom-out').onclick = () => {
++      savePosition();
 +      scale = Math.max(0.7, scale - 0.2);
-+      renderAllPages(false);
++      renderAllPages(true);
 +    };
++    window.addEventListener('pagehide', () => {
++      if (overlay.isConnected) {
++        saveAll();
++        savePosition();
++      }
++    }, { once: true });
 +
 +    loadPdfJs()
-+      .then((pdfjs) => pdfjs.getDocument(data ? { data } : { url }).promise)
++      .then((pdfjs) => {
++        let actor = null;
++        try { actor = JSON.parse(localStorage.getItem('ump_student') || 'null'); } catch { actor = null; }
++        const headers = {};
++        if (actor && actor.studentId && actor.password
++          && String(actor.studentId).trim().toUpperCase() === String(studentId).trim().toUpperCase()) {
++          headers['X-Student-Id'] = actor.studentId;
++          headers['X-Session-Password'] = actor.password;
++        }
++        const source = data ? { data } : { url, httpHeaders: headers, withCredentials: false };
++        return pdfjs.getDocument(source).promise;
++      })
 +      .then((doc) => {
 +        pdfDoc = doc;
 +        return renderAllPages(true);
@@ -3767,9 +3424,7 @@ diff --git a/service-worker.js b/service-worker.js
 index 32f8fe8..375bca5 100644
 --- a/service-worker.js
 +++ b/service-worker.js
-@@ -43,9 +43,9 @@ if (messaging) {
- }
- 
+@@ -45,5 +45,5 @@ if (messaging) {
  // ---------- PWA cache ----------
 -const CACHE_VERSION = "2.9.2"; // Include midnight.css in Cloud Run image + polished Live Quiz & Solved Questions cards
 +const CACHE_VERSION = "2.9.3"; // Case Study + Per-Q Timer + Absent Fix + Target Persistence + 300 Concurrency
@@ -3777,22 +3432,18 @@ index 32f8fe8..375bca5 100644
 -const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
 +const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/smart-targets-web.js", "/live-quiz-web.js", "/icon/icon-192.png", "/icon/icon-512.png"];
  
- self.addEventListener("install", (event) => {
-   console.log("[SW] install", CACHE_VERSION);
 diff --git a/smart-targets-web.js b/smart-targets-web.js
 index 2e15129..d653f65 100644
 --- a/smart-targets-web.js
 +++ b/smart-targets-web.js
-@@ -229,14 +229,16 @@
- 
-     var isPast = day.date < today;
+@@ -231,4 +231,5 @@
      var isToday = !!day.isToday;
 +    var canTick = isToday || (!isLocked(index) && (!isPast || !dayDone(day)));
  
 -    // Today's checklist is the only one that ticks; other days stay read-only.
 +    // Active day's checklist ticks & unticks cleanly; completed past days stay read-only.
      var rows = (day.tasks || []).map(function (task) {
-       var label = task.label || 'Study task';
+@@ -236,5 +237,6 @@
        var detail = task.detail || '';
 -      if (isToday) {
 +      if (canTick) {
@@ -3800,16 +3451,12 @@ index 2e15129..d653f65 100644
            ' data-st-task="' + esc(task.id || '') + '"' +
 +          ' data-st-done="' + (task.done ? '1' : '0') + '"' +
            ' aria-pressed="' + (task.done ? 'true' : 'false') + '"' +
-           (BUSY ? ' disabled' : '') + '>' +
-           '<span class="st-cb">' + (task.done ? '&#10003;' : '') + '</span>' +
-@@ -260,21 +262,20 @@
-     root.innerHTML =
-       '<div class="st-daytitle">' +
+@@ -262,3 +264,3 @@
          (day.day != null ? 'Day ' + esc(day.day) : 'This day') + ' · ' + esc(longDate(day.date)) +
 -        (isToday ? ' · today' : isPast ? ' · <span class="st-ro">view only</span>' : ' · unlocked') +
 +        (isToday ? ' · today' : !canTick ? ' · <span class="st-ro">view only</span>' : ' · unlocked') +
        '</div>' +
-       (rows || '<div class="muted">No tasks on this day.</div>') +
+@@ -266,9 +268,7 @@
        '<div class="st-ro" style="margin-top:8px">' + doneTasks + '/' + totalTasks + ' complete</div>' +
 -      (isToday
 -        ? '<div class="st-ro" style="margin-top:4px">Tick a task once it is finished — the next day unlocks when every task here is done.</div>'
@@ -3823,17 +3470,13 @@ index 2e15129..d653f65 100644
 -    if (isToday) {
 +    if (canTick) {
        root.querySelectorAll('[data-st-task]').forEach(function (node) {
-         node.addEventListener('click', function () {
+@@ -276,3 +276,4 @@
            var taskId = node.getAttribute('data-st-task');
 -          if (taskId) tick(taskId);
 +          var wasDone = node.getAttribute('data-st-done') === '1';
 +          if (taskId) tick(taskId, day.date, !wasDone);
          });
-       });
-     }
-@@ -283,14 +284,20 @@
-   // ---------------- actions ----------------
-   function paint() { renderStrip(); renderBody(); }
+@@ -285,5 +286,6 @@
  
 -  function tick(taskId) {
 +  function tick(taskId, planDate, nextDone) {
@@ -3841,8 +3484,7 @@ index 2e15129..d653f65 100644
      if (!who || BUSY) return;
 +    if (planDate) SELECTED = planDate;
      BUSY = true;
-     paint();
-     api('/api/targets/complete', {
+@@ -292,3 +294,8 @@
        method: 'POST',
 -      body: { studentId: who.studentId, taskId: taskId }
 +      body: {
@@ -3852,15 +3494,11 @@ index 2e15129..d653f65 100644
 +        done: typeof nextDone === 'boolean' ? nextDone : true
 +      }
      }).then(function () {
-       return load();
-     }).catch(function (err) {
 diff --git a/test/live-quiz-android-banner.test.mjs b/test/live-quiz-android-banner.test.mjs
 index 29bbfb0..96d7a88 100644
 --- a/test/live-quiz-android-banner.test.mjs
 +++ b/test/live-quiz-android-banner.test.mjs
-@@ -38,16 +38,21 @@ test("Home has exactly one Live Quiz coming-soon banner, between the MCQ card an
-   assert.deepEqual(others, [], `banner leaked into other screens: ${others.join(", ")}`);
- });
+@@ -40,7 +40,10 @@ test("Home has exactly one Live Quiz coming-soon banner, between the MCQ card an
  
 -test("the banner is inert — not a touch target, no navigation, no lobby mount", () => {
 -  const jsx = src.slice(src.indexOf("<View style={styles.liveQuizSoon}>"), src.indexOf("<SmartTargetHomeSummary />"));
@@ -3875,7 +3513,7 @@ index 29bbfb0..96d7a88 100644
 -    assert.ok(!jsx.includes(banned), `inert banner must not contain ${banned}`);
 +    assert.ok(!jsx.includes(banned), `inert Coming Soon fallback must not contain ${banned}`);
    }
- });
+@@ -48,4 +51,6 @@ test("the banner is inert — not a touch target, no navigation, no lobby mount"
  
 -test("banner copy is English, title + COMING SOON only — no time, no schedule, no subtitle", () => {
 -  const jsx = src.slice(src.indexOf("<View style={styles.liveQuizSoon}>"), src.indexOf("<SmartTargetHomeSummary />"));
@@ -3884,20 +3522,16 @@ index 29bbfb0..96d7a88 100644
 +  const soonEnd = src.indexOf("</View>\n        )}", soonStart);
 +  const jsx = src.slice(soonStart, soonEnd > soonStart ? soonEnd + 7 : src.indexOf("<SmartTargetHomeSummary />"));
    assert.match(jsx, /<Text style={styles.liveQuizSoonTitle}>Daily Live Quiz<\/Text>/,
-     "title must read exactly 'Daily Live Quiz'");
-   assert.match(jsx, /liveQuizSoonStatusText}>COMING SOON<\/Text>/, "chip must read COMING SOON");
 diff --git a/test/live-quiz-teaser.test.mjs b/test/live-quiz-teaser.test.mjs
 index c3bf39b..ca900df 100644
 --- a/test/live-quiz-teaser.test.mjs
 +++ b/test/live-quiz-teaser.test.mjs
-@@ -33,20 +33,22 @@ test("every sidebar tab resolves to a title, a template and a renderer", () => {
-   assert.ok(views.includes("livequiz"), "the Live Quiz tab must be in the sidebar");
- });
+@@ -35,3 +35,3 @@ test("every sidebar tab resolves to a title, a template and a renderer", () => {
  
 -test("the Live Quiz tab is labelled Coming Soon, never live", () => {
 +test("the Live Quiz default fallback stays Coming Soon until server enables the student", () => {
    const tab = html.match(/<a[^>]*data-view="livequiz"[\s\S]*?<\/a>/);
-   assert.ok(tab, "livequiz nav item not found");
+@@ -39,6 +39,8 @@ test("the Live Quiz tab is labelled Coming Soon, never live", () => {
    assert.match(tab[0], /data-soon="1"/, 'livequiz tab must carry data-soon="1"');
 -  assert.match(tab[0], /class="nav-soon">SOON</, "livequiz tab must show the SOON chip");
 +  assert.match(tab[0], /class="nav-soon">SOON</, "livequiz tab must show the SOON chip by default");
@@ -3909,23 +3543,18 @@ index c3bf39b..ca900df 100644
 +  assert.match(html, /<script src="live-quiz-web\.js\?v=/,
 +    "index.html must load live-quiz-web.js");
  
-   const tpl = html.match(/<template id="tpl-livequiz">[\s\S]*?<\/template>/);
-   assert.ok(tpl, "tpl-livequiz missing");
+@@ -47,4 +49,4 @@ test("the Live Quiz tab is labelled Coming Soon, never live", () => {
    const view = tpl[0];
 -  assert.match(view, /data-testid="livequiz-status">COMING SOON</, "status tag must read COMING SOON");
 -  assert.match(view, /class="lqsoon-banner"/, "the view must be the single Coming Soon banner");
 +  assert.match(view, /data-testid="livequiz-status">COMING SOON</, "default status tag must read COMING SOON");
 +  assert.match(view, /class="lqsoon-banner"/, "the fallback view must be the single Coming Soon banner");
  
-   // Owner's call: announcement only. A sneak peek of the lobby is NOT shown.
-   for (const banned of ["lqsoon-preview", "lqsoon-stage", "DESIGN PREVIEW", "lqsoon-rail",
 diff --git a/test/solved-sheets-separate.test.mjs b/test/solved-sheets-separate.test.mjs
 index 5860d9b..4a1a8ff 100644
 --- a/test/solved-sheets-separate.test.mjs
 +++ b/test/solved-sheets-separate.test.mjs
-@@ -108,7 +108,11 @@ test("original student webapp uses crisp Royal Blue UI with zero glassmorphism,
-   assert.match(html, /data-testid="home-submit-chapter-btn"/, "Home dashboard must display the Submit Chapter Questions button");
-   assert.match(html, /data-view="solved"/, "Sidebar must include dedicated Solved Questions tab");
+@@ -110,3 +110,7 @@ test("original student webapp uses crisp Royal Blue UI with zero glassmorphism,
    assert.match(html, /id="solved-chapter-modal"/, "Solved chapter submission modal must exist");
 +  assert.match(html, /id="sq-chapter-material-banner"/, "Solved chapter modal must include Question Paper / Answer Key lock banner");
    assert.match(appJs, /function renderSolvedQuestions\(\)/, "app.js must wire renderSolvedQuestions");
@@ -3933,5 +3562,3 @@ index 5860d9b..4a1a8ff 100644
 +  const apiJs = fs.readFileSync(path.join(root, "api.js"), "utf8");
 +  assert.match(apiJs, /getSolvedChapterMaterial/, "api.js must expose getSolvedChapterMaterial");
    const dockerfile = fs.readFileSync(path.join(root, "Dockerfile"), "utf8");
-   assert.match(dockerfile, /midnight\.css/, "Dockerfile must copy midnight.css into Cloud Run image");
-   assert.match(style, /\.lqsoon-banner/, "style.css must also style .lqsoon-banner");
