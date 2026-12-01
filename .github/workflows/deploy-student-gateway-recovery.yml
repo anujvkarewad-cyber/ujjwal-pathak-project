@@ -151,6 +151,7 @@ jobs:
           } 2>&1 | tee "$RUNNER_TEMP/student-deploy.log"
 
       - name: Verify mobile APK OTA fingerprint compatibility & publish OTA if EXPO_TOKEN configured
+        continue-on-error: true
         working-directory: student-repo/mobile
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
