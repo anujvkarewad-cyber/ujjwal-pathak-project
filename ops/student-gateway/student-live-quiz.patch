@@ -130,7 +130,7 @@ index 253e2da..6fa81db 100644
 @@ -1,3 +1,3 @@
 -const APP_VERSION = "2.9.2";
 -const LIVE_QUIZ_ENABLED = false;
-+const APP_VERSION = "2.9.4";
++const APP_VERSION = "2.9.5";
 +const LIVE_QUIZ_ENABLED = true;
  
 @@ -677,2 +677,6 @@ const LIVE_QUIZ_ENABLED = false;
@@ -581,8 +581,8 @@ index a548f52..767ecf3 100644
  
 -<link rel="stylesheet" href="style.css?v=2.9.2">
 -<link rel="stylesheet" href="midnight.css?v=2.9.2">
-+<link rel="stylesheet" href="style.css?v=2.9.4">
-+<link rel="stylesheet" href="midnight.css?v=2.9.4">
++<link rel="stylesheet" href="style.css?v=2.9.5">
++<link rel="stylesheet" href="midnight.css?v=2.9.5">
  
 @@ -910,2 +910,4 @@
  
@@ -600,10 +600,10 @@ index a548f52..767ecf3 100644
 -<script src="firebase-init.js?v=2.9.2"></script>
 -<script src="learning-data.js?v=2.9.2"></script>
 -<script src="mentor-host.js?v=2.9.2"></script>
-+<script src="api.js?v=2.9.4"></script>
-+<script src="firebase-init.js?v=2.9.4"></script>
-+<script src="learning-data.js?v=2.9.4"></script>
-+<script src="mentor-host.js?v=2.9.4"></script>
++<script src="api.js?v=2.9.5"></script>
++<script src="firebase-init.js?v=2.9.5"></script>
++<script src="learning-data.js?v=2.9.5"></script>
++<script src="mentor-host.js?v=2.9.5"></script>
  <script>
 @@ -1319,13 +1321,15 @@
  </script>
@@ -618,19 +618,19 @@ index a548f52..767ecf3 100644
 -<script src="app-extras.js?v=2.9.2"></script>
 -    <script src="smart-targets-web.js?v=2.9.2"></script>
 -    <script src="app.js?v=2.9.2"></script>
-+<script src="live-bank-loader.js?v=2.9.4"></script>
-+<script src="mcq-cloud-sync.js?v=2.9.4"></script>
-+<script src="mcq-progress-share.js?v=2.9.4"></script>
-+<script src="practice-client.js?v=2.9.4"></script>
-+<script src="receipt-audio-vault.js?v=2.9.4"></script>
-+  <script src="receipt-voice.js?v=2.9.4"></script>
-+<script src="learning-tools.js?v=2.9.4"></script>
-+<script src="web-tests.js?v=2.9.4"></script>
-+<script src="app-extras.js?v=2.9.4"></script>
-+    <script src="smart-targets-web.js?v=2.9.4"></script>
-+    <script src="live-quiz-web.js?v=2.9.4"></script>
-+    <script src="pdf-annotator.js?v=2.9.4"></script>
-+  <script src="app.js?v=2.9.4"></script>
++<script src="live-bank-loader.js?v=2.9.5"></script>
++<script src="mcq-cloud-sync.js?v=2.9.5"></script>
++<script src="mcq-progress-share.js?v=2.9.5"></script>
++<script src="practice-client.js?v=2.9.5"></script>
++<script src="receipt-audio-vault.js?v=2.9.5"></script>
++  <script src="receipt-voice.js?v=2.9.5"></script>
++<script src="learning-tools.js?v=2.9.5"></script>
++<script src="web-tests.js?v=2.9.5"></script>
++<script src="app-extras.js?v=2.9.5"></script>
++    <script src="smart-targets-web.js?v=2.9.5"></script>
++    <script src="live-quiz-web.js?v=2.9.5"></script>
++    <script src="pdf-annotator.js?v=2.9.5"></script>
++  <script src="app.js?v=2.9.5"></script>
  <script>
 diff --git a/mobile/src/components/LeaveAbsentCard.tsx b/mobile/src/components/LeaveAbsentCard.tsx
 index 5442ca3..0030a91 100644
@@ -2830,7 +2830,7 @@ new file mode 100644
 index 0000000..dd597c7
 --- /dev/null
 +++ b/pdf-annotator.js
-@@ -0,0 +1,589 @@
+@@ -0,0 +1,817 @@
 +(function (global) {
 +  'use strict';
 +
@@ -2979,9 +2979,22 @@ index 0000000..dd597c7
 +    let color = '#2563EB';
 +    let penSize = 2.5; // S=1.5, M=2.5, L=4.5
 +    let eraserRadius = 0.025; // S=0.015, M=0.028, L=0.05
-+    let scale = 0; // Always fit the current viewport; zoom is session-local
++    let scale = 0; // logical scale; fit-to-width is computed once the doc loads
++    let fitScale = 1; // fit-to-width scale for the current viewport
++    let userZoomed = false; // after a manual zoom, window resize no longer refits
++    let page1Width = 0; // page width at scale 1, used for fit math
 +    let pdfDoc = null;
++    let closed = false;
++    let renderGen = 0; // generation token; bumped on every zoom/fit rebuild
++    let activeEndDraw = null; // single shared window pointerup target
++    let resizeTimer = null;
++    const renderedPages = new Set();
++    const pageMetas = {}; // page number -> { page, wrap, pdfCanvas, drawCanvas, renderTask, rendering, renderGen }
++    let renderObs = null;
++    let releaseObs = null;
 +    const pageStates = {};
++
++    const dpr = () => Math.min(global.devicePixelRatio || 1, 2);
 +
 +    const saveAll = () => {
 +      try {
@@ -3071,9 +3084,26 @@ index 0000000..dd597c7
 +      }
 +    };
 +
++    // Full teardown: observers, window listeners, timers, pdf.js worker/doc.
++    const cleanup = () => {
++      if (closed) return;
++      closed = true;
++      renderGen += 1;
++      activeEndDraw = null;
++      if (renderObs) { renderObs.disconnect(); renderObs = null; }
++      if (releaseObs) { releaseObs.disconnect(); releaseObs = null; }
++      window.removeEventListener('pointerup', onWindowPointerUp);
++      window.removeEventListener('pointercancel', onWindowPointerUp);
++      window.removeEventListener('resize', onWindowResize);
++      window.removeEventListener('pagehide', onPageHide);
++      if (resizeTimer) { clearTimeout(resizeTimer); resizeTimer = null; }
++      if (pdfDoc) { try { pdfDoc.destroy(); } catch { /* already destroyed */ } pdfDoc = null; }
++    };
++
 +    overlay.querySelector('#upm-ann-close').onclick = () => {
 +      saveAll();
 +      savePosition();
++      cleanup();
 +      overlay.remove();
 +    };
 +
@@ -3104,6 +3134,8 @@ index 0000000..dd597c7
 +      const wrap = viewportEl.querySelector(`[data-page="${pageNum}"]`);
 +      if (!wrap) return;
 +      const drawCanvas = wrap.querySelector('.upm-ann-draw-canvas');
++      // Guard: released pages have their backing store freed until re-render.
++      if (!drawCanvas || drawCanvas.width < 2 || drawCanvas.height < 2) return;
 +      const ctx = drawCanvas.getContext('2d');
 +      ctx.clearRect(0, 0, drawCanvas.width, drawCanvas.height);
 +      const st = pageStates[pageNum];
@@ -3189,12 +3221,37 @@ index 0000000..dd597c7
 +      }, 120);
 +    });
 +
-+    const renderAllPages = async (restoreScroll = false) => {
-+      if (!pdfDoc) return;
++    // ---- page scaffolding (built once per document) ---------------------
++
++    const buildPages = async () => {
 +      viewportEl.innerHTML = '';
 +      pageLbl.textContent = `Page ${activePage} / ${pdfDoc.numPages}`;
 +
++      // Lazy render: pages within one viewport-height of the scroll area.
++      renderObs = new IntersectionObserver((entries) => {
++        if (closed) return;
++        for (const entry of entries) {
++          if (entry.isIntersecting) {
++            const p = Number(entry.target.getAttribute('data-page'));
++            if (p) renderPage(p, renderGen);
++          }
++        }
++      }, { root: viewportEl, rootMargin: '100% 0px', threshold: 0 });
++
++      // Far-page release: free the canvas backing beyond ~2.5 viewports
++      // (hysteresis against the 100% render zone avoids thrash).
++      releaseObs = new IntersectionObserver((entries) => {
++        if (closed) return;
++        for (const entry of entries) {
++          if (!entry.isIntersecting) {
++            const p = Number(entry.target.getAttribute('data-page'));
++            if (p) releasePage(p);
++          }
++        }
++      }, { root: viewportEl, rootMargin: '250% 0px', threshold: 0 });
++
 +      for (let p = 1; p <= pdfDoc.numPages; p++) {
++        if (closed) return;
 +        if (!pageStates[p]) {
 +          const prev = saved[p] || {};
 +          pageStates[p] = {
@@ -3204,22 +3261,31 @@ index 0000000..dd597c7
 +          };
 +        }
 +        const page = await pdfDoc.getPage(p);
++        if (closed) return;
++        if (p === 1) page1Width = page.getViewport({ scale: 1 }).width;
 +        const vp = page.getViewport({ scale });
++        const factor = dpr();
++        const vpDev = page.getViewport({ scale: scale * factor });
++        const devW = Math.max(1, Math.round(vpDev.width));
++        const devH = Math.max(1, Math.round(vpDev.height));
++
 +        const wrap = document.createElement('div');
 +        wrap.className = 'upm-ann-page-wrap';
 +        wrap.setAttribute('data-page', String(p));
 +        wrap.style.width = `${vp.width}px`;
 +        wrap.style.height = `${vp.height}px`;
 +
++        // Backing store at devicePixelRatio; CSS keeps the logical size
++        // (width:100% of the wrap), so text stays crisp on HiDPI screens.
 +        const pdfCanvas = document.createElement('canvas');
 +        pdfCanvas.className = 'upm-ann-pdf-canvas';
-+        pdfCanvas.width = vp.width;
-+        pdfCanvas.height = vp.height;
++        pdfCanvas.width = devW;
++        pdfCanvas.height = devH;
 +
 +        const drawCanvas = document.createElement('canvas');
 +        drawCanvas.className = 'upm-ann-draw-canvas';
-+        drawCanvas.width = vp.width;
-+        drawCanvas.height = vp.height;
++        drawCanvas.width = devW;
++        drawCanvas.height = devH;
 +        drawCanvas.style.pointerEvents = tool === 'hand' ? 'none' : 'auto';
 +        drawCanvas.style.cursor = tool === 'hand' ? 'grab' : 'crosshair';
 +
@@ -3230,10 +3296,6 @@ index 0000000..dd597c7
 +        wrap.appendChild(pdfCanvas);
 +        wrap.appendChild(wm);
 +        wrap.appendChild(drawCanvas);
-+        viewportEl.appendChild(wrap);
-+
-+        await page.render({ canvasContext: pdfCanvas.getContext('2d'), viewport: vp }).promise;
-+        redrawPage(p);
 +
 +        const addNoteEl = (noteObj) => {
 +          const pin = document.createElement('div');
@@ -3320,6 +3382,7 @@ index 0000000..dd597c7
 +            return;
 +          }
 +          drawing = true;
++          activeEndDraw = endDraw;
 +          if (tool === 'eraser') {
 +            pageStates[p].strokes = pageStates[p].strokes.filter(
 +              (s) => !s.pts.some((sp) => Math.hypot(sp.x - pt.x, sp.y - pt.y) < eraserRadius),
@@ -3358,43 +3421,199 @@ index 0000000..dd597c7
 +          if (!drawing) return;
 +          drawing = false;
 +          currentStroke = null;
++          activeEndDraw = null;
 +          saveAll();
 +        };
 +
 +        drawCanvas.addEventListener('pointerdown', startDraw);
 +        drawCanvas.addEventListener('pointermove', moveDraw);
-+        window.addEventListener('pointerup', endDraw);
-+        window.addEventListener('pointercancel', endDraw);
-+      }
++        // NOTE: pointerup/pointercancel are bound ONCE at the overlay level
++        // (see onWindowPointerUp below) — not per page per render.
 +
-+      if (restoreScroll) {
-+        const targetPage = Math.max(1, Math.min(pdfDoc.numPages, Number(savedPos.page) || 1));
-+        const target = viewportEl.querySelector(`[data-page="${targetPage}"]`);
-+        if (target) {
-+          const ratio = Math.max(0, Math.min(1, Number(savedPos.offsetRatio) || 0));
-+          viewportEl.scrollTop = Math.max(0, target.offsetTop + ratio * target.offsetHeight - 80);
-+          activePage = targetPage;
-+          pageLbl.textContent = `Page ${targetPage} / ${pdfDoc.numPages}`;
++        pageMetas[p] = {
++          page,
++          wrap,
++          pdfCanvas,
++          drawCanvas,
++          renderTask: null,
++          rendering: false,
++          renderGen,
++        };
++
++        viewportEl.appendChild(wrap);
++        renderObs.observe(wrap);
++        releaseObs.observe(wrap);
++      }
++    };
++
++    // ---- rendering -------------------------------------------------------
++
++    const isPageNear = (p) => {
++      const meta = pageMetas[p];
++      if (!meta || !meta.wrap) return false;
++      const vh = viewportEl.clientHeight || 800;
++      const st = viewportEl.scrollTop;
++      const elTop = meta.wrap.offsetTop;
++      const elBot = elTop + meta.wrap.offsetHeight;
++      return elBot >= st - vh && elTop <= st + 2 * vh;
++    };
++
++    const renderPage = async (p, gen) => {
++      if (closed || gen !== renderGen) return;
++      const meta = pageMetas[p];
++      if (!meta || !meta.page || !pdfDoc) return;
++      if (renderedPages.has(p) || meta.rendering) return;
++      meta.rendering = true;
++      meta.renderGen = gen;
++      try {
++        const factor = dpr();
++        const vpDev = meta.page.getViewport({ scale: scale * factor });
++        const devW = Math.max(1, Math.round(vpDev.width));
++        const devH = Math.max(1, Math.round(vpDev.height));
++        if (meta.pdfCanvas.width !== devW) meta.pdfCanvas.width = devW;
++        if (meta.pdfCanvas.height !== devH) meta.pdfCanvas.height = devH;
++        if (meta.drawCanvas.width !== devW) meta.drawCanvas.width = devW;
++        if (meta.drawCanvas.height !== devH) meta.drawCanvas.height = devH;
++        const task = meta.page.render({
++          canvasContext: meta.pdfCanvas.getContext('2d'),
++          viewport: vpDev,
++        });
++        meta.renderTask = task;
++        await task.promise;
++        if (closed || gen !== renderGen) return;
++        renderedPages.add(p);
++        redrawPage(p);
++      } catch { /* render cancelled or failed; retried below/by observer */ }
++      finally {
++        meta.rendering = false;
++        meta.renderTask = null;
++        // If a rebuild invalidated this render mid-flight, converge once the
++        // canvas is free again (covers zoom-spam races).
++        if (!closed && !renderedPages.has(p) && meta.renderGen === renderGen && isPageNear(p)) {
++          renderPage(p, renderGen);
 +        }
 +      }
 +    };
 +
-+    overlay.querySelector('#upm-ann-zoom-in').onclick = () => {
-+      savePosition();
-+      scale = Math.min(2.5, scale + 0.2);
-+      renderAllPages(true);
++    const releasePage = (p) => {
++      const meta = pageMetas[p];
++      if (!meta || !renderedPages.has(p) || meta.rendering) return;
++      renderedPages.delete(p);
++      try { meta.pdfCanvas.width = 1; meta.pdfCanvas.height = 1; } catch { /* noop */ }
++      try { meta.drawCanvas.width = 1; meta.drawCanvas.height = 1; } catch { /* noop */ }
 +    };
-+    overlay.querySelector('#upm-ann-zoom-out').onclick = () => {
-+      savePosition();
-+      scale = Math.max(0.7, scale - 0.2);
-+      renderAllPages(true);
++
++    const renderVisibleWindow = async (gen) => {
++      if (closed || !pdfDoc) return;
++      const jobs = [];
++      for (let p = 1; p <= pdfDoc.numPages; p++) {
++        if (isPageNear(p)) jobs.push(renderPage(p, gen));
++      }
++      await Promise.all(jobs);
 +    };
-+    window.addEventListener('pagehide', () => {
++
++    // ---- fit / zoom / rebuild -------------------------------------------
++
++    const computeFit = () => {
++      if (!page1Width) return scale || 1;
++      // .upm-ann-viewport has 10px horizontal padding on each side.
++      const usable = Math.max(160, (viewportEl.clientWidth || 800) - 20);
++      return Math.max(0.3, Math.min(2.5, usable / page1Width));
++    };
++
++    const resizeAllWraps = () => {
++      if (!pdfDoc) return;
++      for (let p = 1; p <= pdfDoc.numPages; p++) {
++        const meta = pageMetas[p];
++        if (!meta || !meta.page) continue;
++        const vp = meta.page.getViewport({ scale });
++        meta.wrap.style.width = `${vp.width}px`;
++        meta.wrap.style.height = `${vp.height}px`;
++      }
++    };
++
++    const restoreScrollPosition = () => {
++      if (!pdfDoc) return;
++      const targetPage = Math.max(1, Math.min(pdfDoc.numPages, Number(savedPos.page) || 1));
++      const target = viewportEl.querySelector(`[data-page="${targetPage}"]`);
++      if (target) {
++        const ratio = Math.max(0, Math.min(1, Number(savedPos.offsetRatio) || 0));
++        viewportEl.scrollTop = Math.max(0, target.offsetTop + ratio * target.offsetHeight - 80);
++        activePage = targetPage;
++        pageLbl.textContent = `Page ${targetPage} / ${pdfDoc.numPages}`;
++      }
++    };
++
++    const rebuildPages = async (restore) => {
++      if (closed || !pdfDoc) return;
++      renderGen += 1;
++      const gen = renderGen;
++      renderedPages.clear();
++      activeEndDraw = null;
++      for (const key of Object.keys(pageMetas)) {
++        const meta = pageMetas[key];
++        meta.renderGen = gen;
++        if (meta.renderTask) {
++          try { meta.renderTask.cancel(); } catch { /* noop */ }
++        }
++      }
++      resizeAllWraps();
++      if (restore) restoreScrollPosition();
++      pageLbl.textContent = `Page ${activePage} / ${pdfDoc.numPages}`;
++      await renderVisibleWindow(gen);
++    };
++
++    const applyZoom = (factor) => {
++      if (closed || !pdfDoc) return;
++      const minS = Math.min(0.5, fitScale);
++      const maxS = Math.max(3, fitScale);
++      const next = Math.max(minS, Math.min(maxS, scale * factor));
++      // Clamped to the same value (e.g. already at max) — skip the rebuild.
++      if (Math.abs(next - scale) < 1e-4) return;
++      savePosition();
++      scale = next;
++      userZoomed = true;
++      rebuildPages(true);
++    };
++
++    overlay.querySelector('#upm-ann-zoom-in').onclick = () => applyZoom(1.25);
++    overlay.querySelector('#upm-ann-zoom-out').onclick = () => applyZoom(1 / 1.25);
++
++    // ---- single shared window handlers (no per-page listener leak) ------
++
++    const onWindowPointerUp = () => {
++      if (activeEndDraw) {
++        const fn = activeEndDraw;
++        activeEndDraw = null;
++        fn();
++      }
++    };
++    window.addEventListener('pointerup', onWindowPointerUp);
++    window.addEventListener('pointercancel', onWindowPointerUp);
++
++    const onWindowResize = () => {
++      if (resizeTimer) clearTimeout(resizeTimer);
++      resizeTimer = setTimeout(() => {
++        resizeTimer = null;
++        if (closed || !pdfDoc || userZoomed) return;
++        const next = computeFit();
++        if (Math.abs(next - scale) < 0.01) return;
++        fitScale = next;
++        scale = next;
++        rebuildPages(true);
++      }, 200);
++    };
++    window.addEventListener('resize', onWindowResize);
++
++    const onPageHide = () => {
 +      if (overlay.isConnected) {
 +        saveAll();
 +        savePosition();
 +      }
-+    }, { once: true });
++    };
++    window.addEventListener('pagehide', onPageHide);
++
++    // ---- load ------------------------------------------------------------
 +
 +    loadPdfJs()
 +      .then((pdfjs) => {
@@ -3409,9 +3628,18 @@ index 0000000..dd597c7
 +        const source = data ? { data } : { url, httpHeaders: headers, withCredentials: false };
 +        return pdfjs.getDocument(source).promise;
 +      })
-+      .then((doc) => {
++      .then(async (doc) => {
++        if (closed) { try { doc.destroy(); } catch { /* noop */ } return; }
 +        pdfDoc = doc;
-+        return renderAllPages(true);
++        const p1 = await pdfDoc.getPage(1);
++        if (closed) return;
++        page1Width = p1.getViewport({ scale: 1 }).width;
++        fitScale = computeFit();
++        scale = fitScale; // start fit-to-width: the page is fully visible & sharp
++        await buildPages();
++        if (closed) return;
++        restoreScrollPosition();
++        await renderVisibleWindow(renderGen);
 +      })
 +      .catch((err) => {
 +        viewportEl.innerHTML = `<div style="padding:40px;color:#fca5a5;font-size:14px;">Failed to load PDF: ${err.message}</div>`;
@@ -3427,7 +3655,7 @@ index 32f8fe8..441af70 100644
 @@ -45,5 +45,5 @@ if (messaging) {
  // ---------- PWA cache ----------
 -const CACHE_VERSION = "2.9.2"; // Include midnight.css in Cloud Run image + polished Live Quiz & Solved Questions cards
-+const CACHE_VERSION = "2.9.4"; // Case Study + Per-Q Timer + Absent Fix + Target Persistence + 300 Concurrency
++const CACHE_VERSION = "2.9.5"; // Case Study + Per-Q Timer + Absent Fix + Target Persistence + 300 Concurrency
  const CACHE_NAME = `upm-static-${CACHE_VERSION}`;
 -const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
 +const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/smart-targets-web.js", "/live-quiz-web.js", "/icon/icon-192.png", "/icon/icon-512.png"];
