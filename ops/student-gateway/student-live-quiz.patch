@@ -2827,7 +2827,7 @@ index abe269c..c6c657e 100644
  };
 diff --git a/pdf-annotator.js b/pdf-annotator.js
 new file mode 100644
-index 0000000..e59216b
+index 0000000..dd597c7
 --- /dev/null
 +++ b/pdf-annotator.js
 @@ -0,0 +1,589 @@
@@ -2931,11 +2931,11 @@ index 0000000..e59216b
 +        position: relative;
 +      }
 +      .upm-ann-page-wrap {
-+        position: relative; background: #ffffff;
++        position: relative; flex: 0 0 auto; background: #ffffff;
 +        box-shadow: 0 10px 30px rgba(0,0,0,0.45);
 +        border-radius: 4px; overflow: hidden;
 +      }
-+      .upm-ann-pdf-canvas { display: block; }
++      .upm-ann-pdf-canvas { display: block; width: 100%; height: 100%; }
 +      .upm-ann-draw-canvas {
 +        position: absolute; inset: 0; width: 100%; height: 100%;
 +        touch-action: none; mix-blend-mode: multiply;
