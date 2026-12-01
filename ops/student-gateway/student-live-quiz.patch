@@ -140,7 +140,7 @@ index 62db30b..9368449 100644
          return res.status(200).json({ result: body.result });
        } catch {
 diff --git a/app.js b/app.js
-index 253e2da..53c9bf8 100644
+index 253e2da..88f2448 100644
 --- a/app.js
 +++ b/app.js
 @@ -1,5 +1,5 @@
@@ -162,7 +162,38 @@ index 253e2da..53c9bf8 100644
    }
  
    function lastNDates(n) {
-@@ -3365,6 +3369,142 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -1604,18 +1608,26 @@ const LIVE_QUIZ_ENABLED = false;
+   }
+   
+   function openNoteViewer(note) {
++    const pdfUrl = note.previewUrl || note.viewUrl || (note.fileId ? `/api/notes/file/${note.fileId}` : "");
++    if (typeof window.openProtectedPdfAnnotator === "function" && pdfUrl) {
++      window.openProtectedPdfAnnotator({
++        url: pdfUrl,
++        title: note.title || "Protected Document",
++        studentId: (state.student && state.student.studentId) || "STUDENT",
++        docKey: note.fileId || note.id || note.title || "note",
++      });
++      return;
++    }
++
+     const overlay = document.getElementById("note-viewer-overlay");
+     const frame = document.getElementById("note-viewer-frame");
+     const title = document.getElementById("note-viewer-title");
+     const newTabLink = document.getElementById("note-viewer-newtab");
+ 
+-    // 9 Oct 2026: backend ab har note ke saath previewUrl/viewUrl bhejta hai
+-    // (hamara proxy — Drive ka raw link student ko dikhta hi nahi). Purane
+-    // notes ke liye Drive link fallback waise hi rehta hai.
+     const previewUrl = note.previewUrl || `https://drive.google.com/file/d/${note.fileId}/preview`;
+     frame.src = previewUrl;
+     title.textContent = note.title;
+-    newTabLink.href = note.viewUrl || `https://drive.google.com/file/d/${note.fileId}/view`;
++    if (newTabLink) newTabLink.style.display = "none";
+     overlay.hidden = false;
+     overlay.style.display = "flex";
+   }
+@@ -3365,6 +3377,142 @@ const LIVE_QUIZ_ENABLED = false;
      });
    }
  
@@ -305,7 +336,7 @@ index 253e2da..53c9bf8 100644
    function openSolvedChapterModal(preselectedChapterId = "", preselectedSubject = "") {
      const modal = document.getElementById("solved-chapter-modal");
      if (!modal || !state.student) return;
-@@ -3372,12 +3512,14 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3372,12 +3520,14 @@ const LIVE_QUIZ_ENABLED = false;
      const assigned = Array.isArray(sq.assignedChapters) ? sq.assignedChapters : [];
  
      const chapterSel = document.getElementById("sq-input-chapter");
@@ -320,7 +351,7 @@ index 253e2da..53c9bf8 100644
      const proofInput = document.getElementById("sq-input-proof-file");
      const proofExisting = document.getElementById("sq-proof-existing");
      const notesInput = document.getElementById("sq-input-notes");
-@@ -3420,7 +3562,51 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3420,7 +3570,51 @@ const LIVE_QUIZ_ENABLED = false;
          nameInput.value = chosen.chapterName;
          countInput.value = chosen.questionsSolved > 0 ? chosen.questionsSolved : (chosen.targetQuestions > 0 ? chosen.targetQuestions : "");
          notesInput.value = chosen.notes || "";
@@ -373,7 +404,7 @@ index 253e2da..53c9bf8 100644
        } else {
          subjWrap.style.display = "";
          nameWrap.style.display = "";
-@@ -3430,7 +3616,12 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3430,7 +3624,12 @@ const LIVE_QUIZ_ENABLED = false;
          nameInput.value = "";
          countInput.value = "";
          notesInput.value = "";
@@ -386,7 +417,7 @@ index 253e2da..53c9bf8 100644
        }
      };
  
-@@ -3464,6 +3655,22 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3464,6 +3663,22 @@ const LIVE_QUIZ_ENABLED = false;
        return;
      }
  
@@ -409,7 +440,7 @@ index 253e2da..53c9bf8 100644
      submitBtn.disabled = true;
      const origHtml = submitBtn.innerHTML;
      submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Submitting...';
-@@ -3494,10 +3701,21 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3494,10 +3709,21 @@ const LIVE_QUIZ_ENABLED = false;
        if (!res || res.success === false) {
          throw new Error((res && res.message) || "Submission failed.");
        }
@@ -433,7 +464,7 @@ index 253e2da..53c9bf8 100644
        if ((location.hash || "#dashboard").slice(1) === "solved") {
          renderSolvedQuestions();
        }
-@@ -3571,6 +3789,31 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3571,6 +3797,31 @@ const LIVE_QUIZ_ENABLED = false;
              if (ch.targetQuestions > 0) metaParts.push(`Target: ${ch.targetQuestions} Qs`);
              if (ch.dueDate) metaParts.push(`Due: ${dayShort(ch.dueDate)}`);
              if (ch.submitted && ch.submittedDate) metaParts.push(`Submitted: ${dayShort(ch.submittedDate)}`);
@@ -465,7 +496,7 @@ index 253e2da..53c9bf8 100644
              return `
                <div class="sq-chapter-card ${ch.submitted ? "is-done" : "is-pending"}" data-testid="student-chapter-${escapeHtml(ch.chapterId)}">
                  <div>
-@@ -3582,11 +3825,21 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3582,11 +3833,21 @@ const LIVE_QUIZ_ENABLED = false;
                    </div>
                    <div class="sq-chapter-name">${escapeHtml(ch.chapterName)}</div>
                    <div class="sq-chapter-meta">${escapeHtml(metaParts.join(" · ") || "Assigned by Mentor")}</div>
@@ -488,7 +519,7 @@ index 253e2da..53c9bf8 100644
                        : `<span></span>`
                    }
                    <button type="button" class="${ch.submitted ? "btn-secondary" : "btn-primary"} sm" data-sq-submit-cid="${escapeHtml(ch.chapterId)}" style="padding:7px 14px; font-size:12.5px;">
-@@ -3604,26 +3857,76 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3604,26 +3865,76 @@ const LIVE_QUIZ_ENABLED = false;
              openSolvedChapterModal(btn.dataset.sqSubmitCid, "");
            });
          });
@@ -581,7 +612,7 @@ index 253e2da..53c9bf8 100644
  
      const histBody = document.getElementById("sq-history-tbody");
      if (histBody) {
-@@ -3652,7 +3955,7 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3652,7 +3963,7 @@ const LIVE_QUIZ_ENABLED = false;
                <td><b class="mono">${r.count} Qs</b></td>
                <td>${
                  r.proofUrl
@@ -590,7 +621,7 @@ index 253e2da..53c9bf8 100644
                    : "—"
                }</td>
                <td><button type="button" class="btn btn-secondary" data-sq-del="${idx}" style="padding:4px 10px;font-size:12px;color:#B91C1C;">Delete</button></td>
-@@ -3661,6 +3964,12 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3661,6 +3972,12 @@ const LIVE_QUIZ_ENABLED = false;
              .join("")
          : `<tr><td colspan="6" class="muted" style="text-align:center; padding:18px;">No solved question submissions yet. Pick a chapter above to submit!</td></tr>`;
  
