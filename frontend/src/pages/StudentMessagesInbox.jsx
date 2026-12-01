@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import {
   Bell,
@@ -8,6 +8,7 @@ import {
   Search,
   Send,
   Settings,
+  XCircle,
 } from 'lucide-react';
 import { getToken } from '../api/backendClient';
 import { cn } from '../lib/utils';
@@ -38,6 +39,10 @@ export default function StudentMessagesInbox() {
   const [onlyUnread, setOnlyUnread] = useState(false);
   const [replyText, setReplyText] = useState('');
   const [sending, setSending] = useState(false);
+  // Full conversation for the selected thread — /messages/inbox only returns
+  // thread summaries, so the right pane must fetch /messages/inbox/{id}.
+  const [activeMessages, setActiveMessages] = useState([]);
+  const threadSeq = useRef(0);
 
   // CallMeBot WhatsApp alert settings
   const [showWaConfig, setShowWaConfig] = useState(false);
@@ -46,6 +51,7 @@ export default function StudentMessagesInbox() {
   const [waHasKey, setWaHasKey] = useState(false);
   const [waEnabled, setWaEnabled] = useState(false);
   const [waStatus, setWaStatus] = useState('');
+  const [waStatusOk, setWaStatusOk] = useState(true);
   const [waSaving, setWaSaving] = useState(false);
 
   // Telegram Bot alert settings
@@ -55,6 +61,7 @@ export default function StudentMessagesInbox() {
   const [tgHasToken, setTgHasToken] = useState(false);
   const [tgEnabled, setTgEnabled] = useState(false);
   const [tgStatus, setTgStatus] = useState('');
+  const [tgStatusOk, setTgStatusOk] = useState(true);
   const [tgSaving, setTgSaving] = useState(false);
 
   const loadInbox = useCallback(async () => {
@@ -70,6 +77,26 @@ export default function StudentMessagesInbox() {
       // keep existing threads
     } finally {
       setLoading(false);
+    }
+  }, []);
+
+  const loadThread = useCallback(async (studentId) => {
+    if (!studentId) {
+      threadSeq.current += 1;
+      setActiveMessages([]);
+      return;
+    }
+    const seq = ++threadSeq.current;
+    try {
+      const data = await msgFetch(`/messages/inbox/${encodeURIComponent(studentId)}`);
+      if (seq !== threadSeq.current) return; // a newer selection superseded this fetch
+      setActiveMessages(Array.isArray(data?.messages) ? data.messages : []);
+      // Opening a thread marks it read server-side; mirror that in the list badges.
+      setThreads((prev) => prev.map((t) => (
+        t.studentId === studentId ? { ...t, unreadForMentor: 0, unreadCount: 0 } : t
+      )));
+    } catch {
+      // keep what is on screen; the next poll retries
     }
   }, []);
 
@@ -96,12 +123,17 @@ export default function StudentMessagesInbox() {
   }, []);
 
   useEffect(() => {
+    setActiveMessages([]);
+    loadThread(selectedId);
     loadInbox();
     loadWaConfig();
     loadTgConfig();
-    const id = setInterval(loadInbox, 20000);
+    const id = setInterval(() => {
+      loadInbox();
+      loadThread(selectedId);
+    }, 20000);
     return () => clearInterval(id);
-  }, [loadInbox, loadWaConfig, loadTgConfig]);
+  }, [loadInbox, loadThread, loadWaConfig, loadTgConfig, selectedId]);
 
   const filteredThreads = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -137,6 +169,7 @@ export default function StudentMessagesInbox() {
       });
       setReplyText('');
       await loadInbox();
+      await loadThread(activeThread.studentId);
     } finally {
       setSending(false);
     }
@@ -157,8 +190,10 @@ export default function StudentMessagesInbox() {
       });
       setWaHasKey(Boolean(data?.hasApiKey));
       setWaApiKey('');
+      setWaStatusOk(true);
       setWaStatus('Saved! WhatsApp alerts updated.');
     } catch (err) {
+      setWaStatusOk(false);
       setWaStatus(err?.message || 'Failed to save.');
     } finally {
       setWaSaving(false);
@@ -166,11 +201,13 @@ export default function StudentMessagesInbox() {
   };
 
   const handleTestWa = async () => {
+    setWaStatusOk(true);
     setWaStatus('Sending test WhatsApp alert...');
     try {
       const data = await msgFetch('/messages/whatsapp-alert-test', { method: 'POST' });
       setWaStatus(data?.detail || 'Test WhatsApp alert sent!');
     } catch (err) {
+      setWaStatusOk(false);
       setWaStatus(err?.message || 'Test failed.');
     }
   };
@@ -190,8 +227,10 @@ export default function StudentMessagesInbox() {
       });
       setTgHasToken(Boolean(data?.hasBotToken));
       setTgBotToken('');
+      setTgStatusOk(true);
       setTgStatus('Saved! Telegram alerts updated.');
     } catch (err) {
+      setTgStatusOk(false);
       setTgStatus(err?.message || 'Failed to save.');
     } finally {
       setTgSaving(false);
@@ -199,11 +238,13 @@ export default function StudentMessagesInbox() {
   };
 
   const handleTestTg = async () => {
+    setTgStatusOk(true);
     setTgStatus('Sending test Telegram alert...');
     try {
       const data = await msgFetch('/messages/telegram-alert-test', { method: 'POST' });
       setTgStatus(data?.detail || 'Test Telegram alert sent!');
     } catch (err) {
+      setTgStatusOk(false);
       setTgStatus(err?.message || 'Test failed.');
     }
   };
@@ -222,7 +263,7 @@ export default function StudentMessagesInbox() {
             )}
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            Reply to students instantly and get live WhatsApp alerts via CallMeBot.
+            Reply to students instantly — live Telegram & WhatsApp alerts on every new student message.
           </p>
         </div>
 
@@ -314,8 +355,8 @@ export default function StudentMessagesInbox() {
             </div>
           </div>
           {tgStatus && (
-            <div className="text-xs font-medium text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
-              <CheckCircle2 className="w-3.5 h-3.5" />
+            <div className={cn('text-xs font-medium flex items-center gap-1.5', tgStatusOk ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')}>
+              {tgStatusOk ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
               {tgStatus}
             </div>
           )}
@@ -381,8 +422,8 @@ export default function StudentMessagesInbox() {
             </div>
           </div>
           {waStatus && (
-            <div className="text-xs font-medium text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5">
-              <CheckCircle2 className="w-3.5 h-3.5" />
+            <div className={cn('text-xs font-medium flex items-center gap-1.5', waStatusOk ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')}>
+              {waStatusOk ? <CheckCircle2 className="w-3.5 h-3.5" /> : <XCircle className="w-3.5 h-3.5" />}
               {waStatus}
             </div>
           )}
@@ -492,7 +533,12 @@ export default function StudentMessagesInbox() {
               </div>
 
               <div className="flex-1 overflow-y-auto p-4 space-y-2.5 max-h-[420px] bg-slate-50/50 dark:bg-slate-950/40">
-                {(activeThread.messages || []).map((m) => {
+                {activeMessages.length === 0 && (
+                  <div className="text-xs text-slate-400 text-center py-6">
+                    No messages in this conversation yet.
+                  </div>
+                )}
+                {activeMessages.map((m) => {
                   const isMentor = m.from === 'mentor';
                   return (
                     <div

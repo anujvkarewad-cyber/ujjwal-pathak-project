@@ -5,7 +5,8 @@ GET /api/messages/thread. The mentor dashboard reads all threads via
 GET /api/messages/inbox and replies via POST /api/messages/reply.
 
 Every NEW student message can optionally notify the mentor on WhatsApp
-(config-driven; best-effort — never blocks or breaks the send).
+(config-driven; best-effort — never blocks or breaks the send) and on Telegram
+(same contract: bot token + chat id saved from the Messages page).
 """
 import asyncio
 import logging
@@ -83,6 +84,48 @@ async def _fire_callmebot_if_enabled(db, who: str, student_id: str, where: str, 
         logger.warning("CallMeBot alert failed (%s)", type(exc).__name__)
 
 
+async def _send_telegram_message(bot_token: str, chat_id: str, text: str) -> tuple[bool, str]:
+    """POST to Telegram's sendMessage API. Returns (ok, detail), like CallMeBot."""
+    token = str(bot_token or "").strip()
+    cid = str(chat_id or "").strip()
+    if not token or not cid:
+        return False, "Bot token or chat id missing"
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    try:
+        async with httpx.AsyncClient(timeout=12.0) as client:
+            resp = await client.post(url, json={"chat_id": cid, "text": text[:4000]})
+            try:
+                payload = resp.json()
+            except Exception:
+                payload = {}
+            if resp.status_code < 400 and (not isinstance(payload, dict) or payload.get("ok", True)):
+                return True, "Sent"
+            detail = payload.get("description") if isinstance(payload, dict) else None
+            return False, str(detail or f"HTTP {resp.status_code}")
+    except Exception as exc:
+        return False, type(exc).__name__
+
+
+async def _fire_telegram_if_enabled(db, who: str, student_id: str, where: str, text: str, unread: int) -> None:
+    """Telegram mirror of _fire_callmebot_if_enabled — best-effort, never raises."""
+    try:
+        cfg = await db["mentor_settings"].find_one({"key": TELEGRAM_DOC_ID})
+        if not cfg or not cfg.get("enabled"):
+            return
+        token = str(cfg.get("botToken") or "").strip()
+        chat_id = str(cfg.get("chatId") or "").strip()
+        if not token or not chat_id:
+            return
+        excerpt = (text or "").strip().replace("\n", " ")[:180] or "New message"
+        unread_note = f" ({unread} unread)" if unread > 1 else ""
+        msg = f"New message from {who} ({student_id}) [{where}]{unread_note}:\n\"{excerpt}\""
+        ok, detail = await _send_telegram_message(token, chat_id, msg)
+        if not ok:
+            logger.warning("Telegram alert failed (%s)", detail)
+    except Exception as exc:
+        logger.warning("Telegram alert failed (%s)", type(exc).__name__)
+
+
 def mentor_pager_ids() -> list:
     raw = (os.environ.get("MENTOR_ALERT_STUDENT_IDS") or "UMP9900").strip()
     return [part.strip().upper() for part in raw.split(",") if part.strip()]
@@ -129,6 +172,9 @@ async def alert_mentor(db, student_id: str, who: str, text: str, unread: int, ba
             logger.warning("mentor alert push failed for %s (%s)", pager, type(exc).__name__)
     try:
         asyncio.create_task(_fire_callmebot_if_enabled(db, who, student_id, where, text, unread))
+    except Exception:
+        pass
+    try:
         asyncio.create_task(_fire_telegram_if_enabled(db, who, student_id, where, text, unread))
     except Exception:
         pass
@@ -223,6 +269,9 @@ async def inbox(claims: dict = Depends(require_mentor)):
             "studentName": doc.get("studentName"),
             "batch": doc.get("batch"),
             "unreadForMentor": doc.get("unreadForMentor", 0),
+            # Alias: the left-nav sidebar and this inbox read `unreadCount`;
+            # without it every pending-message badge stayed 0.
+            "unreadCount": doc.get("unreadForMentor", 0),
             "updatedAt": doc.get("updatedAt"),
             "lastMessage": last,
             "messageCount": len(messages),
@@ -357,4 +406,3 @@ async def test_telegram_alert(claims: dict = Depends(require_mentor)):
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Test failed: {type(exc).__name__}: {exc}")
-    return {"ok": True, "message": message}
