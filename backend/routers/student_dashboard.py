@@ -2900,7 +2900,7 @@ async def get_student_note_file(
         status, pdf_bytes, mime_type = await asyncio.to_thread(fetch_drive_file)
     except Exception as exc:
         logger.warning("Student note Drive read failed for %s: %s", fid, exc)
-        raise HTTPException(status_code=502, detail="Document could not be loaded. Please retry.") from exc
+        raise HTTPException(status_code=503, detail="Document temporarily unavailable. Please retry.") from exc
     if status == 413:
         raise HTTPException(status_code=413, detail="Document is too large to preview.")
     if status != 200 or not pdf_bytes:
