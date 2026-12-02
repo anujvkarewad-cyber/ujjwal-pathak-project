@@ -43,6 +43,7 @@ from routers import ranking as ranking_lib
 from week_window import week_start as week_start_of
 from routers.student_auth import _attempt_access_allowed
 from routers.student_auth import normalize_student_id, _attempt_ym
+import exemptions_store as exemptions_lib
 
 logger = logging.getLogger(__name__)
 
@@ -3553,6 +3554,7 @@ async def solved_questions_remind(
 
     seen: set[str] = set()
     reminded: list[str] = []
+    exempt_skipped: list[str] = []
     for raw_sid in body.studentIds:
         sid = normalize_student_id(raw_sid or "")
         if not sid or sid in seen:
@@ -3561,6 +3563,17 @@ async def solved_questions_remind(
         account = await db[STUDENT_ACCOUNTS].find_one({"studentId": sid})
         if not account or account.get("master") or _is_removed(account) or _access_blocked(account):
             continue
+        # Exemption filter: never remind a student for a subject they declared
+        # exempt ("Do you have any exemptions?" popup / mentor override).
+        exempt = await exemptions_lib.exempt_subjects(db, sid)
+        if exempt:
+            if canon_subj:
+                if canon_subj in exempt:
+                    exempt_skipped.append(sid)
+                    continue
+            elif exemptions_lib.is_fully_exempt(exempt):
+                exempt_skipped.append(sid)
+                continue
         doc = await _student_doc(db, sid)
         item = {
             "id": f"FB-SQ-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}-{len(reminded) + 1}",
@@ -3588,6 +3601,7 @@ async def solved_questions_remind(
         "ok": True,
         "remindedCount": len(reminded),
         "studentIds": reminded,
+        "exemptSkipped": exempt_skipped,
         "message": msg_text,
     }
 

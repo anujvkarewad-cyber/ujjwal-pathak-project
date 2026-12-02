@@ -25,7 +25,7 @@ from routers import attendance, mentor_tests, mentor_mcq_scores, student_tests
 from routers import smart_targets
 from routers import student_target_progress
 from routers import mentor_workspace
-from routers import messages, test_history, whatsapp_log, auth_router, content, student_attempts, student_auth, student_dashboard, student_content, student_sync, analytics, admin_fast, ai, daily_targets, revision_schedule, push_router, notes_inbox, target_plans, password_reset
+from routers import messages, test_history, whatsapp_log, auth_router, content, student_attempts, student_auth, student_dashboard, student_content, student_sync, analytics, admin_fast, ai, daily_targets, revision_schedule, push_router, notes_inbox, target_plans, password_reset, exemptions
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -131,6 +131,7 @@ app.include_router(content.router)
 app.include_router(student_content.router)
 app.include_router(student_auth.router)
 app.include_router(student_dashboard.router)
+app.include_router(exemptions.router)
 app.include_router(student_attempts.router)
 app.include_router(student_sync.router)
 app.include_router(test_history.router)

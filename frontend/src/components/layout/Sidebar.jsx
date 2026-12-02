@@ -27,6 +27,7 @@ import {
   CalendarRange,
   PowerOff,
   Zap,
+  ShieldCheck,
 } from "lucide-react";
 import { cn } from "@/utils/format";
 
@@ -55,6 +56,12 @@ const NAV = [
     label: "Access OFF Students",
     icon: PowerOff,
     testid: "nav-access-off-students",
+  },
+  {
+    to: "/exemptions",
+    label: "Exemptions",
+    icon: ShieldCheck,
+    testid: "nav-exemptions",
   },
   {
     to: "/messages",
