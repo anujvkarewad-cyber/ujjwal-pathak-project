@@ -57,7 +57,8 @@ jobs:
           node --check server.js
           node --check pdf-annotator.js
           node --check companion.js
-          node -e "Promise.all([import('./three.module.js'),import('./characters.js'),import('./animations.js'),import('./study-desk.js')]).then(()=>console.log('3D companion modules OK')).catch(e=>{console.error(e);process.exit(1)})"
+          node -e "Promise.all([import('./three.module.js'),import('./characters.js'),import('./animations.js'),import('./study-desk.js'),import('./glb-character.js'),import('./desk-controls.js')]).then(()=>console.log('3D companion modules OK')).catch(e=>{console.error(e);process.exit(1)})"
+          test -s annomotion-1253.glb
           node --test test/live-quiz-rollout.test.mjs test/live-quiz-teaser.test.mjs test/live-quiz-android-banner.test.mjs test/solved-sheets-separate.test.mjs test/student-auth-boundary.test.mjs test/private-proof-client.test.mjs
           node scripts/test-web.js
 
