@@ -12,6 +12,7 @@ import * as reportsApi from "./reports";
 import * as mentorApi from "./mentor";
 import * as feedbackApi from "./feedback";
 import * as studentAdminApi from "./studentAdmin";
+import * as exemptionsApi from "./exemptions";
 
 // ── Students ────────────────────────────────────────────────────────────
 export const useStudents = ({ enabled = true } = {}) =>
@@ -331,6 +332,26 @@ export const useAccessHistoryReport = ({ enabled = true } = {}) =>
     queryFn: studentAdminApi.getAccessHistoryReport,
     enabled,
   });
+
+// ── Subject-wise exemptions (student popup; mentor matrix) ──────────────
+export const useExemptions = ({ enabled = true } = {}) =>
+  useQuery({
+    queryKey: ["exemptions"],
+    queryFn: exemptionsApi.getExemptions,
+    enabled,
+  });
+
+export const useSetExemption = () => {
+  const qc = useQueryClient();
+
+  return useMutation({
+    mutationFn: ({ studentId, subjects }) =>
+      exemptionsApi.setExemption(studentId, subjects),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["exemptions"] });
+    },
+  });
+};
 
 export const useMarkFeedbackRead = () => {
   const qc = useQueryClient();

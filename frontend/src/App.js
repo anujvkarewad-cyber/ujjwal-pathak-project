@@ -14,6 +14,7 @@ import Students from "@/pages/Students";
 import BatchWorkspace from "@/pages/BatchWorkspace";
 import StudentProfile from "@/pages/StudentProfile";
 import AccessOffStudents from "@/pages/AccessOffStudents";
+import Exemptions from './pages/Exemptions';
 import StudentMessagesInbox from "@/pages/StudentMessagesInbox";
 import PasswordReset from "@/pages/PasswordReset";
 import DailyTracker from "@/pages/DailyTracker";
@@ -92,6 +93,7 @@ function App() {
           <Route path="/students" element={<Students />} />
           <Route path="/students/:id" element={<StudentProfile />} />
           <Route path="/access-off-students" element={<AccessOffStudents />} />
+          <Route path="/exemptions" element={<Exemptions />} />
         <Route path="/messages" element={<StudentMessagesInbox />} />
           <Route path="/password-reset" element={<PasswordReset />} />
           <Route path="/daily-tracker" element={<DailyTracker />} />

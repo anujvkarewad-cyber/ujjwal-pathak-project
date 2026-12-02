@@ -125,23 +125,183 @@ index 62db30b..9368449 100644
 +          });
          }
 diff --git a/app.js b/app.js
-index 253e2da..6258030 100644
+index 253e2da..faf8a1f 100644
 --- a/app.js
 +++ b/app.js
-@@ -1,3 +1,3 @@
+@@ -1,5 +1,5 @@
 -const APP_VERSION = "2.9.2";
 -const LIVE_QUIZ_ENABLED = false;
-+const APP_VERSION = "2.9.7";
++const APP_VERSION = "2.9.8";
 +const LIVE_QUIZ_ENABLED = true;
  
-@@ -677,2 +677,6 @@ const LIVE_QUIZ_ENABLED = false;
+ (function () {
+   "use strict";
+@@ -254,6 +254,132 @@ const LIVE_QUIZ_ENABLED = false;
+     } catch { /* Network error: keep the current view; do not wipe private data. */ }
+   });
+ 
++  // ----- subject-wise submission exemptions (popup "Do you have any exemptions?") -----
++  state.myExemptions = null;   // Set of exempt subjects; null = not loaded yet
++  state.exemptionsSeen = true; // popup shows only when the server says seen=false
++
++  function exemptionActor() {
++    try { return JSON.parse(localStorage.getItem("ump_student") || "null"); } catch { return null; }
++  }
++
++  async function fetchMyExemptions() {
++    const actor = exemptionActor();
++    if (!actor?.studentId) return null;
++    try {
++      const r = await fetch("/api/mentor/api/student-dashboard/exemptions/me", {
++        headers: { "X-Student-Id": actor.studentId, "X-Session-Password": actor.password || "" },
++        cache: "no-store",
++      });
++      if (!r.ok) return null;
++      return await r.json();
++    } catch { return null; }
++  }
++
++  async function saveMyExemptions(subjects) {
++    const actor = exemptionActor();
++    if (!actor?.studentId) throw new Error("Not signed in.");
++    const r = await fetch("/api/mentor/api/student-dashboard/exemptions/me", {
++      method: "POST",
++      headers: {
++        "Content-Type": "application/json",
++        "X-Student-Id": actor.studentId,
++        "X-Session-Password": actor.password || "",
++      },
++      body: JSON.stringify({ subjects }),
++      cache: "no-store",
++    });
++    if (!r.ok) throw new Error("Could not save your exemptions. Please try again.");
++    const data = await r.json();
++    state.myExemptions = new Set(data.subjects || []);
++    state.exemptionsSeen = true;
++    return data;
++  }
++
++  function isSubjectExempt(name) {
++    return !!(state.myExemptions && name && state.myExemptions.has(name));
++  }
++
++  function openExemptionPopup() {
++    const modal = document.getElementById("exemption-modal");
++    const chips = document.getElementById("exemption-chips");
++    if (!modal || !chips) return;
++    const all = ["Accounts", "Law", "DT", "GST", "Costing", "Audit", "FM", "SM"];
++    const picked = new Set(state.myExemptions || []);
++
++    const paint = () => {
++      chips.innerHTML = all
++        .map(
++          (s) =>
++            `<button type="button" class="sq-subj-btn ${picked.has(s) ? "active" : ""}" data-exempt-chip="${s}" style="border-radius:999px;padding:7px 14px;">${s}</button>`
++        )
++        .join("");
++      chips.querySelectorAll("[data-exempt-chip]").forEach((btn) => {
++        btn.addEventListener("click", () => {
++          const s = btn.dataset.exemptChip;
++          if (picked.has(s)) picked.delete(s); else picked.add(s);
++          paint();
++        });
++      });
++    };
++    paint();
++    modal.hidden = false;
++
++    const close = () => { modal.hidden = true; };
++    const closeBtn = document.getElementById("exemption-close");
++    if (closeBtn && !closeBtn.dataset.wired) {
++      closeBtn.dataset.wired = "1";
++      closeBtn.addEventListener("click", close); // dismissed → asks again next load
++    }
++    const saveBtn = document.getElementById("exemption-save");
++    const noneBtn = document.getElementById("exemption-none");
++    if (saveBtn && !saveBtn.dataset.wired) {
++      saveBtn.dataset.wired = "1";
++      saveBtn.addEventListener("click", async () => {
++        saveBtn.disabled = true;
++        try {
++          await saveMyExemptions([...picked]);
++          close();
++          showToast("fa-circle-check", "Exemptions saved",
++            picked.size ? [...picked].join(", ") + " — resources hidden for these subjects." : "No exemption — you will be asked for every subject.");
++          refreshAfterExemptionChange();
++        } catch (e) {
++          showToast("fa-triangle-exclamation", "Not saved", e.message || "Please try again.");
++        } finally { saveBtn.disabled = false; }
++      });
++    }
++    if (noneBtn && !noneBtn.dataset.wired) {
++      noneBtn.dataset.wired = "1";
++      noneBtn.addEventListener("click", async () => {
++        noneBtn.disabled = true;
++        try {
++          await saveMyExemptions([]);
++          close();
++          showToast("fa-circle-check", "No exemption", "You will be asked for submissions in every subject.");
++          refreshAfterExemptionChange();
++        } catch (e) {
++          showToast("fa-triangle-exclamation", "Not saved", e.message || "Please try again.");
++        } finally { noneBtn.disabled = false; }
++      });
++    }
++  }
++
++  function refreshAfterExemptionChange() {
++    const view = (location.hash || "#dashboard").slice(1);
++    if (view === "notes") renderNotes();
++    else if (view === "solved") renderSolvedQuestions();
++    else if (view === "profile") renderProfile();
++    else if (view === "dashboard") navigate("dashboard");
++  }
++
++  async function maybeExemptionPrompt() {
++    const data = await fetchMyExemptions();
++    if (!data) return;
++    state.myExemptions = new Set(data.subjects || []);
++    state.exemptionsSeen = !!data.seen;
++    refreshAfterExemptionChange();
++    if (!data.seen) openExemptionPopup();
++  }
++
+   async function enterApp(student) {
+     currentStudent = student;
+     state.student = student;
+@@ -283,6 +409,7 @@ const LIVE_QUIZ_ENABLED = false;
+     $("#topbar-streak").textContent = "—";
+     const initial = (location.hash || "#dashboard").slice(1);
+     navigate(VIEW_TITLES[initial] ? initial : "dashboard");
++    maybeExemptionPrompt(); // non-blocking: loads exemptions, asks once if unseen
+ 
+     // === OPTIMIZED: Critical data in parallel (not sequential) ===
+     // This reduces dashboard load from ~7-10s sequential to ~2-3s parallel
+@@ -675,6 +802,10 @@ const LIVE_QUIZ_ENABLED = false;
+       }
+     });
  
 +    if (LIVE_QUIZ_ENABLED && window.UMP_LIVE_QUIZ && typeof window.UMP_LIVE_QUIZ.syncHomeBanner === "function") {
 +      window.UMP_LIVE_QUIZ.syncHomeBanner();
 +    }
 +
    }
-@@ -1606,16 +1610,25 @@ const LIVE_QUIZ_ENABLED = false;
+ 
+   function lastNDates(n) {
+@@ -1573,6 +1704,10 @@ const LIVE_QUIZ_ENABLED = false;
+       }
+ 
+       const groups = groupBySubject(list);
++      // Exempt subjects' resources are hidden from this student.
++      Object.keys(groups).forEach((subject) => {
++        if (isSubjectExempt(subject)) delete groups[subject];
++      });
+ 
+       box.innerHTML = `
+         <div class="notes-subject-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:16px;">
+@@ -1604,20 +1739,29 @@ const LIVE_QUIZ_ENABLED = false;
+   }
+   
    function openNoteViewer(note) {
 -    const overlay = document.getElementById("note-viewer-overlay");
 -    const frame = document.getElementById("note-viewer-frame");
@@ -181,7 +341,30 @@ index 253e2da..6258030 100644
 +    }
 +    window.alert("This document cannot be opened securely. Please ask your mentor to check the PDF attachment.");
    }
-@@ -3367,2 +3380,138 @@ const LIVE_QUIZ_ENABLED = false;
+ 
+   document.addEventListener("DOMContentLoaded", () => {
+@@ -1648,6 +1792,18 @@ const LIVE_QUIZ_ENABLED = false;
+     $("#p-target").textContent = (s.targetHours || 70) + " hrs";
+     $("#p-total").textContent = fmt(st.totalHours, 1) + " hrs";
+ 
++    // Exemptions row: what this student declared (subject-wise submission exemptions)
++    const exRow = $("#p-exemptions");
++    if (exRow) {
++      const list = state.myExemptions ? [...state.myExemptions] : null;
++      const label = list === null ? "Loading…"
++        : list.length ? list.join(", ")
++        : state.exemptionsSeen ? "None (all subjects)" : "Not set";
++      exRow.innerHTML = `${escapeHtml(label)} <button type="button" class="btn btn-secondary" id="edit-exemptions-btn" style="padding:2px 10px;font-size:11px;margin-left:6px;">${list && list.length ? "Edit" : "Choose"}</button>`;
++      const editBtn = $("#edit-exemptions-btn");
++      if (editBtn) editBtn.addEventListener("click", () => openExemptionPopup());
++    }
++
+     const btn = $("#change-password-btn");
+     if (btn) {
+       btn.addEventListener("click", updatePassword);
+@@ -3365,19 +3521,158 @@ const LIVE_QUIZ_ENABLED = false;
+     });
+   }
  
 +  async function openSolvedMaterialViewer(chapterId, role, docTitle, fallbackFileName = "") {
 +    let overlay = null;
@@ -320,15 +503,28 @@ index 253e2da..6258030 100644
 +  }
 +
    function openSolvedChapterModal(preselectedChapterId = "", preselectedSubject = "") {
-@@ -3374,2 +3523,3 @@ const LIVE_QUIZ_ENABLED = false;
+     const modal = document.getElementById("solved-chapter-modal");
+     if (!modal || !state.student) return;
+     const sq = state.solvedQuestions || {};
+-    const assigned = Array.isArray(sq.assignedChapters) ? sq.assignedChapters : [];
++    const assigned = (Array.isArray(sq.assignedChapters) ? sq.assignedChapters : [])
++      .filter((ch) => !isSubjectExempt(ch.subject)); // exempt subjects can't be submitted here
+ 
      const chapterSel = document.getElementById("sq-input-chapter");
 +    const matBanner = document.getElementById("sq-chapter-material-banner");
      const subjWrap = document.getElementById("sq-manual-subject-wrap");
-@@ -3380,2 +3530,3 @@ const LIVE_QUIZ_ENABLED = false;
+     const nameWrap = document.getElementById("sq-manual-name-wrap");
+     const subjSel = document.getElementById("sq-input-subject");
+     const nameInput = document.getElementById("sq-input-sheet-name");
+     const countInput = document.getElementById("sq-input-count");
      const dateInput = document.getElementById("sq-input-date");
 +    const proofLabel = document.getElementById("sq-proof-label-text");
      const proofInput = document.getElementById("sq-input-proof-file");
-@@ -3422,3 +3573,47 @@ const LIVE_QUIZ_ENABLED = false;
+     const proofExisting = document.getElementById("sq-proof-existing");
+     const notesInput = document.getElementById("sq-input-notes");
+@@ -3420,7 +3715,51 @@ const LIVE_QUIZ_ENABLED = false;
+         nameInput.value = chosen.chapterName;
+         countInput.value = chosen.questionsSolved > 0 ? chosen.questionsSolved : (chosen.targetQuestions > 0 ? chosen.targetQuestions : "");
          notesInput.value = chosen.notes || "";
 -        proofExisting.textContent = chosen.proofUrl ? "Existing practice sheet attached (upload new file to replace)." : "";
 +        const proofReq = Boolean(chosen.hasAnswerKey && chosen.requireProofForAnswer !== false && !chosen.proofUrl);
@@ -377,7 +573,11 @@ index 253e2da..6258030 100644
 +          }
 +        }
        } else {
-@@ -3432,3 +3627,8 @@ const LIVE_QUIZ_ENABLED = false;
+         subjWrap.style.display = "";
+         nameWrap.style.display = "";
+@@ -3430,7 +3769,12 @@ const LIVE_QUIZ_ENABLED = false;
+         nameInput.value = "";
+         countInput.value = "";
          notesInput.value = "";
 +        if (proofLabel) proofLabel.textContent = "Practice Sheet Proof (PDF / Image — Optional)";
          proofExisting.textContent = "";
@@ -386,7 +586,11 @@ index 253e2da..6258030 100644
 +          matBanner.innerHTML = "";
 +        }
        }
-@@ -3466,2 +3666,18 @@ const LIVE_QUIZ_ENABLED = false;
+     };
+ 
+@@ -3464,6 +3808,22 @@ const LIVE_QUIZ_ENABLED = false;
+       return;
+     }
  
 +    const assignedNow = Array.isArray(state.solvedQuestions?.assignedChapters)
 +      ? state.solvedQuestions.assignedChapters
@@ -405,7 +609,11 @@ index 253e2da..6258030 100644
 +    }
 +
      submitBtn.disabled = true;
-@@ -3496,6 +3712,17 @@ const LIVE_QUIZ_ENABLED = false;
+     const origHtml = submitBtn.innerHTML;
+     submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Submitting...';
+@@ -3494,10 +3854,21 @@ const LIVE_QUIZ_ENABLED = false;
+       if (!res || res.success === false) {
+         throw new Error((res && res.message) || "Submission failed.");
        }
 -      state.solvedQuestions = res.summary || (await api.getSolvedQuestions(state.student.studentId));
 +      const nextSummary = res.summary || (await api.getSolvedQuestions(state.student.studentId));
@@ -425,7 +633,35 @@ index 253e2da..6258030 100644
 +        { tone: "success" }
 +      );
        if ((location.hash || "#dashboard").slice(1) === "solved") {
-@@ -3573,2 +3800,27 @@ const LIVE_QUIZ_ENABLED = false;
+         renderSolvedQuestions();
+       }
+@@ -3523,8 +3894,13 @@ const LIVE_QUIZ_ENABLED = false;
+       if (!fence()) return;
+     }
+     const sq = state.solvedQuestions || {};
+-    const assigned = Array.isArray(sq.assignedChapters) ? sq.assignedChapters : [];
++    // Exempt subjects: no chapters, no pending prompts, no subject button.
++    const assigned = (Array.isArray(sq.assignedChapters) ? sq.assignedChapters : [])
++      .filter((c) => !isSubjectExempt(c.subject));
+     const entries = Array.isArray(sq.entries) ? sq.entries : [];
++    if (state.solvedSubjectFilter !== "All" && isSubjectExempt(state.solvedSubjectFilter)) {
++      state.solvedSubjectFilter = "All";
++    }
+ 
+     const completedCount = assigned.filter((c) => c.submitted).length;
+     const pendingCount = assigned.filter((c) => !c.submitted).length;
+@@ -3540,7 +3916,7 @@ const LIVE_QUIZ_ENABLED = false;
+ 
+     const subjBar = document.getElementById("sq-subj-bar");
+     if (subjBar) {
+-      const filters = ["All", ...SOLVED_SUBJECTS];
++      const filters = ["All", ...SOLVED_SUBJECTS.filter((s) => !isSubjectExempt(s))];
+       subjBar.innerHTML = filters
+         .map(
+           (s) =>
+@@ -3571,6 +3947,31 @@ const LIVE_QUIZ_ENABLED = false;
+             if (ch.targetQuestions > 0) metaParts.push(`Target: ${ch.targetQuestions} Qs`);
+             if (ch.dueDate) metaParts.push(`Due: ${dayShort(ch.dueDate)}`);
              if (ch.submitted && ch.submittedDate) metaParts.push(`Submitted: ${dayShort(ch.submittedDate)}`);
 +
 +            const materialChips = [];
@@ -453,7 +689,11 @@ index 253e2da..6258030 100644
 +            }
 +
              return `
-@@ -3584,2 +3836,12 @@ const LIVE_QUIZ_ENABLED = false;
+               <div class="sq-chapter-card ${ch.submitted ? "is-done" : "is-pending"}" data-testid="student-chapter-${escapeHtml(ch.chapterId)}">
+                 <div>
+@@ -3582,11 +3983,21 @@ const LIVE_QUIZ_ENABLED = false;
+                   </div>
+                   <div class="sq-chapter-name">${escapeHtml(ch.chapterName)}</div>
                    <div class="sq-chapter-meta">${escapeHtml(metaParts.join(" · ") || "Assigned by Mentor")}</div>
 +                  ${
 +                    materialChips.length
@@ -466,12 +706,17 @@ index 253e2da..6258030 100644
 +                      : ""
 +                  }
                  </div>
-@@ -3588,3 +3850,3 @@ const LIVE_QUIZ_ENABLED = false;
+                 <div class="sq-chapter-actions">
+                   ${
                      ch.proofUrl
 -                      ? `<a href="${escapeHtml(ch.proofUrl)}" target="_blank" rel="noopener noreferrer" class="btn-secondary sm" style="padding:6px 10px; font-size:12px;"><i class="fa-solid fa-file-lines"></i> Sheet</a>`
 +                      ? `<button type="button" class="btn-secondary sm" data-sq-view-proof="${escapeHtml(ch.proofUrl)}" style="padding:6px 10px; font-size:12px;"><i class="fa-solid fa-file-lines"></i> My Sheet</button>`
                        : `<span></span>`
-@@ -3606,2 +3868,47 @@ const LIVE_QUIZ_ENABLED = false;
+                   }
+                   <button type="button" class="${ch.submitted ? "btn-secondary" : "btn-primary"} sm" data-sq-submit-cid="${escapeHtml(ch.chapterId)}" style="padding:7px 14px; font-size:12.5px;">
+@@ -3604,26 +4015,76 @@ const LIVE_QUIZ_ENABLED = false;
+             openSolvedChapterModal(btn.dataset.sqSubmitCid, "");
+           });
          });
 +
 +        $$("[data-sq-open-qp]", chapGrid).forEach((btn) => {
@@ -519,7 +764,7 @@ index 253e2da..6258030 100644
 +          });
 +        });
        }
-@@ -3609,19 +3916,24 @@ const LIVE_QUIZ_ENABLED = false;
+     }
  
 -    document.getElementById("sq-open-modal-btn")?.addEventListener("click", () => {
 -      openSolvedChapterModal(
@@ -560,12 +805,20 @@ index 253e2da..6258030 100644
 +      };
 +    }
  
-@@ -3654,3 +3966,3 @@ const LIVE_QUIZ_ENABLED = false;
+     const histBody = document.getElementById("sq-history-tbody");
+     if (histBody) {
+@@ -3652,7 +4113,7 @@ const LIVE_QUIZ_ENABLED = false;
+               <td><b class="mono">${r.count} Qs</b></td>
+               <td>${
                  r.proofUrl
 -                  ? `<a href="${escapeHtml(r.proofUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-secondary" style="padding:4px 10px;font-size:12px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> View</a>`
 +                  ? `<button type="button" class="btn btn-secondary" data-sq-hist-proof="${escapeHtml(r.proofUrl)}" style="padding:4px 10px;font-size:12px;"><i class="fa-solid fa-arrow-up-right-from-square"></i> View</button>`
                    : "—"
-@@ -3663,2 +3975,8 @@ const LIVE_QUIZ_ENABLED = false;
+               }</td>
+               <td><button type="button" class="btn btn-secondary" data-sq-del="${idx}" style="padding:4px 10px;font-size:12px;color:#B91C1C;">Delete</button></td>
+@@ -3661,6 +4122,12 @@ const LIVE_QUIZ_ENABLED = false;
+             .join("")
+         : `<tr><td colspan="6" class="muted" style="text-align:center; padding:18px;">No solved question submissions yet. Pick a chapter above to submit!</td></tr>`;
  
 +      $$("[data-sq-hist-proof]", histBody).forEach((btn) => {
 +        btn.addEventListener("click", () => {
@@ -574,39 +827,67 @@ index 253e2da..6258030 100644
 +      });
 +
        $$("[data-sq-del]", histBody).forEach((btn) => {
+         btn.addEventListener("click", async () => {
+           const r = flatRows[Number(btn.dataset.sqDel)];
 diff --git a/index.html b/index.html
-index a548f52..8f568eb 100644
+index a548f52..88b341f 100644
 --- a/index.html
 +++ b/index.html
-@@ -25,4 +25,4 @@
+@@ -23,8 +23,8 @@
+ <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" />
+ <meta name="theme-color" content="#1D4ED8">
  
 -<link rel="stylesheet" href="style.css?v=2.9.2">
 -<link rel="stylesheet" href="midnight.css?v=2.9.2">
-+<link rel="stylesheet" href="style.css?v=2.9.7">
-+<link rel="stylesheet" href="midnight.css?v=2.9.7">
++<link rel="stylesheet" href="style.css?v=2.9.8">
++<link rel="stylesheet" href="midnight.css?v=2.9.8">
  
-@@ -910,2 +910,4 @@
+ <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+ </head>
+@@ -775,6 +775,7 @@
+         <div><span>Batch</span><b id="p-batch">—</b></div>
+         <div><span>Target hours / week</span><b id="p-target">70</b></div>
+         <div><span>Total study hours</span><b id="p-total">—</b></div>
++        <div><span>Exemptions</span><b id="p-exemptions" style="font-weight:600;">—</b></div>
+       </div>
+     </div>
+   </div>
+@@ -908,6 +909,8 @@
+       <select id="sq-input-chapter" data-testid="sq-input-chapter" style="width:100%; height:44px; border-radius:12px; padding:0 12px;"></select>
+     </div>
  
 +    <div id="sq-chapter-material-banner" style="display:none; margin-bottom:14px; padding:10px 12px; border-radius:12px; border:1px solid #BFDBFE; background:#EFF6FF; font-size:12.5px;"></div>
 +
      <div class="field" id="sq-manual-subject-wrap">
-@@ -950,3 +952,3 @@
+       <span class="field-label">Subject (DT &amp; GST Separate)</span>
+       <select id="sq-input-subject" data-testid="sq-input-subject" style="width:100%; height:44px; border-radius:12px; padding:0 12px;">
+@@ -948,7 +951,7 @@
+     </div>
+ 
      <div class="field">
 -      <span class="field-label">Practice Sheet Proof (PDF / Image — Optional)</span>
 +      <span class="field-label" id="sq-proof-label-text">Practice Sheet Proof (PDF / Image — Optional)</span>
        <input type="file" id="sq-input-proof-file" accept="image/*,application/pdf" style="width:100%; padding:8px;">
-@@ -1308,6 +1310,6 @@
+       <div id="sq-proof-existing" class="muted" style="font-size:12px; margin-top:4px;"></div>
+     </div>
+@@ -1306,10 +1309,10 @@
+ <!-- =================== SCRIPTS =================== -->
+ <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js"></script>
 -<script src="api.js?v=2.9.2"></script>
 -<script src="firebase-init.js?v=2.9.2"></script>
 -<script src="learning-data.js?v=2.9.2"></script>
 -<script src="mentor-host.js?v=2.9.2"></script>
-+<script src="api.js?v=2.9.7"></script>
-+<script src="firebase-init.js?v=2.9.7"></script>
-+<script src="learning-data.js?v=2.9.7"></script>
-+<script src="mentor-host.js?v=2.9.7"></script>
++<script src="api.js?v=2.9.8"></script>
++<script src="firebase-init.js?v=2.9.8"></script>
++<script src="learning-data.js?v=2.9.8"></script>
++<script src="mentor-host.js?v=2.9.8"></script>
  <script>
-@@ -1319,13 +1321,16 @@
+   // Provider origins are not exposed to browsers. This guard uses only the
+   // same-origin Cloudflare gateway if the resolver failed to load.
+@@ -1317,17 +1320,20 @@
+     window.MENTOR_API_URL = "/api/mentor";
+   }
  </script>
 -<script src="live-bank-loader.js?v=2.9.2"></script>
 -<script src="mcq-cloud-sync.js?v=2.9.2"></script>
@@ -619,21 +900,51 @@ index a548f52..8f568eb 100644
 -<script src="app-extras.js?v=2.9.2"></script>
 -    <script src="smart-targets-web.js?v=2.9.2"></script>
 -    <script src="app.js?v=2.9.2"></script>
-+<script src="live-bank-loader.js?v=2.9.7"></script>
-+<script src="mcq-cloud-sync.js?v=2.9.7"></script>
-+<script src="mcq-progress-share.js?v=2.9.7"></script>
-+<script src="practice-client.js?v=2.9.7"></script>
-+<script src="receipt-audio-vault.js?v=2.9.7"></script>
-+  <script src="receipt-voice.js?v=2.9.7"></script>
-+<script src="learning-tools.js?v=2.9.7"></script>
-+<script src="web-tests.js?v=2.9.7"></script>
-+<script src="app-extras.js?v=2.9.7"></script>
-+    <script src="smart-targets-web.js?v=2.9.7"></script>
-+    <script src="live-quiz-web.js?v=2.9.7"></script>
-+    <script src="pdf-annotator.js?v=2.9.7"></script>
-+  <script src="app.js?v=2.9.7"></script>
-+  <script type="module" src="companion.js?v=2.9.7"></script>
++<script src="live-bank-loader.js?v=2.9.8"></script>
++<script src="mcq-cloud-sync.js?v=2.9.8"></script>
++<script src="mcq-progress-share.js?v=2.9.8"></script>
++<script src="practice-client.js?v=2.9.8"></script>
++<script src="receipt-audio-vault.js?v=2.9.8"></script>
++  <script src="receipt-voice.js?v=2.9.8"></script>
++<script src="learning-tools.js?v=2.9.8"></script>
++<script src="web-tests.js?v=2.9.8"></script>
++<script src="app-extras.js?v=2.9.8"></script>
++    <script src="smart-targets-web.js?v=2.9.8"></script>
++    <script src="live-quiz-web.js?v=2.9.8"></script>
++    <script src="pdf-annotator.js?v=2.9.8"></script>
++  <script src="app.js?v=2.9.8"></script>
++  <script type="module" src="companion.js?v=2.9.8"></script>
  <script>
+ 
+ if ("serviceWorker" in navigator) {
+@@ -1450,6 +1456,27 @@ if ("serviceWorker" in navigator) {
+   </div>
+ </div>
+ 
++<!-- ================= Submission exemptions popup ================= -->
++<div id="exemption-modal" class="modal-overlay" style="z-index:9600;" hidden>
++  <div class="modal-card" style="max-width:460px; width:92vw; text-align:left; padding:24px;">
++    <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:10px;">
++      <h2 style="margin:0; font-size:18px;">Do you have any exemptions?</h2>
++      <button type="button" class="btn btn-secondary" id="exemption-close" title="Close">
++        <i class="fa-solid fa-xmark"></i>
++      </button>
++    </div>
++    <div id="exemption-chips" style="display:flex; flex-wrap:wrap; gap:8px; margin:14px 0 16px;"></div>
++    <div style="display:flex; gap:10px; margin-bottom:14px;">
++      <button type="button" class="btn btn-primary" id="exemption-save" style="flex:1;">Save selection</button>
++      <button type="button" class="btn btn-secondary" id="exemption-none" style="flex:1;">No exemption</button>
++    </div>
++    <p style="margin:0; font-size:12.5px; line-height:1.5; color:#64748B; background:#F8FAFC; border:1px dashed #CBD5E1; border-radius:10px; padding:10px 12px;">
++      <b>Important:</b> once you select a subject, that subject's resources will be hidden from you
++      and you will not be asked for its submissions. Use <b>No exemption</b> if you submit for every subject.
++    </p>
++  </div>
++</div>
++
+ <script type="module" src="https://unpkg.com/@dotlottie/player-component@2.7.12/dist/dotlottie-player.mjs"></script>
+ 
+ 
 diff --git a/mobile/src/components/LeaveAbsentCard.tsx b/mobile/src/components/LeaveAbsentCard.tsx
 index 5442ca3..0030a91 100644
 --- a/mobile/src/components/LeaveAbsentCard.tsx
@@ -61670,17 +61981,21 @@ index 0000000..97f18b6
 +  };
 +}
 diff --git a/service-worker.js b/service-worker.js
-index 32f8fe8..e0db4f0 100644
+index 32f8fe8..90098c2 100644
 --- a/service-worker.js
 +++ b/service-worker.js
-@@ -45,5 +45,5 @@ if (messaging) {
+@@ -43,9 +43,9 @@ if (messaging) {
+ }
+ 
  // ---------- PWA cache ----------
 -const CACHE_VERSION = "2.9.2"; // Include midnight.css in Cloud Run image + polished Live Quiz & Solved Questions cards
-+const CACHE_VERSION = "2.9.7"; // Case Study + Per-Q Timer + Absent Fix + Target Persistence + 300 Concurrency
++const CACHE_VERSION = "2.9.8"; // Case Study + Per-Q Timer + Absent Fix + Target Persistence + 300 Concurrency
  const CACHE_NAME = `upm-static-${CACHE_VERSION}`;
 -const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
 +const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/smart-targets-web.js", "/live-quiz-web.js", "/icon/icon-192.png", "/icon/icon-512.png"];
  
+ self.addEventListener("install", (event) => {
+   console.log("[SW] install", CACHE_VERSION);
 diff --git a/smart-targets-web.js b/smart-targets-web.js
 index 2e15129..d653f65 100644
 --- a/smart-targets-web.js
@@ -93382,3 +93697,483 @@ pXsT2<!}~2N@JV?Ld4rJ+9lg)S_O(Gxu-q`o6XWdKlK21S{s(Tl{$>CG
 literal 0
 HcmV?d00001
 
+diff --git a/mobile/src/components/ExemptionPrompt.tsx b/mobile/src/components/ExemptionPrompt.tsx
+new file mode 100644
+index 0000000..2e280b9
+--- /dev/null
++++ b/mobile/src/components/ExemptionPrompt.tsx
+@@ -0,0 +1,180 @@
++import { Ionicons } from '@expo/vector-icons';
++import React, { useEffect, useState } from 'react';
++import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
++import { colors, radius, spacing } from '../theme';
++import {
++  EXEMPTION_SUBJECTS,
++  closeExemptionPrompt,
++  getExemptionsState,
++  isPromptOpen,
++  loadExemptions,
++  saveExemptions,
++  subscribeExemptions,
++  subscribePrompt,
++} from '../services/exemptions';
++
++/**
++ * "Do you have any exemptions?" — first-run popup (and re-openable from
++ * Profile). Selecting subjects hides those subjects' resources and stops
++ * their submission reminders; "No exemption" submits for everything.
++ */
++export const ExemptionPrompt = () => {
++  const [open, setOpen] = useState(isPromptOpen());
++  const [picked, setPicked] = useState<string[]>([]);
++  const [saving, setSaving] = useState(false);
++  const [error, setError] = useState('');
++
++  useEffect(() => {
++    const offPrompt = subscribePrompt(() => {
++      const next = isPromptOpen();
++      if (next) setPicked(getExemptionsState().subjects.slice());
++      setOpen(next);
++    });
++    const offEx = subscribeExemptions(() => {
++      if (isPromptOpen()) setPicked(getExemptionsState().subjects.slice());
++    });
++    loadExemptions().then((st) => {
++      if (!st.seen) {
++        setPicked([]);
++        setOpen(true); // first launch after install — must answer
++      }
++    }).catch(() => undefined);
++    return () => { offPrompt(); offEx(); };
++  }, []);
++
++  const toggle = (subject: string) =>
++    setPicked((prev) => (prev.includes(subject) ? prev.filter((s) => s !== subject) : [...prev, subject]));
++
++  const submit = async (subjects: string[]) => {
++    setSaving(true);
++    setError('');
++    try {
++      await saveExemptions(subjects);
++      closeExemptionPrompt();
++      setOpen(false);
++    } catch (e) {
++      setError(e instanceof Error ? e.message : 'Could not save your exemptions. Please try again.');
++    } finally {
++      setSaving(false);
++    }
++  };
++
++  return (
++    <Modal visible={open} transparent animationType="fade" onRequestClose={() => { /* must answer or dismiss via X (asks again next launch) */ }}>
++      <View style={styles.overlay}>
++        <View style={styles.card}>
++          <View style={styles.header}>
++            <Text style={styles.title}>Do you have any exemptions?</Text>
++            <Pressable
++              accessibilityLabel="Close"
++              onPress={() => { closeExemptionPrompt(); setOpen(false); }}
++              style={styles.closeBtn}
++              hitSlop={10}
++            >
++              <Ionicons name="close" size={20} color={colors.muted} />
++            </Pressable>
++          </View>
++
++          <View style={styles.chips}>
++            {EXEMPTION_SUBJECTS.map((subject) => {
++              const active = picked.includes(subject);
++              return (
++                <Pressable
++                  key={subject}
++                  onPress={() => toggle(subject)}
++                  style={[styles.chip, active && styles.chipActive]}
++                >
++                  <Text style={[styles.chipText, active && styles.chipTextActive]}>{subject}</Text>
++                </Pressable>
++              );
++            })}
++          </View>
++
++          <View style={styles.actions}>
++            <Pressable
++              disabled={saving}
++              onPress={() => submit(picked)}
++              style={({ pressed }) => [styles.primaryBtn, (saving || pressed) && styles.primaryBtnPressed]}
++            >
++              <Text style={styles.primaryBtnText}>{saving ? 'Saving…' : 'Save selection'}</Text>
++            </Pressable>
++            <Pressable
++              disabled={saving}
++              onPress={() => submit([])}
++              style={({ pressed }) => [styles.secondaryBtn, pressed && styles.secondaryBtnPressed]}
++            >
++              <Text style={styles.secondaryBtnText}>No exemption</Text>
++            </Pressable>
++          </View>
++
++          {!!error && <Text style={styles.error}>{error}</Text>}
++
++          <View style={styles.noteBox}>
++            <Text style={styles.note}>
++              <Text style={{ fontWeight: '700', color: '#334155' }}>Important: </Text>
++              once you select a subject, that subject's resources will be hidden from you and you
++              will not be asked for its submissions. Use <Text style={{ fontWeight: '700' }}>No exemption</Text>{' '}
++              if you submit for every subject.
++            </Text>
++          </View>
++        </View>
++      </View>
++    </Modal>
++  );
++};
++
++const styles = StyleSheet.create({
++  overlay: {
++    flex: 1,
++    backgroundColor: 'rgba(15, 23, 42, 0.55)',
++    justifyContent: 'center',
++    paddingHorizontal: spacing.lg ?? 20,
++  },
++  card: {
++    backgroundColor: '#fff',
++    borderRadius: radius.lg ?? 18,
++    padding: 22,
++    maxWidth: 460,
++    width: '100%',
++    alignSelf: 'center',
++    elevation: 8,
++    shadowColor: '#0F172A',
++    shadowOpacity: 0.25,
++    shadowRadius: 18,
++    shadowOffset: { width: 0, height: 8 },
++  },
++  header: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 12 },
++  title: { fontSize: 17, fontWeight: '800', color: '#0F172A', flex: 1 },
++  closeBtn: { padding: 4 },
++  chips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 16, marginBottom: 18 },
++  chip: {
++    borderWidth: 1.5,
++    borderColor: '#CBD5E1',
++    backgroundColor: '#F8FAFC',
++    borderRadius: 999,
++    paddingHorizontal: 14,
++    paddingVertical: 8,
++  },
++  chipActive: { backgroundColor: colors.primarySoft || '#E4EDFF', borderColor: colors.primary },
++  chipText: { fontSize: 13.5, fontWeight: '600', color: '#475569' },
++  chipTextActive: { color: colors.primary },
++  actions: { flexDirection: 'row', gap: 10, marginBottom: 14 },
++  primaryBtn: { flex: 1, backgroundColor: colors.primary, borderRadius: radius.md ?? 12, paddingVertical: 13, alignItems: 'center' },
++  primaryBtnPressed: { opacity: 0.85 },
++  primaryBtnText: { color: '#fff', fontWeight: '700', fontSize: 14.5 },
++  secondaryBtn: { flex: 1, backgroundColor: '#F1F5F9', borderRadius: radius.md ?? 12, paddingVertical: 13, alignItems: 'center', borderWidth: 1, borderColor: '#CBD5E1' },
++  secondaryBtnPressed: { backgroundColor: '#E2E8F0' },
++  secondaryBtnText: { color: '#334155', fontWeight: '700', fontSize: 14.5 },
++  error: { color: '#DC2626', fontSize: 12.5, marginBottom: 10 },
++  noteBox: {
++    backgroundColor: '#F8FAFC',
++    borderStyle: 'dashed',
++    borderWidth: 1,
++    borderColor: '#CBD5E1',
++    borderRadius: 12,
++    padding: 12,
++  },
++  note: { fontSize: 12.5, lineHeight: 18, color: '#64748B' },
++});
++
++export default ExemptionPrompt;
+diff --git a/mobile/src/screens/NotesScreen.tsx b/mobile/src/screens/NotesScreen.tsx
+index 7eb0bc3..d213107 100644
+--- a/mobile/src/screens/NotesScreen.tsx
++++ b/mobile/src/screens/NotesScreen.tsx
+@@ -8,6 +8,7 @@ import { useAuth } from '../context/AuthContext';
+ import { useData } from '../context/DataContext';
+ import { colors, radius, spacing } from '../theme';
+ import { CaGroup, caGroupDetails, groupsForStudent, subjectGroup } from '../utils/caGroups';
++import { isSubjectExempt, subscribeExemptions } from '../services/exemptions';
+ 
+ const FREE_NOTES_URL = (process.env.EXPO_PUBLIC_FREE_NOTES_URL || '').trim();
+ 
+@@ -25,6 +26,9 @@ export const NotesScreen = () => {
+   const allowedGroups = useMemo(() => groupsForStudent(student?.group), [student?.group]);
+   const [selectedGroup, setSelectedGroup] = useState<CaGroup>(allowedGroups[0]);
+   const [query, setQuery] = useState('');
++  // Re-render when exemptions load/change so exempt subject folders disappear.
++  const [, bumpExemptions] = useState(0);
++  useEffect(() => subscribeExemptions(() => bumpExemptions((v) => v + 1)), []);
+ 
+   useEffect(() => {
+     if (!allowedGroups.includes(selectedGroup)) setSelectedGroup(allowedGroups[0]);
+@@ -37,14 +41,14 @@ export const NotesScreen = () => {
+   }, [backendMode, refreshNotes]));
+ 
+   const groupCounts = useMemo(() => ({
+-    'Group I': data.studyNotes.filter((note) => subjectGroup(note.subject) === 'Group I').length,
+-    'Group II': data.studyNotes.filter((note) => subjectGroup(note.subject) === 'Group II').length,
++    'Group I': data.studyNotes.filter((note) => subjectGroup(note.subject) === 'Group I' && !isSubjectExempt(note.subject)).length,
++    'Group II': data.studyNotes.filter((note) => subjectGroup(note.subject) === 'Group II' && !isSubjectExempt(note.subject)).length,
+   }), [data.studyNotes]);
+ 
+   const subjectFolders = useMemo(() => {
+     const result: Record<string, number> = {};
+     data.studyNotes
+-      .filter((note) => subjectGroup(note.subject) === selectedGroup)
++      .filter((note) => subjectGroup(note.subject) === selectedGroup && !isSubjectExempt(note.subject))
+       .forEach((note) => {
+         const subject = note.subject?.trim() || 'Other';
+         result[subject] = (result[subject] || 0) + 1;
+diff --git a/mobile/src/screens/ProfileScreen.tsx b/mobile/src/screens/ProfileScreen.tsx
+index 16ca59d..b06439e 100644
+--- a/mobile/src/screens/ProfileScreen.tsx
++++ b/mobile/src/screens/ProfileScreen.tsx
+@@ -6,6 +6,7 @@ import { saveWhatsAppNumber } from '../api/reformApi';
+ import { SafeAreaView } from 'react-native-safe-area-context';
+ import { Card, InitialsAvatar, PrimaryButton } from '../components/ui';
+ import { useAuth } from '../context/AuthContext';
++import { getExemptionsState, isSubjectExempt, loadExemptions, requestExemptionPrompt, subscribeExemptions } from '../services/exemptions';
+ import { useData } from '../context/DataContext';
+ import { useNotifications } from '../context/NotificationsContext';
+ import { useProgressSync } from '../context/ProgressSyncContext';
+@@ -28,6 +29,14 @@ const MenuRow = ({ icon, title, subtitle, onPress }: { icon: keyof typeof Ionico
+ );
+ 
+ export const ProfileScreen = () => {
++  const [, bumpExemptions] = React.useState(0);
++  React.useEffect(() => subscribeExemptions(() => bumpExemptions((v) => v + 1)), []);
++  React.useEffect(() => { loadExemptions().catch(() => undefined); }, []);
++  const exState = getExemptionsState();
++  const exLabel = !exState.loaded ? 'Loading…'
++    : exState.subjects.length ? exState.subjects.join(', ')
++    : exState.seen ? 'None (all subjects)' : 'Not set';
++
+   const navigation = useNavigation<any>();
+   const { student, logout, backendMode } = useAuth();
+   const [waNumber, setWaNumber] = useState('');
+@@ -128,6 +137,9 @@ export const ProfileScreen = () => {
+           <InfoRow icon="people-outline" label="Batch" value={student?.batch} />
+           <View style={styles.line} />
+           <InfoRow icon="flag-outline" label="Attempt" value={student?.attempt} />
++          <Pressable onPress={requestExemptionPrompt} style={({ pressed }) => pressed && { opacity: 0.7 }}>
++            <InfoRow icon="shield-checkmark-outline" label="Exemptions" value={exLabel} />
++          </Pressable>
+         </Card>
+ 
+         <Text style={styles.sectionTitle}>WhatsApp</Text>
+diff --git a/mobile/src/services/exemptions.ts b/mobile/src/services/exemptions.ts
+new file mode 100644
+index 0000000..b5a2698
+--- /dev/null
++++ b/mobile/src/services/exemptions.ts
+@@ -0,0 +1,130 @@
++import AsyncStorage from '@react-native-async-storage/async-storage';
++import { config } from '../config';
++import { getSavedSession } from '../storage/session';
++
++/**
++ * Subject-wise submission exemptions (same contract as the web dashboard):
++ * the "Do you have any exemptions?" popup saves the student's subject list;
++ * selected subjects hide their resources and stop submission reminders.
++ * "No exemption" saves an empty list (asks for every subject).
++ */
++export const EXEMPTION_SUBJECTS = [
++  'Accounts', 'Law', 'DT', 'GST', 'Costing', 'Audit', 'FM', 'SM',
++] as const;
++
++const CACHE_KEY = 'ump_mobile_exemptions_v1';
++
++export type ExemptionsState = {
++  loaded: boolean;
++  seen: boolean;
++  subjects: string[];
++};
++
++let state: ExemptionsState = { loaded: false, seen: true, subjects: [] };
++const listeners = new Set<() => void>();
++let promptOpen = false;
++const promptListeners = new Set<() => void>();
++
++const emit = () => listeners.forEach((fn) => fn());
++
++export const subscribeExemptions = (fn: () => void) => {
++  listeners.add(fn);
++  return () => { listeners.delete(fn); };
++};
++
++export const getExemptionsState = (): ExemptionsState => state;
++
++export const isSubjectExempt = (subject?: string | null): boolean =>
++  !!subject && state.subjects.includes(subject);
++
++export const subscribePrompt = (fn: () => void) => {
++  promptListeners.add(fn);
++  return () => { promptListeners.delete(fn); };
++};
++
++export const isPromptOpen = () => promptOpen;
++
++export const requestExemptionPrompt = () => {
++  promptOpen = true;
++  promptListeners.forEach((fn) => fn());
++};
++
++export const closeExemptionPrompt = () => {
++  promptOpen = false;
++  promptListeners.forEach((fn) => fn());
++};
++
++async function xhrJson<T>(url: string, init: { method?: 'GET' | 'POST'; body?: unknown } = {}): Promise<T> {
++  const session = await getSavedSession();
++  return new Promise((resolve, reject) => {
++    const xhr = new XMLHttpRequest();
++    xhr.open(init.method || 'GET', url, true);
++    xhr.timeout = 20000;
++    xhr.setRequestHeader('Content-Type', 'application/json');
++    if (session?.studentId) {
++      xhr.setRequestHeader('X-Student-Id', session.studentId);
++      xhr.setRequestHeader('X-Session-Password', session.password || '');
++    }
++    xhr.onload = () => {
++      try {
++        const data = JSON.parse(xhr.responseText || '{}');
++        if (xhr.status < 200 || xhr.status >= 300) {
++          reject(new Error((data && data.detail) || `Request failed (${xhr.status}).`));
++          return;
++        }
++        resolve(data as T);
++      } catch {
++        reject(new Error(`Server returned an unreadable response (HTTP ${xhr.status || 0}).`));
++      }
++    };
++    xhr.onerror = () => reject(new Error('Network error. Please try again.'));
++    xhr.ontimeout = () => reject(new Error('Request timed out. Please try again.'));
++    xhr.send(init.body === undefined ? undefined : JSON.stringify(init.body));
++  });
++}
++
++const endpoint = () => `${config.mentorApiUrl}/api/student-dashboard/exemptions/me`;
++
++async function persist(next: ExemptionsState) {
++  state = next;
++  emit();
++  try {
++    await AsyncStorage.setItem(CACHE_KEY, JSON.stringify({ seen: next.seen, subjects: next.subjects }));
++  } catch { /* cache is best-effort */ }
++}
++
++/** Fast paint from cache, then refresh from the server. */
++export async function loadExemptions(): Promise<ExemptionsState> {
++  if (!state.loaded) {
++    try {
++      const raw = await AsyncStorage.getItem(CACHE_KEY);
++      if (raw) {
++        const cached = JSON.parse(raw);
++        state = { loaded: true, seen: !!cached.seen, subjects: Array.isArray(cached.subjects) ? cached.subjects : [] };
++        emit();
++      }
++    } catch { /* ignore corrupt cache */ }
++  }
++  const session = await getSavedSession();
++  if (!config.mentorApiUrl || !session?.studentId) return state;
++  try {
++    const data = await xhrJson<{ subjects?: string[]; seen?: boolean }>(endpoint());
++    await persist({ loaded: true, seen: !!data.seen, subjects: Array.isArray(data.subjects) ? data.subjects : [] });
++  } catch { /* offline: keep cached state */ }
++  return state;
++}
++
++export async function saveExemptions(subjects: string[]): Promise<ExemptionsState> {
++  const clean = EXEMPTION_SUBJECTS.filter((s) => subjects.includes(s)) as string[];
++  const data = await xhrJson<{ subjects?: string[]; seen?: boolean }>(endpoint(), {
++    method: 'POST',
++    body: { subjects: clean },
++  });
++  const next: ExemptionsState = {
++    loaded: true,
++    seen: true,
++    subjects: Array.isArray(data.subjects) ? data.subjects : clean,
++  };
++  await persist(next);
++  return next;
++}
+diff --git a/mobile/src/navigation/AppNavigator.tsx b/mobile/src/navigation/AppNavigator.tsx
+index 8277b88..83920bb 100644
+--- a/mobile/src/navigation/AppNavigator.tsx
++++ b/mobile/src/navigation/AppNavigator.tsx
+@@ -44,6 +44,7 @@ import { LiveQuizResultScreen } from '../screens/livequiz/LiveQuizResultScreen';
+ import { LiveQuizReviewScreen } from '../screens/livequiz/LiveQuizReviewScreen';
+ import '../services/liveQuiz';
+ import { notificationLink } from '../services/pushNotifications';
++import { ExemptionPrompt } from '../components/ExemptionPrompt';
+ import { colors, radius } from '../theme';
+ import type { MainTabParamList, RootStackParamList } from './types';
+ 
+@@ -257,6 +258,7 @@ export const AppNavigator = () => {
+           </>
+         )}
+       </RootStack.Navigator>
++      {student && !requiresPasswordChange ? <ExemptionPrompt /> : null}
+     </NavigationContainer>
+   );
+ };
+diff --git a/mobile/src/screens/SolvedQuestionsScreen.tsx b/mobile/src/screens/SolvedQuestionsScreen.tsx
+index c7e8356..f83ef67 100644
+--- a/mobile/src/screens/SolvedQuestionsScreen.tsx
++++ b/mobile/src/screens/SolvedQuestionsScreen.tsx
+@@ -20,6 +20,7 @@ import {
+ } from 'react-native';
+ import { SafeAreaView } from 'react-native-safe-area-context';
+ import { api } from '../api/client';
++import { isSubjectExempt, subscribeExemptions } from '../services/exemptions';
+ import { PrivateProofViewer } from '../components/PrivateProofViewer';
+ import { Card, Chip, EmptyState, ErrorBanner, FormInput, PrimaryButton } from '../components/ui';
+ import { useAuth } from '../context/AuthContext';
+@@ -97,6 +98,12 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+   const [refreshing, setRefreshing] = useState(false);
+   const [error, setError] = useState('');
+   const [subjectFilter, setSubjectFilter] = useState<string>(route.params?.subject || 'All');
++  // Re-render when exemptions load/change so filters hide exempt subjects.
++  const [, bumpExemptions] = useState(0);
++  useEffect(() => subscribeExemptions(() => bumpExemptions((v) => v + 1)), []);
++  useEffect(() => {
++    if (subjectFilter !== 'All' && isSubjectExempt(subjectFilter)) setSubjectFilter('All');
++  }, [subjectFilter]);
+   const [proofViewer, setProofViewer] = useState<PrivateProof | null>(null);
+ 
+   // Submit modal state
+@@ -169,7 +176,8 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+   }, [openSubmitModal, route.params?.chapterId, summary.assignedChapters]);
+ 
+   const assigned = useMemo(
+-    () => (Array.isArray(summary.assignedChapters) ? summary.assignedChapters : []),
++    () => (Array.isArray(summary.assignedChapters) ? summary.assignedChapters : [])
++      .filter((c) => !isSubjectExempt(c.subject)), // exempt subjects: no prompts
+     [summary.assignedChapters],
+   );
+   const completedCount = useMemo(() => assigned.filter((c) => c.submitted).length, [assigned]);
+@@ -192,6 +200,7 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+     (summary.entries || []).forEach((dayEntry) => {
+       (dayEntry.items || []).forEach((item) => {
+         if (subjectFilter !== 'All' && item.subject !== subjectFilter) return;
++        if (isSubjectExempt(item.subject)) return;
+         out.push({
+           date: dayEntry.date,
+           subject: item.subject,
+@@ -447,7 +456,7 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+         </View>
+ 
+         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterRow}>
+-          {['All', ...SOLVED_SUBJECTS].map((subj) => (
++          {['All', ...SOLVED_SUBJECTS.filter((subj) => !isSubjectExempt(subj))].map((subj) => (
+             <Chip
+               key={subj}
+               label={subj === 'All' ? 'All Subjects' : subj}
+@@ -696,7 +705,7 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+                 <>
+                   <Text style={styles.fieldLabel}>Subject (DT &amp; GST Separate) *</Text>
+                   <View style={styles.subjGrid}>
+-                    {SOLVED_SUBJECTS.map((subj) => (
++                    {SOLVED_SUBJECTS.filter((subj) => !isSubjectExempt(subj)).map((subj) => (
+                       <Chip
+                         key={subj}
+                         label={subj}

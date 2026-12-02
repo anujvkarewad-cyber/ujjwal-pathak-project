@@ -37,6 +37,7 @@ STUDENT_ADMIN_AUDIT = "student_admin_audit"
 DASHBOARD_SHARED = "dashboard_shared"
 DASHBOARD_STUDENTS = "dashboard_students"
 STUDENT_SOLVED_SHEETS = "student_solved_sheets"
+STUDENT_EXEMPTIONS = "student_exemptions"  # subject-wise submission exemptions (popup)
 SOLVED_QUESTION_CHAPTERS = "solved_question_chapters"
 SOLVED_CHAPTER_FILES = "solved_chapter_files"
 LIVE_QUIZZES = "live_quizzes"
@@ -133,6 +134,7 @@ async def ensure_indexes():
     )
     await db[STUDENT_MCQ_ATTEMPTS].create_index([("studentId", 1), ("completedAt", -1)])
     await db[STUDENT_ACCOUNTS].create_index("studentId", unique=True)
+    await db[STUDENT_EXEMPTIONS].create_index("studentId", unique=True)
     await db[STUDENT_ADMIN_AUDIT].create_index([("studentId", 1), ("at", -1)])
     await db[DASHBOARD_STUDENTS].create_index("studentId", unique=True)
     await db[STUDENT_SOLVED_SHEETS].create_index([("studentId", 1), ("date", 1)], unique=True)
