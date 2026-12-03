@@ -41,7 +41,11 @@ STUDENT_LEAVE = "student_leave"
 STUDENT_ABSENT = "student_absent"
 
 MAX_LEAVE_DAYS = 21  # one request can cover at most this many days
-BACKFILL_DAYS = 3  # "absent the" is usually said 1-3 days later
+# Absent has NO backfill window (owner decision 3 Dec 2026): students explain
+# "absent the" any time later, so any past day can be marked absent. The
+# constant only limits how far back a *leave* range may start, and how far
+# back the status view still lists finished leaves.
+BACKFILL_DAYS = 3
 REASON_MAX = 160
 
 router = APIRouter(prefix="/api/attendance", tags=["attendance"])
@@ -108,18 +112,17 @@ async def mark_absent(
     source: str = "student",
     actor: str = "",
 ) -> dict:
-    """Create/replace the absent entry for one day (today or up to 3 days back)."""
+    """Create/replace the absent entry for one day (any day up to today).
+
+    No backfill window: the owner removed the old 3-day cap on 3 Dec 2026 so
+    students can report an absence as late as they remember it.
+    """
     sid = _clean_sid(student_id)
     await _ensure_student(db, sid)
     target = _parse_day(day) or _today()
     today = _today()
     if target > today:
         raise HTTPException(status_code=400, detail="Aaj se aage ki date nahi chun sakte.")
-    if (today - target).days > BACKFILL_DAYS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Sirf pichle {BACKFILL_DAYS} din tak hi absent mark kar sakte hain.",
-        )
     if await _leave_covers(db, sid, target):
         # Already on leave that day - no need for a second record.
         return {

@@ -946,24 +946,54 @@ index a548f52..88b341f 100644
  
  
 diff --git a/mobile/src/components/LeaveAbsentCard.tsx b/mobile/src/components/LeaveAbsentCard.tsx
-index 5442ca3..0030a91 100644
+index 5442ca3..564c33c 100644
 --- a/mobile/src/components/LeaveAbsentCard.tsx
 +++ b/mobile/src/components/LeaveAbsentCard.tsx
-@@ -1,3 +1,3 @@
+@@ -1,5 +1,5 @@
  import { Ionicons } from '@expo/vector-icons';
 -import React, { useCallback, useEffect, useMemo, useState } from 'react';
 +import React, { useCallback, useEffect, useState } from 'react';
  import {
-@@ -42,3 +42,3 @@ const addDays = (base: Date, days: number) => {
+   ActivityIndicator,
+   Alert,
+@@ -22,13 +22,15 @@ import { getSessionGeneration } from '../storage/session';
+  *
+  * Students disappear from the tracker and only explain later ("absent the").
+  * This card sits on top of the tracker list so they can say it themselves:
+- *   - I was absent        -> pick the day (today or up to 3 days back) + reason
++ *   - I was absent        -> pick ANY past day on a tiny month grid + reason
++ *                            (the old 3-day backfill cap is gone, 3 Dec 2026)
+  *   - Going on leave      -> start day + how many days (2/3/4...) + reason
+  * The mentor tracker then shows Leave / Absent instead of Missed, the days stay
+  * out of the attendance % and the night reminders skip them.
+  *
+- * Dates are deliberately chip-based (no native date-picker dependency) so the
+- * whole flow works on every Android build we ship.
++ * Leave stays chip-based and the absent day picker is a self-contained month
++ * grid — no native date-picker dependency — so the whole flow works on every
++ * Android build we ship.
+  */
+ 
+ const shortDate = (iso: string) => {
+@@ -40,19 +42,120 @@ const shortDate = (iso: string) => {
+ 
+ const addDays = (base: Date, days: number) => {
    const next = new Date(base.getTime());
 -  next.setDate(next.getDate() + days);
 +  next.setUTCDate(next.getUTCDate() + days);
    return next;
-@@ -47,3 +47,11 @@ const addDays = (base: Date, days: number) => {
+ };
+ 
  const isoOf = (date: Date) =>
 -  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 +  `${date.getUTCFullYear()}-${String(date.getUTCMonth() + 1).padStart(2, '0')}-${String(date.getUTCDate()).padStart(2, '0')}`;
-+
+ 
+-const ABSENT_OPTIONS = [
+-  { label: 'Today', offset: 0 },
+-  { label: 'Yesterday', offset: 1 },
+-  { label: '2 days ago', offset: 2 },
+-  { label: '3 days ago', offset: 3 },
+-];
 +/** Current calendar day anchored to IST (+05:30), computed fresh so midnight rollover never stales. */
 +const istToday = () => {
 +  const shifted = new Date(Date.now() + 19800000);
@@ -971,27 +1001,155 @@ index 5442ca3..0030a91 100644
 +};
 +
 +const addUtcDays = addDays;
++
++const WEEKDAYS = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
++
++const monthStartOf = (iso: string) => {
++  const [y, m] = iso.split('-').map(Number);
++  return new Date(Date.UTC(y, m - 1, 1));
++};
++
++/**
++ * Tiny month grid for picking ANY past day — the owner removed the old
++ * 3-day absent cap on 3 Dec 2026, so students can explain "absent the"
++ * whenever they remember it. Pure UTC math against IST-anchored ISO strings;
++ * no native date-picker dependency, so it ships on every Android build.
++ */
++const MiniCalendar = ({
++  selected,
++  onSelect,
++}: {
++  selected: string;
++  onSelect: (iso: string) => void;
++}) => {
++  const todayIso = isoOf(istToday());
++  const [month, setMonth] = useState(() => monthStartOf(selected || todayIso));
++  const year = month.getUTCFullYear();
++  const monthIndex = month.getUTCMonth();
++  const firstWeekday = new Date(Date.UTC(year, monthIndex, 1)).getUTCDay();
++  const daysInMonth = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
++  const cells: (string | null)[] = [
++    ...Array.from({ length: firstWeekday }, () => null),
++    ...Array.from(
++      { length: daysInMonth },
++      (_, i) =>
++        `${year}-${String(monthIndex + 1).padStart(2, '0')}-${String(i + 1).padStart(2, '0')}`,
++    ),
++  ];
++  const atCurrentMonth =
++    year === Number(todayIso.slice(0, 4)) && monthIndex === Number(todayIso.slice(5, 7)) - 1;
++  const shiftMonth = (delta: number) => setMonth(new Date(Date.UTC(year, monthIndex + delta, 1)));
++
++  return (
++    <View style={styles.cal}>
++      <View style={styles.calHead}>
++        <Pressable onPress={() => shiftMonth(-1)} hitSlop={8} style={styles.calNav}>
++          <Ionicons name="chevron-back" size={16} color={colors.primary} />
++        </Pressable>
++        <Text style={styles.calTitle}>
++          {month.toLocaleDateString('en-IN', { month: 'long', year: 'numeric', timeZone: 'UTC' })}
++        </Text>
++        <Pressable
++          onPress={() => shiftMonth(1)}
++          hitSlop={8}
++          disabled={atCurrentMonth}
++          style={styles.calNav}
++        >
++          <Ionicons
++            name="chevron-forward"
++            size={16}
++            color={atCurrentMonth ? colors.muted : colors.primary}
++          />
++        </Pressable>
++      </View>
++      <View style={styles.calWeek}>
++        {WEEKDAYS.map((d, i) => (
++          <Text key={`${d}-${i}`} style={styles.calWeekday}>
++            {d}
++          </Text>
++        ))}
++      </View>
++      <View style={styles.calGrid}>
++        {cells.map((iso, i) => {
++          if (!iso) return <View key={`blank-${i}`} style={styles.calCell} />;
++          const disabled = iso > todayIso;
++          const isSelected = iso === selected;
++          return (
++            <Pressable
++              key={iso}
++              disabled={disabled}
++              onPress={() => onSelect(iso)}
++              style={[
++                styles.calCell,
++                isSelected && styles.calCellSelected,
++                disabled && styles.calCellDisabled,
++              ]}
++            >
++              <Text
++                style={[
++                  styles.calDay,
++                  isSelected && styles.calDaySelected,
++                  disabled && styles.calDayDisabled,
++                ]}
++              >
++                {Number(iso.slice(8, 10))}
++              </Text>
++            </Pressable>
++          );
++        })}
++      </View>
++    </View>
++  );
++};
  
-@@ -101,3 +109,3 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
+ const LEAVE_START_OPTIONS = [
+   { label: 'Today', offset: 0 },
+@@ -68,7 +171,7 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
+   const [status, setStatus] = useState<AttendanceStatus | null>(null);
+   const [loading, setLoading] = useState(false);
+   const [mode, setMode] = useState<'none' | 'absent' | 'leave'>('none');
+-  const [absentOffset, setAbsentOffset] = useState(0);
++  const [absentDate, setAbsentDate] = useState(() => isoOf(istToday()));
+   const [leaveStart, setLeaveStart] = useState(0);
+   const [leaveDays, setLeaveDays] = useState(3);
+   const [reason, setReason] = useState('');
+@@ -99,10 +202,8 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
+     void load();
+   }, [load]);
  
 -  const today = useMemo(() => new Date(), []);
+-  const backfillDays = status?.limits?.backfillDays ?? 3;
 +  const today = istToday();
-   const backfillDays = status?.limits?.backfillDays ?? 3;
-@@ -112,4 +120,4 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
+   const maxLeaveDays = status?.limits?.maxLeaveDays ?? 21;
+-  const absentOptions = ABSENT_OPTIONS.filter((option) => option.offset <= backfillDays);
+   const lengths = LEAVE_LENGTHS.filter((value) => value <= maxLeaveDays);
+ 
+   const ownStatus = status?.studentId === studentId ? status : null;
+@@ -110,8 +211,8 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
+   const upcomingLeave =
+     activeLeave || ownStatus?.leaves?.find((row) => row.from > (ownStatus?.today || '')) || null;
  
 -  const startIso = isoOf(addDays(today, leaveStart));
 -  const endIso = isoOf(addDays(today, leaveStart + Math.max(0, leaveDays - 1)));
 +  const startIso = isoOf(addUtcDays(today, leaveStart));
 +  const endIso = isoOf(addUtcDays(today, leaveStart + Math.max(0, leaveDays - 1)));
  
-@@ -125,3 +133,5 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
+   const close = () => {
+     setMode('none');
+@@ -123,7 +224,9 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
+     if (!studentId) return;
+     setSaving(true);
      setError('');
 -    const dateIso = isoOf(addDays(today, absentOffset));
-+    // Subtract `absentOffset` from fresh IST today so "Yesterday" / "2 days ago" / "3 days ago"
-+    // map to past calendar days (-1, -2, -3), never future days (+1, +2, +3).
-+    const dateIso = isoOf(addUtcDays(istToday(), -Math.abs(absentOffset)));
++    // The calendar only ever offers days up to IST-today, so the picked ISO
++    // day is saved as-is — no offset math, no future days.
++    const dateIso = absentDate;
      try {
-@@ -148,5 +158,8 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
+       await api.markAbsent(studentId, { date: dateIso, reason: reason.trim() });
+       setNotice(`Absent marked for ${shortDate(dateIso)}. Saved — your mentor can see it.`);
+@@ -146,15 +249,18 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
+     if (!studentId) return;
+     setSaving(true);
      setError('');
 +    const baseToday = istToday();
 +    const freshStartIso = isoOf(addUtcDays(baseToday, leaveStart));
@@ -1002,11 +1160,89 @@ index 5442ca3..0030a91 100644
 +      await api.requestLeave(studentId, { from: freshStartIso, to: freshEndIso, reason: reason.trim() });
 +      setNotice(`Leave saved: ${shortDate(freshStartIso)} – ${shortDate(freshEndIso)}. Your mentor can see it.`);
        close();
-@@ -156,3 +169,3 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
+       await load();
+       onChanged?.();
+       Alert.alert(
          'Leave saved',
 -        `Leave saved: ${shortDate(startIso)} to ${shortDate(endIso)}.\nYour mentor sees these days as "Leave" in the dashboard.`,
 +        `Leave saved: ${shortDate(freshStartIso)} to ${shortDate(freshEndIso)}.\nYour mentor sees these days as "Leave" in the dashboard.`,
        );
+     } catch (err) {
+       setError((err as Error)?.message || 'Could not save. Please try again.');
+@@ -281,6 +387,7 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
+           variant="secondary"
+           onPress={() => {
+             setMode('absent');
++            setAbsentDate(isoOf(istToday()));
+             setReason('');
+             setError('');
+           }}
+@@ -317,16 +424,10 @@ export const LeaveAbsentCard = ({ onChanged }: { onChanged?: () => void } = {})
+               {mode === 'absent' ? (
+                 <>
+                   <Text style={styles.label}>Day</Text>
+-                  <View style={styles.chips}>
+-                    {absentOptions.map((option) => (
+-                      <Chip
+-                        key={option.label}
+-                        label={option.label}
+-                        selected={absentOffset === option.offset}
+-                        onPress={() => setAbsentOffset(option.offset)}
+-                      />
+-                    ))}
+-                  </View>
++                  <MiniCalendar selected={absentDate} onSelect={setAbsentDate} />
++                  <Text style={styles.calHint}>
++                    Any past day works — mark it whenever you remember.
++                  </Text>
+                 </>
+               ) : (
+                 <>
+@@ -451,6 +552,44 @@ const styles = StyleSheet.create({
+     letterSpacing: 0.4,
+   },
+   chips: { flexDirection: 'row', flexWrap: 'wrap', gap: spacing.xs },
++  cal: {
++    borderRadius: radius.md,
++    borderWidth: 1,
++    borderColor: '#E2E8F0',
++    backgroundColor: colors.surface,
++    padding: spacing.sm,
++    marginTop: spacing.xs,
++  },
++  calHead: {
++    flexDirection: 'row',
++    alignItems: 'center',
++    justifyContent: 'space-between',
++    paddingHorizontal: 4,
++  },
++  calNav: { padding: 4 },
++  calTitle: { fontSize: 13, fontWeight: '800', color: colors.ink },
++  calWeek: { flexDirection: 'row', marginTop: spacing.xs },
++  calWeekday: {
++    width: '14.28%',
++    textAlign: 'center',
++    fontSize: 10,
++    fontWeight: '700',
++    color: colors.muted,
++  },
++  calGrid: { flexDirection: 'row', flexWrap: 'wrap' },
++  calCell: {
++    width: '14.28%',
++    height: 34,
++    alignItems: 'center',
++    justifyContent: 'center',
++    borderRadius: 8,
++  },
++  calCellSelected: { backgroundColor: colors.primary },
++  calCellDisabled: { opacity: 0.3 },
++  calDay: { fontSize: 12.5, fontWeight: '600', color: colors.ink },
++  calDaySelected: { color: '#FFFFFF' },
++  calDayDisabled: { color: colors.muted },
++  calHint: { fontSize: 11.5, color: colors.muted, marginTop: spacing.xs, lineHeight: 15 },
+   rangePill: {
+     flexDirection: 'row',
+     alignItems: 'center',
 diff --git a/mobile/src/components/SmartTargetsPanel.tsx b/mobile/src/components/SmartTargetsPanel.tsx
 index 02200b4..71b0a18 100644
 --- a/mobile/src/components/SmartTargetsPanel.tsx
