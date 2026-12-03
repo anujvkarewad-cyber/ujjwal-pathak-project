@@ -45,7 +45,8 @@ export default function Exemptions() {
   const qc = useQueryClient();
   const [query, setQuery] = useState('');
 
-  const rows = useMemo(() => data?.students || [], [data]);
+  // Backend GET /api/student-dashboard/exemptions returns { subjects, items }.
+  const rows = useMemo(() => data?.items || [], [data]);
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return rows;
