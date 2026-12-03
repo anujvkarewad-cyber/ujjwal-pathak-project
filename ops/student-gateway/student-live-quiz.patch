@@ -9,10 +9,12 @@ index cd56dd1..163eec6 100644
 +COPY three.module.js characters.js animations.js study-desk.js companion.js glb-character.js desk-controls.js annomotion-1253.glb ./
  COPY practice-vendor ./practice-vendor
 diff --git a/api.js b/api.js
-index 30cae9d..dfa5635 100644
+index 30cae9d..c559502 100644
 --- a/api.js
 +++ b/api.js
-@@ -217,2 +217,51 @@ async function readPrivateStudyProof(value) {
+@@ -215,6 +215,55 @@ async function readPrivateStudyProof(value) {
+   if(!size)throw new Error('Proof is empty.');
+   return new Blob(chunks,{type:mimeType});
  }
 +async function readSolvedChapterMaterial(chapterId, role) {
 +  const cleanCid = String(chapterId || '').trim();
@@ -64,11 +66,38 @@ index 30cae9d..dfa5635 100644
 +  return new Blob(chunks, { type: mimeType });
 +}
  
-@@ -296,2 +345,4 @@ window.UMP_API = {
+ window.UMP_API = {
+ 
+@@ -294,10 +343,29 @@ window.UMP_API = {
+ 
+   getPrivateProof(value) { return readPrivateStudyProof(value); },
  
 +  getSolvedChapterMaterial(chapterId, role) { return readSolvedChapterMaterial(chapterId, role); },
 +
    deleteStudyLog(studentId, entry) {
+     return callAPI("deleteStudyLog", { studentId, ...entry });
+   },
+ 
++  // Leave / absent self-report (APK-parity "Away from study?" card).
++  getAttendanceStatus(studentId) {
++    return callAPI("attendance.status", { studentId });
++  },
++
++  markAbsent(studentId, payload) {
++    return callAPI("attendance.markAbsent", { studentId, ...payload });
++  },
++
++  requestLeave(studentId, payload) {
++    return callAPI("attendance.requestLeave", { studentId, ...payload });
++  },
++
++  cancelLeave(studentId, payload) {
++    return callAPI("attendance.cancelLeave", { studentId, ...payload });
++  },
++
+   getLeaderboard() {
+     return callAPI("getLeaderboard");
+   },
 diff --git a/api/proxy.js b/api/proxy.js
 index 62db30b..9368449 100644
 --- a/api/proxy.js
@@ -125,13 +154,13 @@ index 62db30b..9368449 100644
 +          });
          }
 diff --git a/app.js b/app.js
-index 253e2da..faf8a1f 100644
+index 253e2da..be8009d 100644
 --- a/app.js
 +++ b/app.js
 @@ -1,5 +1,5 @@
 -const APP_VERSION = "2.9.2";
 -const LIVE_QUIZ_ENABLED = false;
-+const APP_VERSION = "2.9.8";
++const APP_VERSION = "2.9.9";
 +const LIVE_QUIZ_ENABLED = true;
  
  (function () {
@@ -288,7 +317,324 @@ index 253e2da..faf8a1f 100644
    }
  
    function lastNDates(n) {
-@@ -1573,6 +1704,10 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -688,7 +819,316 @@ const LIVE_QUIZ_ENABLED = false;
+     return arr;
+   }
+ 
++  // ---------- Away from study: leave / absent self-report (APK parity) ----------
++  // Web twin of the APK's LeaveAbsentCard: students declare a leave range or a
++  // single absent day straight from the tracker. Owner removed the old 3-day
++  // absent cap on 3 Dec 2026 — any past day can be marked.
++  const awayState = { status: null, absentDate: "", calMonth: null, leaveStart: 0, leaveDays: 3 };
++
++  const awayIstToday = () => {
++    const shifted = new Date(Date.now() + 19800000);
++    return new Date(Date.UTC(shifted.getUTCFullYear(), shifted.getUTCMonth(), shifted.getUTCDate()));
++  };
++  const awayIsoOf = (d) =>
++    `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
++  const awayAddDays = (d, n) => new Date(d.getTime() + n * 86400000);
++  const awayShortDate = (iso) => {
++    const d = new Date(`${iso}T00:00:00Z`);
++    return Number.isNaN(d.getTime())
++      ? String(iso || "")
++      : d.toLocaleDateString("en-IN", { day: "2-digit", month: "short", timeZone: "UTC" });
++  };
++  const awayDayLabel = (days) => `${days} day${Number(days) === 1 ? "" : "s"}`;
++
++  function awayShow(id, message) {
++    const el = $(id);
++    if (!el) return;
++    el.textContent = message || "";
++    el.style.display = message ? "block" : "none";
++  }
++
++  function awayRenderCalendar() {
++    const host = $("#away-cal");
++    if (!host) return;
++    const todayIso = awayIsoOf(awayIstToday());
++    const month = awayState.calMonth;
++    const year = month.getUTCFullYear();
++    const monthIndex = month.getUTCMonth();
++    const firstWeekday = new Date(Date.UTC(year, monthIndex, 1)).getUTCDay();
++    const daysInMonth = new Date(Date.UTC(year, monthIndex + 1, 0)).getUTCDate();
++    const atCurrentMonth = `${year}-${String(monthIndex + 1).padStart(2, "0")}` === todayIso.slice(0, 7);
++    const label = month.toLocaleDateString("en-IN", { month: "long", year: "numeric", timeZone: "UTC" });
++    const weekdays = ["S", "M", "T", "W", "T", "F", "S"];
++    let cells = "";
++    for (let i = 0; i < firstWeekday; i += 1) cells += '<span style="width:14.28%;"></span>';
++    for (let day = 1; day <= daysInMonth; day += 1) {
++      const iso = `${year}-${String(monthIndex + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
++      const disabled = iso > todayIso;
++      const selected = iso === awayState.absentDate;
++      cells += `<button type="button" data-away-day="${iso}"${disabled ? " disabled" : ""} aria-label="${iso}" aria-pressed="${selected}" style="width:14.28%;height:34px;border:0;border-radius:8px;font-size:12.5px;font-weight:600;cursor:${disabled ? "default" : "pointer"};opacity:${disabled ? 0.35 : 1};background:${selected ? "var(--blue)" : "transparent"};color:${selected ? "#fff" : "inherit"};">${day}</button>`;
++    }
++    host.innerHTML = `
++      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px;">
++        <button type="button" class="btn-icon" data-away-nav="-1" aria-label="Previous month"><i class="fa-solid fa-chevron-left"></i></button>
++        <b style="font-size:13px;">${label}</b>
++        <button type="button" class="btn-icon" data-away-nav="1" aria-label="Next month"${atCurrentMonth ? " disabled" : ""}><i class="fa-solid fa-chevron-right"></i></button>
++      </div>
++      <div style="display:flex;flex-wrap:wrap;">
++        ${weekdays.map((d) => `<span style="width:14.28%;text-align:center;font-size:10px;font-weight:700;color:var(--muted);">${d}</span>`).join("")}
++      </div>
++      <div style="display:flex;flex-wrap:wrap;" data-testid="away-cal-grid">${cells}</div>`;
++    host.querySelectorAll("[data-away-nav]").forEach((btn) => {
++      btn.onclick = () => {
++        awayState.calMonth = new Date(Date.UTC(year, monthIndex + Number(btn.dataset.awayNav), 1));
++        awayRenderCalendar();
++      };
++    });
++    host.querySelectorAll("[data-away-day]").forEach((btn) => {
++      btn.onclick = () => {
++        awayState.absentDate = btn.dataset.awayDay;
++        awayRenderCalendar();
++      };
++    });
++  }
++
++  function awayPaintStatus() {
++    const bannerSlot = $("#away-banner-slot");
++    const recordsSlot = $("#away-records-slot");
++    if (!bannerSlot || !recordsSlot) return;
++    const st = awayState.status;
++    if (!st || !state.student || st.studentId !== state.student.studentId) {
++      bannerSlot.innerHTML = "";
++      recordsSlot.innerHTML = "";
++      return;
++    }
++    const todayIso = st.today || awayIsoOf(awayIstToday());
++    const leaves = Array.isArray(st.leaves) ? st.leaves : [];
++    const activeLeave = leaves.find((row) => row.active) || null;
++    const upcomingLeave = activeLeave || leaves.find((row) => String(row.from || "") > todayIso) || null;
++    let bannerHtml = "";
++    if (activeLeave) {
++      const span =
++        activeLeave.from === activeLeave.to
++          ? "Your mentor can see this day as Leave."
++          : `${awayShortDate(activeLeave.from)} – ${awayShortDate(activeLeave.to)} · ${awayDayLabel(activeLeave.days)}`;
++      bannerHtml = `<div style="display:flex;gap:10px;align-items:center;background:#E8F0FF;color:#1D4ED8;border-radius:10px;padding:10px 12px;margin-top:10px;">
++        <i class="fa-solid fa-plane" aria-hidden="true"></i>
++        <div style="flex:1;"><b>On leave till ${awayShortDate(activeLeave.to)}</b><div style="font-size:12px;">${span}</div></div>
++        <button type="button" class="btn btn-secondary" id="away-cancel-leave" data-testid="away-cancel-leave-btn">Cancel</button>
++      </div>`;
++    } else if (st.status === "absent") {
++      bannerHtml = `<div style="display:flex;gap:10px;align-items:center;background:#FEE2E2;color:#B91C1C;border-radius:10px;padding:10px 12px;margin-top:10px;">
++        <i class="fa-solid fa-circle-xmark" aria-hidden="true"></i>
++        <div style="flex:1;"><b>Marked absent today</b><div style="font-size:12px;">Your mentor can see why today is empty.${st.reason ? ` — ${escapeHtml(st.reason)}` : ""}</div></div>
++      </div>`;
++    } else if (upcomingLeave) {
++      bannerHtml = `<div style="display:flex;gap:10px;align-items:center;background:#E8F0FF;color:#1D4ED8;border-radius:10px;padding:10px 12px;margin-top:10px;">
++        <i class="fa-regular fa-calendar" aria-hidden="true"></i>
++        <div style="flex:1;"><b>Leave planned from ${awayShortDate(upcomingLeave.from)}</b><div style="font-size:12px;">Till ${awayShortDate(upcomingLeave.to)} · ${awayDayLabel(upcomingLeave.days)}</div></div>
++        <button type="button" class="btn btn-secondary" id="away-cancel-leave" data-testid="away-cancel-leave-btn">Cancel</button>
++      </div>`;
++    }
++    bannerSlot.innerHTML = bannerHtml;
++
++    const recent = (Array.isArray(st.recentAbsent) ? st.recentAbsent : []).slice().reverse();
++    let recordsHtml = "";
++    if (recent.length) {
++      recordsHtml += `<div style="margin-top:10px;"><b style="font-size:12.5px;">Recent absent days</b>${recent
++        .map((row) => `<div style="font-size:12px;color:var(--muted);">${awayShortDate(row.date)} · Absent${row.reason ? ` — ${escapeHtml(row.reason)}` : ""}</div>`)
++        .join("")}</div>`;
++    }
++    if (leaves.length) {
++      recordsHtml += `<div style="margin-top:10px;"><b style="font-size:12.5px;">Leave records</b>${leaves
++        .map((row) => `<div style="font-size:12px;color:var(--muted);">${awayShortDate(row.from)} – ${awayShortDate(row.to)} · Leave${row.reason ? ` — ${escapeHtml(row.reason)}` : ""}</div>`)
++        .join("")}</div>`;
++    }
++    recordsSlot.innerHTML = recordsHtml;
++
++    const cancelBtn = $("#away-cancel-leave");
++    if (cancelBtn) {
++      cancelBtn.onclick = async () => {
++        if (!upcomingLeave || !state.student) return;
++        cancelBtn.disabled = true;
++        try {
++          await api.cancelLeave(state.student.studentId, { leaveId: upcomingLeave.leaveId });
++          awayShow("#away-notice", "Leave cancelled.");
++          awayShow("#away-error", "");
++          await awayLoadStatus();
++        } catch (err) {
++          awayShow("#away-error", (err && err.message) || "Could not cancel leave.");
++        } finally {
++          cancelBtn.disabled = false;
++        }
++      };
++    }
++  }
++
++  async function awayLoadStatus() {
++    if (!state.student) return;
++    try {
++      const st = await api.getAttendanceStatus(state.student.studentId);
++      if (!state.student) return;
++      awayState.status = st && st.studentId ? st : null;
++    } catch (err) {
++      console.warn("Attendance status unavailable:", err);
++      awayState.status = null;
++    }
++    awayPaintStatus();
++  }
++
++  function awayOpenAbsent() {
++    awayShow("#away-absent-error", "");
++    const today = awayIstToday();
++    awayState.absentDate = awayIsoOf(today);
++    awayState.calMonth = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1));
++    awayRenderCalendar();
++    const reason = $("#away-absent-reason");
++    if (reason) reason.value = "";
++    const modal = $("#away-absent-modal");
++    if (modal) modal.hidden = false;
++  }
++
++  async function awaySaveAbsent() {
++    const modal = $("#away-absent-modal");
++    const btn = $("#away-absent-save");
++    if (!modal || !btn || !state.student || !awayState.absentDate) return;
++    awayShow("#away-absent-error", "");
++    btn.disabled = true;
++    try {
++      const reason = $("#away-absent-reason");
++      const result = await api.markAbsent(state.student.studentId, {
++        date: awayState.absentDate,
++        reason: reason ? reason.value.trim() : "",
++      });
++      if (result && result.success === false) throw new Error(result.message || "Could not save.");
++      modal.hidden = true;
++      awayShow("#away-notice", `Absent marked for ${awayShortDate(awayState.absentDate)}. Your mentor can see it.`);
++      await awayLoadStatus();
++    } catch (err) {
++      awayShow("#away-absent-error", (err && err.message) || "Could not save. Please try again.");
++    } finally {
++      btn.disabled = false;
++    }
++  }
++
++  const AWAY_LEAVE_STARTS = [
++    { label: "Today", offset: 0 },
++    { label: "Tomorrow", offset: 1 },
++    { label: "Day after", offset: 2 },
++  ];
++  const AWAY_LEAVE_LENGTHS = [1, 2, 3, 4, 5, 6, 7, 10, 14];
++
++  function awayLeaveRange() {
++    const start = awayAddDays(awayIstToday(), awayState.leaveStart);
++    const end = awayAddDays(start, Math.max(0, awayState.leaveDays - 1));
++    return { from: awayIsoOf(start), to: awayIsoOf(end) };
++  }
++
++  function awayPaintLeaveChips() {
++    const startHost = $("#away-leave-start");
++    const daysHost = $("#away-leave-days");
++    if (!startHost || !daysHost) return;
++    const today = awayIstToday();
++    const maxLeaveDays = (awayState.status && awayState.status.limits && awayState.status.limits.maxLeaveDays) || 21;
++    const chipStyle = (selected) =>
++      `border:1px solid rgba(100,116,139,.4);background:${selected ? "var(--blue)" : "transparent"};color:${selected ? "#fff" : "inherit"};padding:6px 10px;border-radius:999px;font-size:12px;font-weight:600;cursor:pointer;`;
++    startHost.innerHTML = AWAY_LEAVE_STARTS.map((opt) => {
++      const iso = awayIsoOf(awayAddDays(today, opt.offset));
++      const selected = awayState.leaveStart === opt.offset;
++      return `<button type="button" data-away-start="${opt.offset}" style="${chipStyle(selected)}">${opt.label} · ${awayShortDate(iso)}</button>`;
++    }).join("");
++    daysHost.innerHTML = AWAY_LEAVE_LENGTHS.filter((n) => n <= maxLeaveDays)
++      .map((n) => {
++        const selected = awayState.leaveDays === n;
++        return `<button type="button" data-away-days="${n}" style="${chipStyle(selected)}">${n}d</button>`;
++      })
++      .join("");
++    const range = awayLeaveRange();
++    const rangeEl = $("#away-leave-range");
++    if (rangeEl) {
++      rangeEl.innerHTML = `<i class="fa-regular fa-calendar" aria-hidden="true"></i><span>${awayShortDate(range.from)} – ${awayShortDate(range.to)}</span>`;
++    }
++    startHost.querySelectorAll("[data-away-start]").forEach((btn) => {
++      btn.onclick = () => {
++        awayState.leaveStart = Number(btn.dataset.awayStart);
++        awayPaintLeaveChips();
++      };
++    });
++    daysHost.querySelectorAll("[data-away-days]").forEach((btn) => {
++      btn.onclick = () => {
++        awayState.leaveDays = Number(btn.dataset.awayDays);
++        awayPaintLeaveChips();
++      };
++    });
++  }
++
++  function awayOpenLeave() {
++    awayShow("#away-leave-error", "");
++    awayState.leaveStart = 0;
++    awayState.leaveDays = 3;
++    awayPaintLeaveChips();
++    const reason = $("#away-leave-reason");
++    if (reason) reason.value = "";
++    const modal = $("#away-leave-modal");
++    if (modal) modal.hidden = false;
++  }
++
++  async function awaySaveLeave() {
++    const modal = $("#away-leave-modal");
++    const btn = $("#away-leave-save");
++    if (!modal || !btn || !state.student) return;
++    awayShow("#away-leave-error", "");
++    btn.disabled = true;
++    try {
++      const range = awayLeaveRange();
++      const reason = $("#away-leave-reason");
++      const result = await api.requestLeave(state.student.studentId, {
++        from: range.from,
++        to: range.to,
++        reason: reason ? reason.value.trim() : "",
++      });
++      if (result && result.success === false) throw new Error(result.message || "Could not save.");
++      modal.hidden = true;
++      awayShow("#away-notice", `Leave saved: ${awayShortDate(range.from)} – ${awayShortDate(range.to)}. Your mentor can see it.`);
++      await awayLoadStatus();
++    } catch (err) {
++      awayShow("#away-leave-error", (err && err.message) || "Could not save. Please try again.");
++    } finally {
++      btn.disabled = false;
++    }
++  }
++
++  function renderAwayCard() {
++    if (!$("#away-card")) return;
++    awayShow("#away-notice", "");
++    awayShow("#away-error", "");
++    const openAbsent = $("#away-open-absent");
++    const openLeave = $("#away-open-leave");
++    if (openAbsent) openAbsent.onclick = () => awayOpenAbsent();
++    if (openLeave) openLeave.onclick = () => awayOpenLeave();
++    awayPaintStatus();
++    void awayLoadStatus();
++  }
++
++  // Body-level modal controls are static markup — wire once at startup
++  // (onclick assignment stays idempotent across tracker re-renders too).
++  if ($("#away-absent-save")) $("#away-absent-save").onclick = () => void awaySaveAbsent();
++  if ($("#away-absent-cancel")) {
++    $("#away-absent-cancel").onclick = () => {
++      const m = $("#away-absent-modal");
++      if (m) m.hidden = true;
++    };
++  }
++  if ($("#away-leave-save")) $("#away-leave-save").onclick = () => void awaySaveLeave();
++  if ($("#away-leave-cancel")) {
++    $("#away-leave-cancel").onclick = () => {
++      const m = $("#away-leave-modal");
++      if (m) m.hidden = true;
++    };
++  }
++
+   function renderTracker() {
++    renderAwayCard();
+     const st = state.stats || {};
+     $$("[data-k='sessions']").forEach(el => el.textContent = st.totalEntries ?? 0);
+     $$("[data-k='total']").forEach(el => el.textContent = fmt(st.totalHours, 1));
+@@ -1573,6 +2013,10 @@ const LIVE_QUIZ_ENABLED = false;
        }
  
        const groups = groupBySubject(list);
@@ -299,7 +645,7 @@ index 253e2da..faf8a1f 100644
  
        box.innerHTML = `
          <div class="notes-subject-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:16px;">
-@@ -1604,20 +1739,29 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -1604,20 +2048,29 @@ const LIVE_QUIZ_ENABLED = false;
    }
    
    function openNoteViewer(note) {
@@ -343,7 +689,7 @@ index 253e2da..faf8a1f 100644
    }
  
    document.addEventListener("DOMContentLoaded", () => {
-@@ -1648,6 +1792,18 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -1648,6 +2101,18 @@ const LIVE_QUIZ_ENABLED = false;
      $("#p-target").textContent = (s.targetHours || 70) + " hrs";
      $("#p-total").textContent = fmt(st.totalHours, 1) + " hrs";
  
@@ -362,7 +708,7 @@ index 253e2da..faf8a1f 100644
      const btn = $("#change-password-btn");
      if (btn) {
        btn.addEventListener("click", updatePassword);
-@@ -3365,19 +3521,158 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3365,19 +3830,158 @@ const LIVE_QUIZ_ENABLED = false;
      });
    }
  
@@ -522,7 +868,7 @@ index 253e2da..faf8a1f 100644
      const proofInput = document.getElementById("sq-input-proof-file");
      const proofExisting = document.getElementById("sq-proof-existing");
      const notesInput = document.getElementById("sq-input-notes");
-@@ -3420,7 +3715,51 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3420,7 +4024,51 @@ const LIVE_QUIZ_ENABLED = false;
          nameInput.value = chosen.chapterName;
          countInput.value = chosen.questionsSolved > 0 ? chosen.questionsSolved : (chosen.targetQuestions > 0 ? chosen.targetQuestions : "");
          notesInput.value = chosen.notes || "";
@@ -575,7 +921,7 @@ index 253e2da..faf8a1f 100644
        } else {
          subjWrap.style.display = "";
          nameWrap.style.display = "";
-@@ -3430,7 +3769,12 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3430,7 +4078,12 @@ const LIVE_QUIZ_ENABLED = false;
          nameInput.value = "";
          countInput.value = "";
          notesInput.value = "";
@@ -588,7 +934,7 @@ index 253e2da..faf8a1f 100644
        }
      };
  
-@@ -3464,6 +3808,22 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3464,6 +4117,22 @@ const LIVE_QUIZ_ENABLED = false;
        return;
      }
  
@@ -611,7 +957,7 @@ index 253e2da..faf8a1f 100644
      submitBtn.disabled = true;
      const origHtml = submitBtn.innerHTML;
      submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Submitting...';
-@@ -3494,10 +3854,21 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3494,10 +4163,21 @@ const LIVE_QUIZ_ENABLED = false;
        if (!res || res.success === false) {
          throw new Error((res && res.message) || "Submission failed.");
        }
@@ -635,7 +981,7 @@ index 253e2da..faf8a1f 100644
        if ((location.hash || "#dashboard").slice(1) === "solved") {
          renderSolvedQuestions();
        }
-@@ -3523,8 +3894,13 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3523,8 +4203,13 @@ const LIVE_QUIZ_ENABLED = false;
        if (!fence()) return;
      }
      const sq = state.solvedQuestions || {};
@@ -650,7 +996,7 @@ index 253e2da..faf8a1f 100644
  
      const completedCount = assigned.filter((c) => c.submitted).length;
      const pendingCount = assigned.filter((c) => !c.submitted).length;
-@@ -3540,7 +3916,7 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3540,7 +4225,7 @@ const LIVE_QUIZ_ENABLED = false;
  
      const subjBar = document.getElementById("sq-subj-bar");
      if (subjBar) {
@@ -659,7 +1005,7 @@ index 253e2da..faf8a1f 100644
        subjBar.innerHTML = filters
          .map(
            (s) =>
-@@ -3571,6 +3947,31 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3571,6 +4256,31 @@ const LIVE_QUIZ_ENABLED = false;
              if (ch.targetQuestions > 0) metaParts.push(`Target: ${ch.targetQuestions} Qs`);
              if (ch.dueDate) metaParts.push(`Due: ${dayShort(ch.dueDate)}`);
              if (ch.submitted && ch.submittedDate) metaParts.push(`Submitted: ${dayShort(ch.submittedDate)}`);
@@ -691,7 +1037,7 @@ index 253e2da..faf8a1f 100644
              return `
                <div class="sq-chapter-card ${ch.submitted ? "is-done" : "is-pending"}" data-testid="student-chapter-${escapeHtml(ch.chapterId)}">
                  <div>
-@@ -3582,11 +3983,21 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3582,11 +4292,21 @@ const LIVE_QUIZ_ENABLED = false;
                    </div>
                    <div class="sq-chapter-name">${escapeHtml(ch.chapterName)}</div>
                    <div class="sq-chapter-meta">${escapeHtml(metaParts.join(" · ") || "Assigned by Mentor")}</div>
@@ -714,7 +1060,7 @@ index 253e2da..faf8a1f 100644
                        : `<span></span>`
                    }
                    <button type="button" class="${ch.submitted ? "btn-secondary" : "btn-primary"} sm" data-sq-submit-cid="${escapeHtml(ch.chapterId)}" style="padding:7px 14px; font-size:12.5px;">
-@@ -3604,26 +4015,76 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3604,26 +4324,76 @@ const LIVE_QUIZ_ENABLED = false;
              openSolvedChapterModal(btn.dataset.sqSubmitCid, "");
            });
          });
@@ -807,7 +1153,7 @@ index 253e2da..faf8a1f 100644
  
      const histBody = document.getElementById("sq-history-tbody");
      if (histBody) {
-@@ -3652,7 +4113,7 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3652,7 +4422,7 @@ const LIVE_QUIZ_ENABLED = false;
                <td><b class="mono">${r.count} Qs</b></td>
                <td>${
                  r.proofUrl
@@ -816,7 +1162,7 @@ index 253e2da..faf8a1f 100644
                    : "—"
                }</td>
                <td><button type="button" class="btn btn-secondary" data-sq-del="${idx}" style="padding:4px 10px;font-size:12px;color:#B91C1C;">Delete</button></td>
-@@ -3661,6 +4122,12 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3661,6 +4431,12 @@ const LIVE_QUIZ_ENABLED = false;
              .join("")
          : `<tr><td colspan="6" class="muted" style="text-align:center; padding:18px;">No solved question submissions yet. Pick a chapter above to submit!</td></tr>`;
  
@@ -830,7 +1176,7 @@ index 253e2da..faf8a1f 100644
          btn.addEventListener("click", async () => {
            const r = flatRows[Number(btn.dataset.sqDel)];
 diff --git a/index.html b/index.html
-index a548f52..88b341f 100644
+index a548f52..1ad768b 100644
 --- a/index.html
 +++ b/index.html
 @@ -23,8 +23,8 @@
@@ -839,12 +1185,33 @@ index a548f52..88b341f 100644
  
 -<link rel="stylesheet" href="style.css?v=2.9.2">
 -<link rel="stylesheet" href="midnight.css?v=2.9.2">
-+<link rel="stylesheet" href="style.css?v=2.9.8">
-+<link rel="stylesheet" href="midnight.css?v=2.9.8">
++<link rel="stylesheet" href="style.css?v=2.9.9">
++<link rel="stylesheet" href="midnight.css?v=2.9.9">
  
  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
  </head>
-@@ -775,6 +775,7 @@
+@@ -525,6 +525,20 @@
+ 
+ <template id="tpl-tracker">
+   <div class="view" data-testid="view-tracker">
++    <div class="card" id="away-card" data-testid="away-from-study-card" style="margin-bottom:14px;">
++      <div class="card-head">
++        <h3><i class="fa-solid fa-plane-departure"></i> Away from study?</h3>
++      </div>
++      <p class="muted">Tell your mentor once instead of leaving the day empty — leave and absent days show as their own status in the tracker and stay out of the attendance %.</p>
++      <div id="away-banner-slot" data-testid="away-banner-slot"></div>
++      <div id="away-records-slot"></div>
++      <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:12px;">
++        <button type="button" class="btn btn-secondary" id="away-open-absent" data-testid="away-open-absent-btn"><i class="fa-solid fa-circle-xmark"></i> I was absent</button>
++        <button type="button" class="btn btn-primary" id="away-open-leave" data-testid="away-open-leave-btn"><i class="fa-solid fa-plane"></i> Going on leave</button>
++      </div>
++      <div id="away-notice" class="muted" data-testid="away-notice" style="margin-top:8px; display:none;"></div>
++      <div id="away-error" data-testid="away-error" style="margin-top:8px; display:none; color:#DC2626;"></div>
++    </div>
+     <div class="card">
+       <div class="card-head">
+         <h3>Daily Study Tracker</h3>
+@@ -775,6 +789,7 @@
          <div><span>Batch</span><b id="p-batch">—</b></div>
          <div><span>Target hours / week</span><b id="p-target">70</b></div>
          <div><span>Total study hours</span><b id="p-total">—</b></div>
@@ -852,7 +1219,7 @@ index a548f52..88b341f 100644
        </div>
      </div>
    </div>
-@@ -908,6 +909,8 @@
+@@ -908,6 +923,8 @@
        <select id="sq-input-chapter" data-testid="sq-input-chapter" style="width:100%; height:44px; border-radius:12px; padding:0 12px;"></select>
      </div>
  
@@ -861,7 +1228,7 @@ index a548f52..88b341f 100644
      <div class="field" id="sq-manual-subject-wrap">
        <span class="field-label">Subject (DT &amp; GST Separate)</span>
        <select id="sq-input-subject" data-testid="sq-input-subject" style="width:100%; height:44px; border-radius:12px; padding:0 12px;">
-@@ -948,7 +951,7 @@
+@@ -948,7 +965,7 @@
      </div>
  
      <div class="field">
@@ -870,7 +1237,66 @@ index a548f52..88b341f 100644
        <input type="file" id="sq-input-proof-file" accept="image/*,application/pdf" style="width:100%; padding:8px;">
        <div id="sq-proof-existing" class="muted" style="font-size:12px; margin-top:4px;"></div>
      </div>
-@@ -1306,10 +1309,10 @@
+@@ -1303,13 +1320,69 @@
+ 
+ </div>
+ 
++<!-- ---------- Away from study: absent day (APK-parity LeaveAbsentCard) ---------- -->
++<div id="away-absent-modal" class="modal-overlay" hidden data-testid="away-absent-modal">
++  <div class="modal-card" style="max-height:88vh; overflow-y:auto;">
++    <div class="modal-icon"><i class="fa-solid fa-circle-xmark"></i></div>
++    <h2>Mark an absent day</h2>
++    <p class="muted">Pick the day you could not study. Your mentor sees &quot;Absent&quot; with your reason.</p>
++    <div class="field">
++      <span class="field-label">Day</span>
++      <div id="away-cal" data-testid="away-calendar"></div>
++      <small class="muted" style="display:block; margin-top:6px;">Any past day works — mark it whenever you remember.</small>
++    </div>
++    <div class="field">
++      <span class="field-label">Reason (optional)</span>
++      <div class="field-control">
++        <i class="fa-regular fa-comment"></i>
++        <input type="text" id="away-absent-reason" maxlength="160" placeholder="Fever, family function…" autocomplete="off">
++      </div>
++    </div>
++    <div id="away-absent-error" class="login-error" hidden></div>
++    <div class="modal-actions">
++      <button type="button" class="btn btn-secondary" id="away-absent-cancel">Cancel</button>
++      <button type="button" class="btn-primary" id="away-absent-save" data-testid="away-absent-save-btn"><span>Save absence</span><i class="fa-solid fa-check"></i></button>
++    </div>
++  </div>
++</div>
++
++<!-- ---------- Away from study: leave range (APK-parity LeaveAbsentCard) ---------- -->
++<div id="away-leave-modal" class="modal-overlay" hidden data-testid="away-leave-modal">
++  <div class="modal-card" style="max-height:88vh; overflow-y:auto;">
++    <div class="modal-icon"><i class="fa-solid fa-plane"></i></div>
++    <h2>Going on leave</h2>
++    <p class="muted">Your mentor sees &quot;Leave&quot; for these days and the tracker % stays honest.</p>
++    <div class="field">
++      <span class="field-label">Leave starts</span>
++      <div id="away-leave-start" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
++    </div>
++    <div class="field">
++      <span class="field-label">How many days</span>
++      <div id="away-leave-days" style="display:flex; gap:6px; flex-wrap:wrap;"></div>
++      <div id="away-leave-range" class="chip" style="display:inline-flex; gap:6px; align-items:center; margin-top:8px;"></div>
++    </div>
++    <div class="field">
++      <span class="field-label">Reason (optional)</span>
++      <div class="field-control">
++        <i class="fa-regular fa-comment"></i>
++        <input type="text" id="away-leave-reason" maxlength="160" placeholder="Going home, wedding…" autocomplete="off">
++      </div>
++    </div>
++    <div id="away-leave-error" class="login-error" hidden></div>
++    <div class="modal-actions">
++      <button type="button" class="btn btn-secondary" id="away-leave-cancel">Cancel</button>
++      <button type="button" class="btn-primary" id="away-leave-save" data-testid="away-leave-save-btn"><span>Save leave</span><i class="fa-solid fa-check"></i></button>
++    </div>
++  </div>
++</div>
++
  <!-- =================== SCRIPTS =================== -->
  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js"></script>
@@ -878,14 +1304,14 @@ index a548f52..88b341f 100644
 -<script src="firebase-init.js?v=2.9.2"></script>
 -<script src="learning-data.js?v=2.9.2"></script>
 -<script src="mentor-host.js?v=2.9.2"></script>
-+<script src="api.js?v=2.9.8"></script>
-+<script src="firebase-init.js?v=2.9.8"></script>
-+<script src="learning-data.js?v=2.9.8"></script>
-+<script src="mentor-host.js?v=2.9.8"></script>
++<script src="api.js?v=2.9.9"></script>
++<script src="firebase-init.js?v=2.9.9"></script>
++<script src="learning-data.js?v=2.9.9"></script>
++<script src="mentor-host.js?v=2.9.9"></script>
  <script>
    // Provider origins are not exposed to browsers. This guard uses only the
    // same-origin Cloudflare gateway if the resolver failed to load.
-@@ -1317,17 +1320,20 @@
+@@ -1317,17 +1390,20 @@
      window.MENTOR_API_URL = "/api/mentor";
    }
  </script>
@@ -900,24 +1326,24 @@ index a548f52..88b341f 100644
 -<script src="app-extras.js?v=2.9.2"></script>
 -    <script src="smart-targets-web.js?v=2.9.2"></script>
 -    <script src="app.js?v=2.9.2"></script>
-+<script src="live-bank-loader.js?v=2.9.8"></script>
-+<script src="mcq-cloud-sync.js?v=2.9.8"></script>
-+<script src="mcq-progress-share.js?v=2.9.8"></script>
-+<script src="practice-client.js?v=2.9.8"></script>
-+<script src="receipt-audio-vault.js?v=2.9.8"></script>
-+  <script src="receipt-voice.js?v=2.9.8"></script>
-+<script src="learning-tools.js?v=2.9.8"></script>
-+<script src="web-tests.js?v=2.9.8"></script>
-+<script src="app-extras.js?v=2.9.8"></script>
-+    <script src="smart-targets-web.js?v=2.9.8"></script>
-+    <script src="live-quiz-web.js?v=2.9.8"></script>
-+    <script src="pdf-annotator.js?v=2.9.8"></script>
-+  <script src="app.js?v=2.9.8"></script>
-+  <script type="module" src="companion.js?v=2.9.8"></script>
++<script src="live-bank-loader.js?v=2.9.9"></script>
++<script src="mcq-cloud-sync.js?v=2.9.9"></script>
++<script src="mcq-progress-share.js?v=2.9.9"></script>
++<script src="practice-client.js?v=2.9.9"></script>
++<script src="receipt-audio-vault.js?v=2.9.9"></script>
++  <script src="receipt-voice.js?v=2.9.9"></script>
++<script src="learning-tools.js?v=2.9.9"></script>
++<script src="web-tests.js?v=2.9.9"></script>
++<script src="app-extras.js?v=2.9.9"></script>
++    <script src="smart-targets-web.js?v=2.9.9"></script>
++    <script src="live-quiz-web.js?v=2.9.9"></script>
++    <script src="pdf-annotator.js?v=2.9.9"></script>
++  <script src="app.js?v=2.9.9"></script>
++  <script type="module" src="companion.js?v=2.9.9"></script>
  <script>
  
  if ("serviceWorker" in navigator) {
-@@ -1450,6 +1456,27 @@ if ("serviceWorker" in navigator) {
+@@ -1450,6 +1526,27 @@ if ("serviceWorker" in navigator) {
    </div>
  </div>
  
@@ -62217,7 +62643,7 @@ index 0000000..97f18b6
 +  };
 +}
 diff --git a/service-worker.js b/service-worker.js
-index 32f8fe8..90098c2 100644
+index 32f8fe8..88a9a19 100644
 --- a/service-worker.js
 +++ b/service-worker.js
 @@ -43,9 +43,9 @@ if (messaging) {
@@ -62225,7 +62651,7 @@ index 32f8fe8..90098c2 100644
  
  // ---------- PWA cache ----------
 -const CACHE_VERSION = "2.9.2"; // Include midnight.css in Cloud Run image + polished Live Quiz & Solved Questions cards
-+const CACHE_VERSION = "2.9.8"; // Case Study + Per-Q Timer + Absent Fix + Target Persistence + 300 Concurrency
++const CACHE_VERSION = "2.9.9"; // + Web tracker "Away from study" leave/absent card (APK parity)
  const CACHE_NAME = `upm-static-${CACHE_VERSION}`;
 -const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
 +const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/smart-targets-web.js", "/live-quiz-web.js", "/icon/icon-192.png", "/icon/icon-512.png"];
@@ -94413,3 +94839,30 @@ index c7e8356..f83ef67 100644
                        <Chip
                          key={subj}
                          label={subj}
+diff --git a/scripts/test-web.js b/scripts/test-web.js
+index 91c4b3d..5ebbef7 100644
+--- a/scripts/test-web.js
++++ b/scripts/test-web.js
+@@ -324,5 +324,22 @@ test("subjectGroup mirrors the APK subject grouping", () => {
+   assertEqual(parity.subjectGroup("Mock Test"), "General", "Mock Test is not an MCQ subject");
+ });
+ 
++test("tracker ships the APK-parity away-from-study leave/absent card", () => {
++  const html = read("index.html");
++  assert(html.includes('data-testid="away-from-study-card"'), "away-from-study card missing from tracker template");
++  assert(html.includes('id="away-absent-modal"'), "absent-day modal missing");
++  assert(html.includes('id="away-leave-modal"'), "leave-range modal missing");
++  assert(html.includes('id="away-cal"'), "absent mini-calendar host missing");
++  const app = read("app.js");
++  assert(app.includes("api.getAttendanceStatus"), "attendance status read missing from app.js");
++  assert(app.includes("api.markAbsent"), "markAbsent wiring missing from app.js");
++  assert(app.includes("api.requestLeave"), "requestLeave wiring missing from app.js");
++  assert(app.includes("api.cancelLeave"), "cancelLeave wiring missing from app.js");
++  const apiJs = read("api.js");
++  assert(apiJs.includes('callAPI("attendance.markAbsent"'), "api.js markAbsent method missing");
++  assert(apiJs.includes('callAPI("attendance.requestLeave"'), "api.js requestLeave method missing");
++  assert(apiJs.includes('callAPI("attendance.status"'), "api.js attendance status method missing");
++});
++
+ console.log(`\nAll ${passed} web workflow checks passed.`);
+ if (process.exitCode) process.exit(process.exitCode);
