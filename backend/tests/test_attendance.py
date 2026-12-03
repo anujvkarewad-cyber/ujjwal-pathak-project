@@ -75,17 +75,21 @@ def test_mark_absent_today_then_index_then_cancel(att):
     assert _run(att.attendance_index(db, TODAY, TODAY)) == {}
 
 
-def test_absent_rejects_future_and_too_old_dates(att):
+def test_absent_rejects_future_dates_and_allows_any_past_date(att):
     db = _db()
     with pytest.raises(HTTPException):
         _run(att.mark_absent(db, TEST_SIDS[0], TODAY + timedelta(days=1), "", source="student"))
-    with pytest.raises(HTTPException):
-        _run(
-            att.mark_absent(
-                db, TEST_SIDS[0], TODAY - timedelta(days=att.BACKFILL_DAYS + 1), "", source="student"
-            )
+    # Owner decision 3 Dec 2026: the old 3-day backfill cap is gone — any past
+    # day (even far older than BACKFILL_DAYS) can be marked absent.
+    out = _run(
+        att.mark_absent(
+            db, TEST_SIDS[0], TODAY - timedelta(days=att.BACKFILL_DAYS + 40), "bahut purani", source="student"
         )
-    # backfill window itself is allowed
+    )
+    assert out["success"] is True
+    index = _run(att.attendance_index(db, TODAY - timedelta(days=43), TODAY))
+    assert index[(TEST_SIDS[0], TODAY - timedelta(days=att.BACKFILL_DAYS + 40))]["kind"] == "absent"
+    # the former boundary day still works too
     out = _run(
         att.mark_absent(db, TEST_SIDS[0], TODAY - timedelta(days=att.BACKFILL_DAYS), "purani", source="student")
     )
