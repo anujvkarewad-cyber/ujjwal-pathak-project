@@ -32,10 +32,11 @@ test('renders the mentor exemption matrix with subject columns, status and searc
     isLoading: false,
     error: null,
     data: {
-      students: [
-        { studentId: 'UMP0001', name: 'Aarav', batch: 'B1', group: 'G1', subjects: ['DT', 'Audit'] },
-        { studentId: 'UMP0002', name: 'Diya', batch: 'B1', group: 'G2', subjects: [] },
-        { studentId: 'UMP0003', name: 'Rohan', batch: 'B2', group: 'G1', subjects: [...EXEMPTION_SUBJECTS] },
+      subjects: [...EXEMPTION_SUBJECTS],
+      items: [
+        { studentId: 'UMP0001', name: 'Aarav', subjects: ['DT', 'Audit'] },
+        { studentId: 'UMP0002', name: 'Diya', subjects: [] },
+        { studentId: 'UMP0003', name: 'Rohan', subjects: [...EXEMPTION_SUBJECTS] },
       ],
     },
   });
