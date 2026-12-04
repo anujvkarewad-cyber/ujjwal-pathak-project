@@ -791,3 +791,57 @@ def test_multi_cohort_publish_and_submission_gated_answer_key(client, mentor_hea
 
 
 
+
+
+def test_solved_submissions_surface_in_tracker_day_and_dashboard_activity(
+    client, mentor_headers, monkeypatch
+):
+    """Solved Sheets writes must show up in the mentor day grid + home feed.
+
+    Regression: addSolvedQuestions only writes student_solved_sheets, but the
+    Daily Tracker Solved column and Recent Activity used to read studyLog
+    alone — so every app submission was invisible outside the Solved page.
+    """
+    _seed_cohort()
+    monkeypatch.setattr(student_dashboard, "_fetch_tracker_submissions_sync", lambda: [])
+    monkeypatch.setattr(student_dashboard, "_fetch_tracker_roster_sync", lambda: [])
+    today = datetime.now(IST).date().isoformat()
+
+    res = client.post(
+        "/api/student-dashboard/write",
+        headers={"X-Student-Id": "UMP1001", "X-Session-Password": "Pass@1001"},
+        json={
+            "action": "addSolvedQuestions",
+            "payload": {
+                "studentId": "UMP1001",
+                "date": today,
+                "solvedQuestions": [{"subject": "DT", "count": 12, "sheetName": "DT Sheet"}],
+            },
+        },
+    )
+    assert res.status_code == 200, res.text
+    assert res.json()["result"]["totalSolved"] == 12
+
+    # Daily Tracker day grid: solved chips visible, tracker status untouched.
+    day = client.get(
+        "/api/student-dashboard/tracker-day",
+        params={"dayIndex": 13},
+        headers=mentor_headers,
+    )
+    assert day.status_code == 200, day.text
+    row = next(r for r in day.json()["list"] if r["id"] == "UMP1001")
+    assert row["entry"]["solvedQuestions"]["DT"]["count"] == 12
+    assert row["entry"]["totalSolved"] == 12
+    # Solved submission alone is NOT a tracker log submission.
+    assert row["entry"]["status"] == "missed"
+
+    # Home dashboard Recent Activity shows the solved submission event.
+    kpis = client.get("/api/student-dashboard/dashboard/kpis", headers=mentor_headers)
+    assert kpis.status_code == 200, kpis.text
+    events = [
+        a for a in kpis.json().get("recentActivity", [])
+        if a.get("studentId") == "UMP1001"
+    ]
+    assert events, "solved submission missing from dashboard recentActivity"
+    assert any("solved questions" in a.get("action", "") for a in events)
+    assert any("DT: 12" in a.get("action", "") for a in events)
