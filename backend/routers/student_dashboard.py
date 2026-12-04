@@ -1710,6 +1710,7 @@ def _tracker_day_entry(
     mongo_rows: list[dict],
     selected: date,
     attendance: dict | None = None,
+    solved_sheet_rows: list[dict] | None = None,
 ) -> dict:
     submitted = bool(form_rows or mongo_rows)
     form_hours = sum(float(row.get("hours") or 0) for row in form_rows)
@@ -1727,7 +1728,12 @@ def _tracker_day_entry(
         value = str(row.get("subjects") or "").strip()
         if value and value not in subjects:
             subjects.append(value)
-    solved_questions = _merge_day_solved_questions(list(mongo_rows) + list(reversed(form_rows)))
+    # Solved Sheets submissions live in their own collection (never in
+    # studyLog), so the day view must merge them in explicitly or the
+    # mentor's Solved column stays empty for every app submission.
+    solved_questions = _merge_day_solved_questions(
+        list(solved_sheet_rows or []) + list(mongo_rows) + list(reversed(form_rows))
+    )
     total_solved = sum(int(v.get("count") or 0) for v in solved_questions.values())
     proof_url = latest_value("proofUrl")
     # present > leave/absent (a submitted log always wins) > missed.
@@ -2026,6 +2032,23 @@ async def tracker_day(
         if row.get("date") == selected:
             mongo_by_student.setdefault(normalize_student_id(row.get("studentId") or ""), []).append(row)
     attendance_map = await attendance_lib.attendance_index(db, selected, selected)
+    # Same-day Solved Sheets rows keyed by student — feeds the entry's
+    # solvedQuestions chips without counting as a tracker submission.
+    solved_rows_by_student: dict[str, list[dict]] = {}
+    async for doc in db[STUDENT_SOLVED_SHEETS].find(
+        {"date": selected.isoformat()},
+        {"_id": 0, "studentId": 1, "date": 1, "subjects": 1, "updatedAt": 1, "submittedAt": 1},
+    ):
+        sid_key = normalize_student_id(doc.get("studentId") or "")
+        if not sid_key:
+            continue
+        solved_rows_by_student.setdefault(sid_key, []).append({
+            "studentId": sid_key,
+            "date": selected,
+            "solvedQuestions": doc.get("subjects") or {},
+            "submittedAt": str(doc.get("updatedAt") or doc.get("submittedAt") or "").strip(),
+            "source": "solved_sheets",
+        })
 
     requested_batch = str(batch or "All Batches").strip()
     items = []
@@ -2062,6 +2085,7 @@ async def tracker_day(
                 mongo_by_student.get(sid, []),
                 selected,
                 attendance_map.get((sid, selected)),
+                solved_rows_by_student.get(sid, []),
             ),
         })
     items.sort(
@@ -4626,6 +4650,7 @@ def _dashboard_kpis_from_tracker(
     attendance_index: Optional[dict] = None,
     app_activity_days: Optional[dict] = None,
     app_activity_events: Optional[list] = None,
+    solved_sheet_events: Optional[list] = None,
 ) -> dict:
     """Build dashboard cards and charts from tracker submissions and app activity.
 
@@ -4837,6 +4862,15 @@ def _dashboard_kpis_from_tracker(
         and isinstance(event.get("date"), date)
         and today - timedelta(days=7) <= event["date"] <= today
     )
+    # Solved Sheets submissions are app activity too — without this the home
+    # feed only ever shows tracker logs and the mentor never sees "X solved
+    # N questions" updates land.
+    recent_activity.extend(
+        event for event in (solved_sheet_events or [])
+        if normalize_student_id(event.get("studentId") or "") in roster_ids
+        and isinstance(event.get("date"), date)
+        and today - timedelta(days=6) <= event["date"] <= today
+    )
     for event in recent_activity:
         sid = normalize_student_id(event.get("studentId") or "")
         event["student"] = str((account_by_id.get(sid) or {}).get("studentName") or sid)
@@ -4892,6 +4926,34 @@ async def _dashboard_kpi_payload(db) -> dict:
     attendance_start = today - timedelta(days=55)
     attendance = await attendance_lib.attendance_index(db, attendance_start, today)
     app_activity_days, app_activity_events = await _dashboard_app_activity(db, today)
+    solved_sheet_events: list[dict] = []
+    week_start_iso = (today - timedelta(days=6)).isoformat()
+    async for doc in db[STUDENT_SOLVED_SHEETS].find(
+        {"date": {"$gte": week_start_iso, "$lte": today.isoformat()}},
+        {"_id": 0, "studentId": 1, "date": 1, "subjects": 1},
+    ):
+        event_sid = normalize_student_id(doc.get("studentId") or "")
+        event_day = _parse_tracker_day(doc.get("date") or "")
+        if not event_sid or not event_day:
+            continue
+        subjects = doc.get("subjects") or {}
+        parts = [
+            f"{subj}: {int(detail.get('count') or 0)}"
+            for subj in SOLVED_QUESTION_SUBJECTS
+            for detail in [subjects.get(subj) or {}]
+            if int(detail.get("count") or 0) > 0
+        ]
+        solved_sheet_events.append({
+            "id": f"solved-{event_sid}-{event_day.isoformat()}",
+            "studentId": event_sid,
+            "date": event_day,
+            "type": "submission",
+            "action": (
+                "submitted solved questions (" + ", ".join(parts) + ")"
+                if parts else "submitted solved questions"
+            ),
+            "sortAt": 0,
+        })
     payload = _dashboard_kpis_from_tracker(
         accounts,
         [*mongo_rows, *form_rows],
@@ -4900,6 +4962,7 @@ async def _dashboard_kpi_payload(db) -> dict:
         attendance_index=attendance,
         app_activity_days=app_activity_days,
         app_activity_events=app_activity_events,
+        solved_sheet_events=solved_sheet_events,
     )
     payload["trackerDataAvailable"] = True
     payload["trackerSource"] = f"Mongo study logs + {TRACKER_FORM_SHEET}"
