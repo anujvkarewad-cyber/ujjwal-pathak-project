@@ -154,18 +154,35 @@ index 62db30b..9368449 100644
 +          });
          }
 diff --git a/app.js b/app.js
-index 253e2da..be8009d 100644
+index 253e2da..6c4e525 100644
 --- a/app.js
 +++ b/app.js
 @@ -1,5 +1,5 @@
 -const APP_VERSION = "2.9.2";
 -const LIVE_QUIZ_ENABLED = false;
-+const APP_VERSION = "2.9.9";
++const APP_VERSION = "2.9.10";
 +const LIVE_QUIZ_ENABLED = true;
  
  (function () {
    "use strict";
-@@ -254,6 +254,132 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -123,7 +123,15 @@ const LIVE_QUIZ_ENABLED = false;
+         }
+       } else {
+         localStorage.removeItem("ump_student");
+-        loginScreen.hidden = false;
++        // Access OFF must explain itself on auto-login too — otherwise the
++        // student just sees a silent logout with no idea the tracker block
++        // (or a mentor action) turned their access off. Same screen the
++        // login form shows for code=access_blocked.
++        if (s.code === "access_blocked") {
++          showAccessBlockedScreen(s);
++        } else {
++          loginScreen.hidden = false;
++        }
+       }
+     } catch (err) {
+       console.error("Auto-login failed:", err);
+@@ -254,6 +262,132 @@ const LIVE_QUIZ_ENABLED = false;
      } catch { /* Network error: keep the current view; do not wipe private data. */ }
    });
  
@@ -298,7 +315,7 @@ index 253e2da..be8009d 100644
    async function enterApp(student) {
      currentStudent = student;
      state.student = student;
-@@ -283,6 +409,7 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -283,6 +417,7 @@ const LIVE_QUIZ_ENABLED = false;
      $("#topbar-streak").textContent = "—";
      const initial = (location.hash || "#dashboard").slice(1);
      navigate(VIEW_TITLES[initial] ? initial : "dashboard");
@@ -306,7 +323,7 @@ index 253e2da..be8009d 100644
  
      // === OPTIMIZED: Critical data in parallel (not sequential) ===
      // This reduces dashboard load from ~7-10s sequential to ~2-3s parallel
-@@ -675,6 +802,10 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -675,6 +810,10 @@ const LIVE_QUIZ_ENABLED = false;
        }
      });
  
@@ -317,7 +334,7 @@ index 253e2da..be8009d 100644
    }
  
    function lastNDates(n) {
-@@ -688,7 +819,316 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -688,7 +827,316 @@ const LIVE_QUIZ_ENABLED = false;
      return arr;
    }
  
@@ -634,7 +651,7 @@ index 253e2da..be8009d 100644
      const st = state.stats || {};
      $$("[data-k='sessions']").forEach(el => el.textContent = st.totalEntries ?? 0);
      $$("[data-k='total']").forEach(el => el.textContent = fmt(st.totalHours, 1));
-@@ -1573,6 +2013,10 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -1573,6 +2021,10 @@ const LIVE_QUIZ_ENABLED = false;
        }
  
        const groups = groupBySubject(list);
@@ -645,7 +662,7 @@ index 253e2da..be8009d 100644
  
        box.innerHTML = `
          <div class="notes-subject-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:16px;">
-@@ -1604,20 +2048,29 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -1604,20 +2056,29 @@ const LIVE_QUIZ_ENABLED = false;
    }
    
    function openNoteViewer(note) {
@@ -689,7 +706,7 @@ index 253e2da..be8009d 100644
    }
  
    document.addEventListener("DOMContentLoaded", () => {
-@@ -1648,6 +2101,18 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -1648,6 +2109,18 @@ const LIVE_QUIZ_ENABLED = false;
      $("#p-target").textContent = (s.targetHours || 70) + " hrs";
      $("#p-total").textContent = fmt(st.totalHours, 1) + " hrs";
  
@@ -708,7 +725,7 @@ index 253e2da..be8009d 100644
      const btn = $("#change-password-btn");
      if (btn) {
        btn.addEventListener("click", updatePassword);
-@@ -3365,19 +3830,158 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3365,19 +3838,158 @@ const LIVE_QUIZ_ENABLED = false;
      });
    }
  
@@ -868,7 +885,7 @@ index 253e2da..be8009d 100644
      const proofInput = document.getElementById("sq-input-proof-file");
      const proofExisting = document.getElementById("sq-proof-existing");
      const notesInput = document.getElementById("sq-input-notes");
-@@ -3420,7 +4024,51 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3420,7 +4032,51 @@ const LIVE_QUIZ_ENABLED = false;
          nameInput.value = chosen.chapterName;
          countInput.value = chosen.questionsSolved > 0 ? chosen.questionsSolved : (chosen.targetQuestions > 0 ? chosen.targetQuestions : "");
          notesInput.value = chosen.notes || "";
@@ -921,7 +938,7 @@ index 253e2da..be8009d 100644
        } else {
          subjWrap.style.display = "";
          nameWrap.style.display = "";
-@@ -3430,7 +4078,12 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3430,7 +4086,12 @@ const LIVE_QUIZ_ENABLED = false;
          nameInput.value = "";
          countInput.value = "";
          notesInput.value = "";
@@ -934,7 +951,7 @@ index 253e2da..be8009d 100644
        }
      };
  
-@@ -3464,6 +4117,22 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3464,6 +4125,22 @@ const LIVE_QUIZ_ENABLED = false;
        return;
      }
  
@@ -957,7 +974,7 @@ index 253e2da..be8009d 100644
      submitBtn.disabled = true;
      const origHtml = submitBtn.innerHTML;
      submitBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Submitting...';
-@@ -3494,10 +4163,21 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3494,10 +4171,21 @@ const LIVE_QUIZ_ENABLED = false;
        if (!res || res.success === false) {
          throw new Error((res && res.message) || "Submission failed.");
        }
@@ -981,7 +998,7 @@ index 253e2da..be8009d 100644
        if ((location.hash || "#dashboard").slice(1) === "solved") {
          renderSolvedQuestions();
        }
-@@ -3523,8 +4203,13 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3523,8 +4211,13 @@ const LIVE_QUIZ_ENABLED = false;
        if (!fence()) return;
      }
      const sq = state.solvedQuestions || {};
@@ -996,7 +1013,7 @@ index 253e2da..be8009d 100644
  
      const completedCount = assigned.filter((c) => c.submitted).length;
      const pendingCount = assigned.filter((c) => !c.submitted).length;
-@@ -3540,7 +4225,7 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3540,7 +4233,7 @@ const LIVE_QUIZ_ENABLED = false;
  
      const subjBar = document.getElementById("sq-subj-bar");
      if (subjBar) {
@@ -1005,7 +1022,7 @@ index 253e2da..be8009d 100644
        subjBar.innerHTML = filters
          .map(
            (s) =>
-@@ -3571,6 +4256,31 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3571,6 +4264,31 @@ const LIVE_QUIZ_ENABLED = false;
              if (ch.targetQuestions > 0) metaParts.push(`Target: ${ch.targetQuestions} Qs`);
              if (ch.dueDate) metaParts.push(`Due: ${dayShort(ch.dueDate)}`);
              if (ch.submitted && ch.submittedDate) metaParts.push(`Submitted: ${dayShort(ch.submittedDate)}`);
@@ -1037,7 +1054,7 @@ index 253e2da..be8009d 100644
              return `
                <div class="sq-chapter-card ${ch.submitted ? "is-done" : "is-pending"}" data-testid="student-chapter-${escapeHtml(ch.chapterId)}">
                  <div>
-@@ -3582,11 +4292,21 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3582,11 +4300,21 @@ const LIVE_QUIZ_ENABLED = false;
                    </div>
                    <div class="sq-chapter-name">${escapeHtml(ch.chapterName)}</div>
                    <div class="sq-chapter-meta">${escapeHtml(metaParts.join(" · ") || "Assigned by Mentor")}</div>
@@ -1060,7 +1077,7 @@ index 253e2da..be8009d 100644
                        : `<span></span>`
                    }
                    <button type="button" class="${ch.submitted ? "btn-secondary" : "btn-primary"} sm" data-sq-submit-cid="${escapeHtml(ch.chapterId)}" style="padding:7px 14px; font-size:12.5px;">
-@@ -3604,26 +4324,76 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3604,26 +4332,76 @@ const LIVE_QUIZ_ENABLED = false;
              openSolvedChapterModal(btn.dataset.sqSubmitCid, "");
            });
          });
@@ -1153,7 +1170,7 @@ index 253e2da..be8009d 100644
  
      const histBody = document.getElementById("sq-history-tbody");
      if (histBody) {
-@@ -3652,7 +4422,7 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3652,7 +4430,7 @@ const LIVE_QUIZ_ENABLED = false;
                <td><b class="mono">${r.count} Qs</b></td>
                <td>${
                  r.proofUrl
@@ -1162,7 +1179,7 @@ index 253e2da..be8009d 100644
                    : "—"
                }</td>
                <td><button type="button" class="btn btn-secondary" data-sq-del="${idx}" style="padding:4px 10px;font-size:12px;color:#B91C1C;">Delete</button></td>
-@@ -3661,6 +4431,12 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3661,6 +4439,12 @@ const LIVE_QUIZ_ENABLED = false;
              .join("")
          : `<tr><td colspan="6" class="muted" style="text-align:center; padding:18px;">No solved question submissions yet. Pick a chapter above to submit!</td></tr>`;
  
@@ -1176,7 +1193,7 @@ index 253e2da..be8009d 100644
          btn.addEventListener("click", async () => {
            const r = flatRows[Number(btn.dataset.sqDel)];
 diff --git a/index.html b/index.html
-index a548f52..1ad768b 100644
+index a548f52..2dd4e28 100644
 --- a/index.html
 +++ b/index.html
 @@ -23,8 +23,8 @@
@@ -1185,8 +1202,8 @@ index a548f52..1ad768b 100644
  
 -<link rel="stylesheet" href="style.css?v=2.9.2">
 -<link rel="stylesheet" href="midnight.css?v=2.9.2">
-+<link rel="stylesheet" href="style.css?v=2.9.9">
-+<link rel="stylesheet" href="midnight.css?v=2.9.9">
++<link rel="stylesheet" href="style.css?v=2.9.10">
++<link rel="stylesheet" href="midnight.css?v=2.9.10">
  
  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
  </head>
@@ -1304,10 +1321,10 @@ index a548f52..1ad768b 100644
 -<script src="firebase-init.js?v=2.9.2"></script>
 -<script src="learning-data.js?v=2.9.2"></script>
 -<script src="mentor-host.js?v=2.9.2"></script>
-+<script src="api.js?v=2.9.9"></script>
-+<script src="firebase-init.js?v=2.9.9"></script>
-+<script src="learning-data.js?v=2.9.9"></script>
-+<script src="mentor-host.js?v=2.9.9"></script>
++<script src="api.js?v=2.9.10"></script>
++<script src="firebase-init.js?v=2.9.10"></script>
++<script src="learning-data.js?v=2.9.10"></script>
++<script src="mentor-host.js?v=2.9.10"></script>
  <script>
    // Provider origins are not exposed to browsers. This guard uses only the
    // same-origin Cloudflare gateway if the resolver failed to load.
@@ -1326,20 +1343,20 @@ index a548f52..1ad768b 100644
 -<script src="app-extras.js?v=2.9.2"></script>
 -    <script src="smart-targets-web.js?v=2.9.2"></script>
 -    <script src="app.js?v=2.9.2"></script>
-+<script src="live-bank-loader.js?v=2.9.9"></script>
-+<script src="mcq-cloud-sync.js?v=2.9.9"></script>
-+<script src="mcq-progress-share.js?v=2.9.9"></script>
-+<script src="practice-client.js?v=2.9.9"></script>
-+<script src="receipt-audio-vault.js?v=2.9.9"></script>
-+  <script src="receipt-voice.js?v=2.9.9"></script>
-+<script src="learning-tools.js?v=2.9.9"></script>
-+<script src="web-tests.js?v=2.9.9"></script>
-+<script src="app-extras.js?v=2.9.9"></script>
-+    <script src="smart-targets-web.js?v=2.9.9"></script>
-+    <script src="live-quiz-web.js?v=2.9.9"></script>
-+    <script src="pdf-annotator.js?v=2.9.9"></script>
-+  <script src="app.js?v=2.9.9"></script>
-+  <script type="module" src="companion.js?v=2.9.9"></script>
++<script src="live-bank-loader.js?v=2.9.10"></script>
++<script src="mcq-cloud-sync.js?v=2.9.10"></script>
++<script src="mcq-progress-share.js?v=2.9.10"></script>
++<script src="practice-client.js?v=2.9.10"></script>
++<script src="receipt-audio-vault.js?v=2.9.10"></script>
++  <script src="receipt-voice.js?v=2.9.10"></script>
++<script src="learning-tools.js?v=2.9.10"></script>
++<script src="web-tests.js?v=2.9.10"></script>
++<script src="app-extras.js?v=2.9.10"></script>
++    <script src="smart-targets-web.js?v=2.9.10"></script>
++    <script src="live-quiz-web.js?v=2.9.10"></script>
++    <script src="pdf-annotator.js?v=2.9.10"></script>
++  <script src="app.js?v=2.9.10"></script>
++  <script type="module" src="companion.js?v=2.9.10"></script>
  <script>
  
  if ("serviceWorker" in navigator) {
@@ -62643,7 +62660,7 @@ index 0000000..97f18b6
 +  };
 +}
 diff --git a/service-worker.js b/service-worker.js
-index 32f8fe8..88a9a19 100644
+index 32f8fe8..5fec390 100644
 --- a/service-worker.js
 +++ b/service-worker.js
 @@ -43,9 +43,9 @@ if (messaging) {
@@ -62651,7 +62668,7 @@ index 32f8fe8..88a9a19 100644
  
  // ---------- PWA cache ----------
 -const CACHE_VERSION = "2.9.2"; // Include midnight.css in Cloud Run image + polished Live Quiz & Solved Questions cards
-+const CACHE_VERSION = "2.9.9"; // + Web tracker "Away from study" leave/absent card (APK parity)
++const CACHE_VERSION = "2.9.10"; // + access-OFF explained on auto-login (blocked screen, not silent logout)
  const CACHE_NAME = `upm-static-${CACHE_VERSION}`;
 -const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
 +const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/smart-targets-web.js", "/live-quiz-web.js", "/icon/icon-192.png", "/icon/icon-512.png"];
@@ -94840,10 +94857,10 @@ index c7e8356..f83ef67 100644
                          key={subj}
                          label={subj}
 diff --git a/scripts/test-web.js b/scripts/test-web.js
-index 91c4b3d..5ebbef7 100644
+index 91c4b3d..ac93500 100644
 --- a/scripts/test-web.js
 +++ b/scripts/test-web.js
-@@ -324,5 +324,22 @@ test("subjectGroup mirrors the APK subject grouping", () => {
+@@ -324,5 +324,34 @@ test("subjectGroup mirrors the APK subject grouping", () => {
    assertEqual(parity.subjectGroup("Mock Test"), "General", "Mock Test is not an MCQ subject");
  });
  
@@ -94862,6 +94879,18 @@ index 91c4b3d..5ebbef7 100644
 +  assert(apiJs.includes('callAPI("attendance.markAbsent"'), "api.js markAbsent method missing");
 +  assert(apiJs.includes('callAPI("attendance.requestLeave"'), "api.js requestLeave method missing");
 +  assert(apiJs.includes('callAPI("attendance.status"'), "api.js attendance status method missing");
++});
++
++test("auto-login explains access OFF instead of a silent logout", () => {
++  const app = read("app.js");
++  assert(
++    app.includes('s.code === "access_blocked"'),
++    "boot path must recognise access_blocked from validateLogin",
++  );
++  assert(
++    /s\.code === "access_blocked"\s*\)\s*\{\s*showAccessBlockedScreen\(s\)/.test(app),
++    "boot path must route access_blocked to showAccessBlockedScreen (with reason), not a bare login screen",
++  );
 +});
 +
  console.log(`\nAll ${passed} web workflow checks passed.`);
