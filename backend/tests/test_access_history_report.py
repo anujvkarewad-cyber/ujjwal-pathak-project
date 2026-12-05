@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pymupdf as fitz
 
-from db import STUDENT_ACCESS_EVENTS, STUDENT_ACCOUNTS, get_db
+from db import DASHBOARD_STUDENTS, STUDENT_ACCESS_EVENTS, STUDENT_ACCOUNTS, get_db
 
 
 def _run(coro):
@@ -159,3 +159,115 @@ def test_access_history_json_and_pdf_report(client, mentor_headers):
             await db[STUDENT_ACCOUNTS].delete_many({"studentId": {"$in": sids}})
             await db[STUDENT_ACCESS_EVENTS].delete_many({"studentId": {"$in": sids}})
         _run(cleanup())
+
+
+def test_access_range_and_join_date_bound_submission_strip(client, mentor_headers):
+    """from/to range + join-date bounding for strip and not-submitted counts.
+
+    Regression: the history report probed non-existent tracker-start helpers,
+    so every student got a full 20-day strip even if they joined days ago,
+    and there was no way to ask 'how many days did they not submit in X→Y'.
+    """
+    from datetime import date as date_cls
+
+    from routers.access_history_report import IST
+
+    db = get_db()
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(IST).date()
+    joined = today - timedelta(days=5)          # tracker start = joined + 1
+    start = joined + timedelta(days=1)
+    submitted_day = today - timedelta(days=2)   # >= start, inside default range
+    sid = "AHR0106"
+
+    async def seed():
+        await db[STUDENT_ACCOUNTS].delete_many({"studentId": sid})
+        await db[STUDENT_ACCESS_EVENTS].delete_many({"studentId": sid})
+        await db[DASHBOARD_STUDENTS].delete_many({"studentId": sid})
+        await db[STUDENT_ACCOUNTS].insert_one({
+            "studentId": sid,
+            "studentName": "Range Join Student",
+            "batch": "Before Result Batch 1",
+            "group": "Group 1",
+            "joinedOn": joined.isoformat(),
+            "accessEnabled": False,
+            "accessReason": "Daily tracker not submitted",
+            "accessUpdatedAt": (now - timedelta(hours=1)).isoformat(),
+        })
+        await db[STUDENT_ACCESS_EVENTS].insert_one({
+            "studentId": sid,
+            "enabled": False,
+            "at": (now - timedelta(hours=1)).isoformat(),
+            "reason": "Daily tracker not submitted",
+        })
+        await db[DASHBOARD_STUDENTS].insert_one({
+            "studentId": sid,
+            "studyLog": [{"date": submitted_day.isoformat(), "hours": 3}],
+        })
+
+    _run(seed())
+
+    # Default window = last 20 days, but the strip must start at tracker start.
+    res = client.get("/api/student-dashboard/students/access-history", headers=mentor_headers)
+    assert res.status_code == 200, res.text
+    rec = next(
+        (r for r in res.json()["currentlyOffStudents"] if r["studentId"] == sid),
+        None,
+    )
+    assert rec is not None, "seeded student missing from history report"
+    strip_dates = [d["date"] for d in rec["recentTrackerDays"]]
+    expected_dates = [
+        (start + timedelta(days=i)).isoformat()
+        for i in range((today - start).days + 1)
+    ]
+    assert strip_dates == expected_dates, (
+        "strip must only cover tracker start → today (join-bounded), not 20 days"
+    )
+    assert rec["expectedDays"] == len(expected_dates)
+    assert rec["submittedDays"] == 1
+    assert rec["notSubmittedDays"] == rec["expectedDays"] - 1
+
+    # Explicit mentor-chosen range, still bounded by the join date.
+    rng_from = today - timedelta(days=9)
+    res2 = client.get(
+        "/api/student-dashboard/students/access-history",
+        params={"from": rng_from.isoformat(), "to": today.isoformat()},
+        headers=mentor_headers,
+    )
+    assert res2.status_code == 200, res2.text
+    rec2 = next(
+        (r for r in res2.json()["currentlyOffStudents"] if r["studentId"] == sid), None
+    )
+    assert rec2["rangeFrom"] == rng_from.isoformat()
+    assert rec2["rangeTo"] == today.isoformat()
+    assert rec2["expectedDays"] == (today - start).days + 1  # join-bounded, not10
+    assert rec2["notSubmittedDays"] == rec2["expectedDays"] - rec2["submittedDays"]
+
+    # The access-off fallback endpoint exposes the same range fields.
+    off = client.get(
+        "/api/student-dashboard/students/access-off",
+        params={"from": rng_from.isoformat(), "to": today.isoformat()},
+        headers=mentor_headers,
+    )
+    assert off.status_code == 200, off.text
+    off_rec = next(
+        (s for s in off.json()["students"] if s["studentId"] == sid), None
+    )
+    assert off_rec is not None
+    assert off_rec["expectedDays"] == rec2["expectedDays"]
+    assert off_rec["notSubmittedDays"] == rec2["notSubmittedDays"]
+    assert len(off_rec["recentTrackerDays"]) == rec2["expectedDays"]
+
+    # Invalid ranges are rejected, not silently clamped.
+    bad = client.get(
+        "/api/student-dashboard/students/access-history",
+        params={"from": today.isoformat(), "to": (today - timedelta(days=3)).isoformat()},
+        headers=mentor_headers,
+    )
+    assert bad.status_code == 400
+    too_wide = client.get(
+        "/api/student-dashboard/students/access-history",
+        params={"from": (today - timedelta(days=120)).isoformat(), "to": today.isoformat()},
+        headers=mentor_headers,
+    )
+    assert too_wide.status_code == 400

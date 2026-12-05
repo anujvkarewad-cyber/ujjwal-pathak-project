@@ -319,17 +319,17 @@ export const useStudentFeedback = (studentId) =>
   });
 
 // ── Access OFF students ─────────────────────────────────────────────────
-export const useAccessOffStudents = ({ enabled = true } = {}) =>
+export const useAccessOffStudents = ({ enabled = true, from, to } = {}) =>
   useQuery({
-    queryKey: ["access-off-students"],
-    queryFn: studentAdminApi.getAccessOffStudents,
+    queryKey: ["access-off-students", from, to],
+    queryFn: () => studentAdminApi.getAccessOffStudents({ from, to }),
     enabled,
   });
 
-export const useAccessHistoryReport = ({ enabled = true } = {}) =>
+export const useAccessHistoryReport = ({ enabled = true, from, to } = {}) =>
   useQuery({
-    queryKey: ["access-history-report"],
-    queryFn: studentAdminApi.getAccessHistoryReport,
+    queryKey: ["access-history-report", from, to],
+    queryFn: () => studentAdminApi.getAccessHistoryReport({ from, to }),
     enabled,
   });
 

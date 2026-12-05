@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowLeft,
+  Calendar,
   Clock,
   Download,
   FileSpreadsheet,
@@ -53,6 +54,9 @@ function exportRowsToCsv(rows, filename) {
     'Current / Last Reason',
     'Last Tracker Date',
     'Days Since Last Tracker',
+    'Not Submitted (range)',
+    'Range From',
+    'Range To',
     'Complete Block Timeline',
   ];
   const esc = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
@@ -80,6 +84,9 @@ function exportRowsToCsv(rows, filename) {
         r.accessReason || r.lastReason || '',
         r.lastTrackerLabel || 'Never',
         r.daysSinceLastTrackerLabel || 'Never',
+        typeof r.expectedDays === 'number' ? `${r.notSubmittedDays ?? ''}/${r.expectedDays}` : '',
+        r.rangeFrom || '',
+        r.rangeTo || '',
         timeline,
       ]
         .map(esc)
@@ -97,13 +104,47 @@ function exportRowsToCsv(rows, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 3000);
 }
 
+const isoDay = (d) => {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+const DAY_MS = 86400000;
+const MAX_RANGE_DAYS = 93;
+
 export default function AccessOffStudents() {
-  const { data: offData, isLoading: offLoading, isError, error, refetch } = useAccessOffStudents();
+  // Submission strip / not-submitted counts are range-driven (default last
+  // 20 days) and counted only from each student's tracker start (join date).
+  const [dateFrom, setDateFrom] = useState(() => isoDay(new Date(Date.now() - 19 * DAY_MS)));
+  const [dateTo, setDateTo] = useState(() => isoDay(new Date()));
+  const applyRange = (which, value) => {
+    if (!value) return;
+    if (which === 'from') {
+      let v = value;
+      if (v > dateTo) setDateTo(v);
+      if ((new Date(v) - new Date(dateTo)) / DAY_MS > MAX_RANGE_DAYS) {
+        v = isoDay(new Date(new Date(dateTo).getTime() - MAX_RANGE_DAYS * DAY_MS));
+      }
+      setDateFrom(v);
+    } else {
+      let v = value;
+      if (v < dateFrom) setDateFrom(v);
+      if ((new Date(dateFrom) - new Date(v)) / DAY_MS > MAX_RANGE_DAYS) {
+        v = isoDay(new Date(new Date(dateFrom).getTime() + MAX_RANGE_DAYS * DAY_MS));
+      }
+      setDateTo(v);
+    }
+  };
+  const rangeDays = Math.round((new Date(dateTo) - new Date(dateFrom)) / DAY_MS) + 1;
+
+  const { data: offData, isLoading: offLoading, isError, error, refetch } = useAccessOffStudents({
+    from: dateFrom,
+    to: dateTo,
+  });
   const {
     data: historyReport,
     isLoading: histLoading,
     refetch: refetchHistory,
-  } = useAccessHistoryReport();
+  } = useAccessHistoryReport({ from: dateFrom, to: dateTo });
   const queryClient = useQueryClient();
 
   const [tab, setTab] = useState('currently_off'); // 'currently_off' | 'previously_off' | 'all' | 'matrix'
@@ -454,6 +495,49 @@ export default function AccessOffStudents() {
                 />
                 Repeat Blocks Only
               </label>
+
+              <div
+                className="inline-flex items-center gap-1.5 px-2 h-8 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                data-testid="access-range-filter"
+                title="Days not submitted are counted only from each student's join/tracker start"
+              >
+                <Calendar className="w-3.5 h-3.5 text-slate-400" />
+                <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  From
+                  <input
+                    type="date"
+                    value={dateFrom}
+                    max={dateTo}
+                    onChange={(e) => applyRange('from', e.target.value)}
+                    aria-label="Range from date"
+                    data-testid="access-range-from"
+                    className="ml-1 h-6 px-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] text-slate-700 dark:text-slate-200"
+                  />
+                </label>
+                <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  To
+                  <input
+                    type="date"
+                    value={dateTo}
+                    min={dateFrom}
+                    onChange={(e) => applyRange('to', e.target.value)}
+                    aria-label="Range to date"
+                    data-testid="access-range-to"
+                    className="ml-1 h-6 px-1 rounded border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 text-[11px] text-slate-700 dark:text-slate-200"
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDateTo(isoDay(new Date()));
+                    setDateFrom(isoDay(new Date(Date.now() - 19 * DAY_MS)));
+                  }}
+                  className="text-[10px] font-bold text-[#2563EB] hover:underline px-1"
+                  data-testid="access-range-reset"
+                >
+                  Last 20d
+                </button>
+              </div>
             </div>
           )}
         </div>
@@ -594,7 +678,7 @@ export default function AccessOffStudents() {
                                     {Array.isArray(s.recentTrackerDays) && s.recentTrackerDays.length > 0 && (
                                       <div
                                         className="mt-1.5 flex items-center gap-1 flex-wrap max-w-[260px]"
-                                        title="Last 20 days Daily Tracker submissions"
+                                        title={`Daily Tracker submissions: ${s.rangeFrom || dateFrom} → ${s.rangeTo || dateTo} (counts start from join/tracker start)`}
                                       >
                                         {s.recentTrackerDays.map((d) => (
                                           <div
@@ -662,6 +746,26 @@ export default function AccessOffStudents() {
                                 <div className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
                                   Total: <span className="font-semibold">{s.totalDaysBlocked}d</span> ({s.totalDurationLabel})
                                 </div>
+                                {typeof s.expectedDays === 'number' && (
+                                  <div
+                                    className="text-[11px] mt-0.5 font-medium text-slate-500 dark:text-slate-400"
+                                    title={`Not submitted in ${s.rangeFrom || dateFrom} → ${s.rangeTo || dateTo}, counted from the student's join/tracker start`}
+                                    data-testid={`not-submitted-${s.studentId}`}
+                                  >
+                                    Not submitted:{' '}
+                                    <span
+                                      className={
+                                        s.notSubmittedDays > 0
+                                          ? 'text-rose-600 dark:text-rose-400 font-bold'
+                                          : 'text-emerald-600 dark:text-emerald-400 font-bold'
+                                      }
+                                    >
+                                      {s.notSubmittedDays}
+                                    </span>
+                                    /{s.expectedDays} days
+                                    {rangeDays > s.expectedDays ? ' (since join)' : ''}
+                                  </div>
+                                )}
                                 {s.currentlyOff && (
                                   <div className="text-[11px] text-rose-600 dark:text-rose-400 mt-0.5">
                                     Active now: {s.currentBlockLabel}

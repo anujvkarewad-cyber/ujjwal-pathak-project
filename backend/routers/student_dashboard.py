@@ -847,6 +847,24 @@ def _parse_tracker_day(value: Any) -> Optional[date]:
     return None
 
 
+def _parse_day_range(from_value: Any, to_value: Any) -> tuple[date, date]:
+    """Validate an optional from/to day range; default = last 20 days (today inclusive)."""
+    today = datetime.now(IST).date()
+    end = _parse_tracker_day(to_value) if str(to_value or "").strip() else None
+    start = _parse_tracker_day(from_value) if str(from_value or "").strip() else None
+    if str(to_value or "").strip() and not end:
+        raise HTTPException(status_code=400, detail="to must be a valid date (YYYY-MM-DD).")
+    if str(from_value or "").strip() and not start:
+        raise HTTPException(status_code=400, detail="from must be a valid date (YYYY-MM-DD).")
+    end = end or today
+    start = start or (end - timedelta(days=19))
+    if start > end:
+        raise HTTPException(status_code=400, detail="from must be on or before to.")
+    if (end - start).days > 93:
+        raise HTTPException(status_code=400, detail="Date range cannot exceed 93 days.")
+    return start, end
+
+
 def _header_key(value: Any) -> str:
     return re.sub(r"[^a-z0-9]+", " ", str(value or "").strip().lower()).strip()
 
@@ -4988,13 +5006,20 @@ async def dashboard_performance_mix(_mentor=Depends(require_mentor)):
 
 
 @router.get("/students/access-off")
-async def students_access_off(_mentor=Depends(require_mentor)):
+async def students_access_off(
+    from_value: Optional[str] = Query(default=None, alias="from"),
+    to_value: Optional[str] = Query(default=None, alias="to"),
+    _mentor=Depends(require_mentor),
+):
     """List all students whose app access is OFF (mentor blocked them).
 
     Returns id, name, batch, group, accessReason and accessUpdatedAt so the
     mentor can review and turn access back ON for any of them, enriched with
     historical lockout counts and intervals from `student_access_events`.
+    ``from``/``to`` bound the submission strip + not-submitted counts (last
+    20 days by default), counted only from each student's tracker start.
     """
+    range_start, range_end = _parse_day_range(from_value, to_value)
     db = get_db()
     accounts = await db[STUDENT_ACCOUNTS].find(
         {"accessEnabled": False},
@@ -5008,6 +5033,8 @@ async def students_access_off(_mentor=Depends(require_mentor)):
             "accessReason": 1,
             "accessUpdatedAt": 1,
             "accessUpdatedBy": 1,
+            "joinedOn": 1,
+            "trackerStartDate": 1,
         },
     ).to_list(length=5000)
 
@@ -5033,6 +5060,7 @@ async def students_access_off(_mentor=Depends(require_mentor)):
     async for doc in db[DASHBOARD_STUDENTS].find({}, {"_id": 0, "studentId": 1, "stats": 1}):
         stats_by_id[str(doc.get("studentId") or "").upper()] = doc.get("stats") or {}
 
+    tracker_cfg = await _tracker_start_config(db, create_if_missing=False)
     now_dt = datetime.now(timezone.utc)
     today_ist = now_dt.astimezone(IST).date()
     submitted_dates_by_sid: dict[str, set[date]] = {}
@@ -5070,6 +5098,7 @@ async def students_access_off(_mentor=Depends(require_mentor)):
         )
         sub_dates = submitted_dates_by_sid.get(sid, set())
         last_d = max(sub_dates) if sub_dates else None
+        eff_start, _start_source = _effective_tracker_start(acc, tracker_cfg)
         enriched = access_report_lib._student_record_from_intervals(
             sid,
             acc,
@@ -5078,6 +5107,9 @@ async def students_access_off(_mentor=Depends(require_mentor)):
             last_tracker_date=last_d,
             today_ist=today_ist,
             submitted_dates=sub_dates,
+            tracker_start_date=eff_start,
+            range_start=range_start,
+            range_end=range_end,
         )
         items.append({
             "id": sid,
@@ -5104,6 +5136,11 @@ async def students_access_off(_mentor=Depends(require_mentor)):
             "daysSinceLastTracker": enriched["daysSinceLastTracker"],
             "daysSinceLastTrackerLabel": enriched["daysSinceLastTrackerLabel"],
             "recentTrackerDays": enriched["recentTrackerDays"],
+            "rangeFrom": enriched["rangeFrom"],
+            "rangeTo": enriched["rangeTo"],
+            "expectedDays": enriched["expectedDays"],
+            "submittedDays": enriched["submittedDays"],
+            "notSubmittedDays": enriched["notSubmittedDays"],
             "intervals": enriched["intervals"],
         })
 
@@ -5114,11 +5151,20 @@ async def students_access_off(_mentor=Depends(require_mentor)):
 @router.get("/students/access-history")
 async def students_access_history(
     sync_sheet: bool = Query(default=False, alias="syncSheet"),
+    from_value: Optional[str] = Query(default=None, alias="from"),
+    to_value: Optional[str] = Query(default=None, alias="to"),
     _mentor=Depends(require_mentor),
 ):
-    """Full Batch-wise & Group-wise access lockout history (currently OFF + previously OFF)."""
+    """Full Batch-wise & Group-wise access lockout history (currently OFF + previously OFF).
+
+    ``from``/``to`` (YYYY-MM-DD) bound the submission strip and the
+    not-submitted day counts; defaults to the last 20 days ending today.
+    """
+    range_start, range_end = _parse_day_range(from_value, to_value)
     db = get_db()
-    report = await access_report_lib.build_access_history_report(db)
+    report = await access_report_lib.build_access_history_report(
+        db, range_start=range_start, range_end=range_end
+    )
     if sync_sheet:
         report["sheetSynced"] = await access_report_lib.sync_access_history_to_tracker_sheet(
             db, report

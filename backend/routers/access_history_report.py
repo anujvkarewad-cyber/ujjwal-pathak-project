@@ -367,6 +367,8 @@ def _student_record_from_intervals(
     today_ist: Optional[date] = None,
     submitted_dates: Optional[set] = None,
     tracker_start_date: Optional[date] = None,
+    range_start: Optional[date] = None,
+    range_end: Optional[date] = None,
 ) -> Dict[str, Any]:
     currently_off = acc.get("accessEnabled") is False
     closed_intervals = [iv for iv in intervals if not iv["active"]]
@@ -389,24 +391,38 @@ def _student_record_from_intervals(
     )
 
     ref_today_ist = today_ist or datetime.now(IST).date()
-    tracker_meta = _last_tracker_fields(last_tracker_date, ref_today_ist)
-    sub_set = submitted_dates or set()
     start_d = (
         tracker_start_date
         or _parse_tracker_day_str(acc.get("trackerStartDate"))
         or _parse_tracker_day_str(acc.get("joiningDate"))
+        or _parse_tracker_day_str(acc.get("joinedOn"))
     )
+    # A submission recorded before the student's tracker start (re-joined or
+    # bulk-imported accounts) is stale — never show it as "last tracker".
+    if start_d and last_tracker_date and last_tracker_date < start_d:
+        last_tracker_date = None
+    tracker_meta = _last_tracker_fields(last_tracker_date, ref_today_ist)
+    sub_set = submitted_dates or set()
+    # Submission window: mentor-chosen range, else the classic last-20-days
+    # strip. Days before the student's tracker start (join date / batch start
+    # / override) are excluded so a 1 Dec joiner is never shown 20 red days.
+    win_end = range_end or ref_today_ist
+    win_start = range_start or (win_end - timedelta(days=19))
+    if win_start > win_end:
+        win_start, win_end = win_end, win_start
     recent_tracker_days = []
-    for offset in range(19, -1, -1):
-        d = ref_today_ist - timedelta(days=offset)
-        if start_d and d < start_d:
-            continue
-        recent_tracker_days.append({
-            "date": d.isoformat(),
-            "day": str(d.day),
-            "dow": d.strftime("%a"),
-            "submitted": d in sub_set,
-        })
+    cursor_d = win_start
+    while cursor_d <= win_end:
+        if not (start_d and cursor_d < start_d):
+            recent_tracker_days.append({
+                "date": cursor_d.isoformat(),
+                "day": str(cursor_d.day),
+                "dow": cursor_d.strftime("%a"),
+                "submitted": cursor_d in sub_set,
+            })
+        cursor_d += timedelta(days=1)
+    expected_days = len(recent_tracker_days)
+    submitted_days = sum(1 for dd in recent_tracker_days if dd["submitted"])
 
     return {
         "id": sid,
@@ -438,6 +454,11 @@ def _student_record_from_intervals(
         "studyHours": float((stats or {}).get("averageHours") or 0),
         **tracker_meta,
         "recentTrackerDays": recent_tracker_days,
+        "rangeFrom": win_start.isoformat(),
+        "rangeTo": win_end.isoformat(),
+        "expectedDays": expected_days,
+        "submittedDays": submitted_days,
+        "notSubmittedDays": expected_days - submitted_days,
         "intervals": intervals,
     }
 
@@ -540,6 +561,8 @@ def assemble_report_from_records(
 async def build_access_history_report(
     db,
     now_utc: Optional[datetime] = None,
+    range_start: Optional[date] = None,
+    range_end: Optional[date] = None,
 ) -> Dict[str, Any]:
     """Query MongoDB (`student_accounts` + `student_access_events`) and build full access report."""
     now = now_utc or datetime.now(timezone.utc)
@@ -555,6 +578,7 @@ async def build_access_history_report(
             "attempt": 1,
             "joiningDate": 1,
             "trackerStartDate": 1,
+            "joinedOn": 1,
             "accessEnabled": 1,
             "accessReason": 1,
             "accessUpdatedAt": 1,
@@ -612,10 +636,13 @@ async def build_access_history_report(
     try:
         from routers import student_dashboard as _sd_mod
         sd_mod = _sd_mod
-        if hasattr(sd_mod, "_get_tracker_start_config"):
-            tracker_cfg = await sd_mod._get_tracker_start_config(db)
+        # NOTE: both lookups below used to probe non-existent function names
+        # (`_get_tracker_start_config` / `_effective_student_tracker_start`),
+        # so eff_start silently stayed None and every student got the full
+        # 20-day strip regardless of their joining date. Call the real APIs.
+        tracker_cfg = await sd_mod._tracker_start_config(db, create_if_missing=False)
     except Exception:
-        pass
+        tracker_cfg = None
 
     records: List[Dict[str, Any]] = []
     seen_sids = set()
@@ -633,9 +660,9 @@ async def build_access_history_report(
         sub_dates = submitted_dates_by_sid.get(sid, set())
         last_d = max(sub_dates) if sub_dates else None
         eff_start = None
-        if sd_mod and tracker_cfg and hasattr(sd_mod, "_effective_student_tracker_start"):
+        if sd_mod and tracker_cfg:
             try:
-                eff_start, _ = sd_mod._effective_student_tracker_start(acc, sid, tracker_cfg)
+                eff_start, _ = sd_mod._effective_tracker_start(acc, tracker_cfg)
             except Exception:
                 eff_start = None
         records.append(
@@ -648,6 +675,8 @@ async def build_access_history_report(
                 today_ist=today_ist,
                 submitted_dates=sub_dates,
                 tracker_start_date=eff_start,
+                range_start=range_start,
+                range_end=range_end,
             )
         )
 
