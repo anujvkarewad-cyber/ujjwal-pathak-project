@@ -409,3 +409,91 @@ def test_access_snapshot_log_records_who_was_off(client, mentor_headers):
 
     # Unauthenticated access is rejected.
     assert client.get("/api/student-dashboard/students/access-snapshots").status_code in (401, 403)
+
+
+def test_bulk_on_all_restores_every_off_student(client, mentor_headers):
+    """'ON ALL' button: every OFF student flips ON together, today's snapshot
+    keeps the pre-flip OFF list, and repeat calls are a no-op."""
+    from db import ACCESS_SNAPSHOTS
+    from routers.access_history_report import IST
+
+    db = get_db()
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(IST).date()
+    sids = ["AHR0111", "AHR0112"]
+
+    async def seed():
+        await db[STUDENT_ACCOUNTS].delete_many({"studentId": {"$in": sids}})
+        await db[STUDENT_ACCESS_EVENTS].delete_many({"studentId": {"$in": sids}})
+        await db[ACCESS_SNAPSHOTS].delete_many({})
+        await db[STUDENT_ACCOUNTS].insert_many([
+            {
+                "studentId": "AHR0111",
+                "studentName": "Bulk Restore One",
+                "batch": "Before Result Batch 1",
+                "group": "Group 1",
+                "accessEnabled": False,
+                "accessReason": "Daily tracker not submitted",
+                "accessUpdatedAt": (now - timedelta(hours=5)).isoformat(),
+            },
+            {
+                "studentId": "AHR0112",
+                "studentName": "Bulk Restore Two",
+                "batch": "Before Result Batch 2",
+                "group": "Group 2",
+                "accessEnabled": False,
+                "accessReason": "Performance dip",
+                "accessUpdatedAt": (now - timedelta(hours=3)).isoformat(),
+            },
+        ])
+
+    _run(seed())
+
+    # One click restores everyone currently OFF.
+    resp = client.post(
+        "/api/student-dashboard/students/access-on-all", headers=mentor_headers
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["ok"] is True
+    assert data["enabled"] == 2
+    assert set(data["studentIds"]) == set(sids)
+    assert data["snapshotDate"] == today.isoformat()
+
+    async def verify():
+        # Everyone ON, reasons cleared.
+        async for acc in db[STUDENT_ACCOUNTS].find({"studentId": {"$in": sids}}):
+            assert acc.get("accessEnabled") is True, acc["studentId"]
+            assert acc.get("accessReason") == ""
+        # Today's note was captured BEFORE the flip — it still lists who was off.
+        snap = await db[ACCESS_SNAPSHOTS].find_one({"date": today.isoformat()})
+        assert snap and snap["count"] == 2, "pre-flip OFF list must be preserved"
+        assert {s["studentId"] for s in snap["students"]} == set(sids)
+        # Lockout timeline got one ON event per student.
+        events = await db[STUDENT_ACCESS_EVENTS].find(
+            {"studentId": {"$in": sids}, "enabled": True}
+        ).to_list(length=10)
+        assert {e["studentId"] for e in events} == set(sids)
+
+    _run(verify())
+
+    # Repeat click = no-op, and it must NOT wipe the preserved note.
+    again = client.post(
+        "/api/student-dashboard/students/access-on-all", headers=mentor_headers
+    )
+    assert again.status_code == 200, again.text
+    assert again.json()["enabled"] == 0
+    snap2 = _run(db[ACCESS_SNAPSHOTS].find_one({"date": today.isoformat()}))
+    assert snap2 and snap2["count"] == 2
+
+    # Unauthenticated access is rejected.
+    assert (
+        client.post("/api/student-dashboard/students/access-on-all").status_code
+        in (401, 403)
+    )
+
+    async def cleanup():
+        await db[STUDENT_ACCOUNTS].delete_many({"studentId": {"$in": sids}})
+        await db[STUDENT_ACCESS_EVENTS].delete_many({"studentId": {"$in": sids}})
+
+    _run(cleanup())

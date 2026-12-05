@@ -365,6 +365,116 @@ async def _capture_access_snapshot(db) -> dict:
     return doc
 
 
+@router.post("/students/access-on-all")
+async def students_access_on_all(mentor=Depends(require_mentor)):
+    """One-click restore: turn app access ON for every student currently OFF.
+
+    Mongo flip + lockout-timeline events happen inline (fast); today's
+    snapshot note is captured *before* the flip so the Snapshot Log keeps
+    showing exactly who was off until this moment. Sheet mirror, tracker
+    history sync and per-student restore pushes run best-effort in the
+    background so the button returns immediately. Repeat calls are a no-op.
+    """
+    db = get_db()
+    now = _now()
+    by = mentor.get("sub") or "mentor"
+    off_docs = await db[STUDENT_ACCOUNTS].find({"accessEnabled": False}).to_list(length=5000)
+    pairs = []
+    for doc in off_docs:
+        sid = str(doc.get("studentId") or "").strip().upper()
+        if sid:
+            doc["studentId"] = sid
+            pairs.append((doc, sid))
+    if not pairs:
+        return {
+            "ok": True,
+            "enabled": 0,
+            "studentIds": [],
+            "snapshotDate": None,
+            "message": "Sabka access pehle se ON hai.",
+        }
+    sids = [sid for _, sid in pairs]
+
+    # Preserve today's OFF list before flipping — the note then reads
+    # "who was off until this moment" instead of an empty day.
+    snapshot_date = None
+    try:
+        snapshot_date = (await _capture_access_snapshot(db)).get("date")
+    except Exception as exc:  # noqa: BLE001 - never block the restore
+        logger.warning("access snapshot capture failed before bulk ON: %s", exc)
+
+    result = await db[STUDENT_ACCOUNTS].update_many(
+        {"accessEnabled": False},
+        {
+            "$set": {
+                "accessEnabled": True,
+                "accessReason": "",
+                "accessUpdatedAt": now,
+                "accessUpdatedBy": by,
+                "updatedAt": now,
+            }
+        },
+    )
+
+    # One ON event per student — the same lockout timeline a manual toggle writes.
+    try:
+        await asyncio.gather(
+            *(
+                access_lib.log_access_event(db, sid, True, reason="", by=by, at=now)
+                for sid in sids
+            ),
+            return_exceptions=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("bulk ON access events failed: %s", exc)
+
+    # Background: Students-sheet mirror (legacy login layer), tracker history
+    # sheet sync, and the per-student "you are back in" pushes — all best-effort.
+    async def _after_restore() -> None:
+        sem = asyncio.Semaphore(8)
+
+        async def mirror(sid: str) -> None:
+            async with sem:
+                try:
+                    await _mirror_access_to_sheet(sid, True, "")
+                except Exception:  # noqa: BLE001 - best effort by design
+                    pass
+
+        await asyncio.gather(*(mirror(s) for s in sids))
+        try:
+            await access_report_lib.sync_access_history_to_tracker_sheet(db)
+        except Exception:  # noqa: BLE001
+            pass
+
+        async def notify(pair) -> None:
+            account, sid = pair
+            async with sem:
+                try:
+                    counts = await access_lib.pending_after_restore(
+                        db, account, account.get("accessUpdatedAt")
+                    )
+                    title, text = access_lib.restore_message(counts)
+                    await push_service.push_to_student(
+                        sid, title, text, link="tests", tag="access-restored"
+                    )
+                except Exception:  # noqa: BLE001 - best effort by design
+                    pass
+
+        await asyncio.gather(*(notify(p) for p in pairs))
+
+    try:
+        asyncio.get_running_loop().create_task(_after_restore())
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {
+        "ok": True,
+        "enabled": result.modified_count,
+        "studentIds": sids,
+        "snapshotDate": snapshot_date,
+    }
+
+
 @router.post("/students/{student_id}/access")
 async def set_student_access(
     student_id: str,

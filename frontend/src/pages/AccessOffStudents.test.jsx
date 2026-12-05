@@ -19,11 +19,13 @@ const mockDownloadPdf = jest.fn().mockResolvedValue('UPM_Student_Access_History_
 const mockSetStudentAccess = jest.fn().mockResolvedValue({ ok: true });
 
 const mockCaptureSnapshot = jest.fn().mockResolvedValue({ ok: true });
+const mockTurnOnAllAccess = jest.fn().mockResolvedValue({ ok: true, enabled: 1 });
 
 jest.mock('@/api/studentAdmin', () => ({
   downloadAccessHistoryPdf: (...args) => mockDownloadPdf(...args),
   setStudentAccess: (...args) => mockSetStudentAccess(...args),
   captureAccessSnapshot: (...args) => mockCaptureSnapshot(...args),
+  turnOnAllAccess: (...args) => mockTurnOnAllAccess(...args),
 }));
 
 jest.mock('@/api/hooks', () => ({
@@ -38,6 +40,10 @@ import AccessOffStudents from './AccessOffStudents';
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
 test('renders Batch-wise & Group-wise blocked students, repeat block badges, PDF download, and Turn ON action', async () => {
+  // CRA's resetMocks:true clears module-scope mock implementations before the
+  // test runs, so window.confirm gets a fresh always-approve implementation here.
+  window.confirm = jest.fn(() => true);
+
   const currStudent = {
     id: 'UMP0101',
     studentId: 'UMP0101',
@@ -243,6 +249,16 @@ test('renders Batch-wise & Group-wise blocked students, repeat block badges, PDF
     turnOnBtn.click();
   });
   expect(mockSetStudentAccess).toHaveBeenCalledWith('UMP0101', true, '');
+
+  // Bulk "ON ALL" button: one click restores every OFF student (confirm → API).
+  const onAllBtn = container.querySelector('[data-testid="turn-on-all-access"]');
+  expect(onAllBtn).not.toBeNull();
+  expect(onAllBtn.textContent).toContain('ON ALL (1)');
+  await act(async () => {
+    onAllBtn.click();
+  });
+  expect(window.confirm).toHaveBeenCalled();
+  expect(mockTurnOnAllAccess).toHaveBeenCalled();
 
   // Snapshot Log tab: saved "who was OFF" note renders + manual save works.
   const snapTabBtn = Array.from(container.querySelectorAll('button')).find((b) =>
