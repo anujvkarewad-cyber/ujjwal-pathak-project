@@ -49,6 +49,16 @@ test('renders Batch-wise & Group-wise blocked students, repeat block badges, PDF
     totalDurationLabel: '5d 9h',
     accessReason: 'Daily tracker not submitted',
     lastReason: 'Daily tracker not submitted',
+    rangeFrom: '2026-11-11',
+    rangeTo: '2026-11-30',
+    expectedDays: 8,
+    submittedDays: 3,
+    notSubmittedDays: 5,
+    recentTrackerDays: [
+      { date: '2026-11-28', day: '28', dow: 'Sat', submitted: true },
+      { date: '2026-11-29', day: '29', dow: 'Sun', submitted: false },
+      { date: '2026-11-30', day: '30', dow: 'Mon', submitted: false },
+    ],
     intervals: [
       {
         index: 1,
@@ -153,6 +163,24 @@ test('renders Batch-wise & Group-wise blocked students, repeat block badges, PDF
   expect(container.textContent).toContain('YES — 2x Earlier');
   expect(container.textContent).toContain('3 times blocked');
   expect(container.textContent).toContain('Daily tracker not submitted');
+
+  // Date-range filter (defaults to last 20 days, drives both queries)
+  const rangeFrom = container.querySelector('[data-testid="access-range-from"]');
+  const rangeTo = container.querySelector('[data-testid="access-range-to"]');
+  expect(rangeFrom).not.toBeNull();
+  expect(rangeTo).not.toBeNull();
+  expect(rangeFrom.value).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  expect(rangeTo.value).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  expect(useAccessHistoryReport).toHaveBeenCalledWith(
+    expect.objectContaining({ from: expect.any(String), to: expect.any(String) }),
+  );
+
+  // Not-submitted days in range, bounded by the join/tracker start
+  expect(container.textContent).toContain('Not submitted:');
+  expect(container.textContent).toContain('/8 days');
+  const notSubmitted = container.querySelector('[data-testid="not-submitted-UMP0101"]');
+  expect(notSubmitted).not.toBeNull();
+  expect(notSubmitted.textContent).toContain('5');
 
   // Click Download Full PDF button
   const pdfBtn = container.querySelector('[data-testid="download-access-history-pdf"]');

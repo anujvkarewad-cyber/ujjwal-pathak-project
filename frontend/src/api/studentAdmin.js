@@ -55,17 +55,19 @@ export const getBatchDrift = (refresh = false) =>
 
 // Students whose app access is OFF (mentor blocked them). Used by the
 // "Access Off" tab in the sidebar so the mentor can review and re-enable them.
-export const getAccessOffStudents = () =>
+export const getAccessOffStudents = ({ from, to } = {}) =>
   backendApiCall("/api/student-dashboard/students/access-off", {
     method: "GET",
+    params: { from, to },
   }).then((res) => ({
     students: res.students || [],
     count: res.count || 0,
   }));
 
-export const getAccessHistoryReport = () =>
+export const getAccessHistoryReport = ({ from, to } = {}) =>
   backendApiCall("/api/student-dashboard/students/access-history", {
     method: "GET",
+    params: { from, to },
   });
 
 export const downloadAccessHistoryPdf = async ({
