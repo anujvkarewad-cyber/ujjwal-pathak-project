@@ -70,6 +70,18 @@ export const getAccessHistoryReport = ({ from, to } = {}) =>
     params: { from, to },
   });
 
+// Daily "who was OFF at this time" notes (auto-updated on every toggle).
+export const getAccessSnapshots = ({ from, to } = {}) =>
+  backendApiCall("/api/student-dashboard/students/access-snapshots", {
+    method: "GET",
+    params: { from, to },
+  });
+
+export const captureAccessSnapshot = () =>
+  backendApiCall("/api/student-dashboard/students/access-snapshots", {
+    method: "POST",
+  });
+
 export const downloadAccessHistoryPdf = async ({
   scope = "all",
   batch = "",

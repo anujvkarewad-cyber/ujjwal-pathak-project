@@ -18,17 +18,21 @@ jest.mock('sonner', () => ({
 const mockDownloadPdf = jest.fn().mockResolvedValue('UPM_Student_Access_History_Batch_Group_2026-11-30.pdf');
 const mockSetStudentAccess = jest.fn().mockResolvedValue({ ok: true });
 
+const mockCaptureSnapshot = jest.fn().mockResolvedValue({ ok: true });
+
 jest.mock('@/api/studentAdmin', () => ({
   downloadAccessHistoryPdf: (...args) => mockDownloadPdf(...args),
   setStudentAccess: (...args) => mockSetStudentAccess(...args),
+  captureAccessSnapshot: (...args) => mockCaptureSnapshot(...args),
 }));
 
 jest.mock('@/api/hooks', () => ({
   useAccessOffStudents: jest.fn(),
   useAccessHistoryReport: jest.fn(),
+  useAccessSnapshots: jest.fn(),
 }));
 
-import { useAccessHistoryReport, useAccessOffStudents } from '@/api/hooks';
+import { useAccessHistoryReport, useAccessOffStudents, useAccessSnapshots } from '@/api/hooks';
 import AccessOffStudents from './AccessOffStudents';
 
 global.IS_REACT_ACT_ENVIRONMENT = true;
@@ -125,6 +129,30 @@ test('renders Batch-wise & Group-wise blocked students, repeat block badges, PDF
     data: { students: [currStudent], count: 1 },
   });
 
+  const snapDate = new Date(Date.now() - 2 * 86400000).toISOString().slice(0, 10);
+  useAccessSnapshots.mockReturnValue({
+    isLoading: false,
+    data: {
+      snapshots: [
+        {
+          date: snapDate,
+          capturedAt: `${snapDate}T10:30:00.000Z`,
+          count: 1,
+          students: [
+            {
+              studentId: 'UMP0101',
+              name: 'Aarav Sharma',
+              batch: 'Before Result Batch 1',
+              group: 'Group 1',
+              reason: 'Daily tracker not submitted',
+            },
+          ],
+        },
+      ],
+      count: 1,
+    },
+  });
+
   useAccessHistoryReport.mockReturnValue({
     isLoading: false,
     isError: false,
@@ -215,6 +243,28 @@ test('renders Batch-wise & Group-wise blocked students, repeat block badges, PDF
     turnOnBtn.click();
   });
   expect(mockSetStudentAccess).toHaveBeenCalledWith('UMP0101', true, '');
+
+  // Snapshot Log tab: saved "who was OFF" note renders + manual save works.
+  const snapTabBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+    b.textContent.includes('Snapshot Log'),
+  );
+  expect(snapTabBtn).not.toBeNull();
+  await act(async () => {
+    snapTabBtn.click();
+  });
+  const snapLog = container.querySelector('[data-testid="access-snapshot-log"]');
+  expect(snapLog).not.toBeNull();
+  expect(snapLog.textContent).toContain('Aarav Sharma');
+  expect(snapLog.textContent).toContain('UMP0101');
+  expect(snapLog.textContent).toContain('saved');
+  expect(snapLog.textContent).toContain('OFF');
+
+  const saveBtn = container.querySelector('[data-testid="save-access-snapshot"]');
+  expect(saveBtn).not.toBeNull();
+  await act(async () => {
+    saveBtn.click();
+  });
+  expect(mockCaptureSnapshot).toHaveBeenCalled();
 
   await act(async () => {
     root.unmount();

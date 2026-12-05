@@ -333,6 +333,13 @@ export const useAccessHistoryReport = ({ enabled = true, from, to } = {}) =>
     enabled,
   });
 
+export const useAccessSnapshots = ({ enabled = true, from, to } = {}) =>
+  useQuery({
+    queryKey: ["access-snapshots", from, to],
+    queryFn: () => studentAdminApi.getAccessSnapshots({ from, to }),
+    enabled,
+  });
+
 // ── Subject-wise exemptions (student popup; mentor matrix) ──────────────
 export const useExemptions = ({ enabled = true } = {}) =>
   useQuery({

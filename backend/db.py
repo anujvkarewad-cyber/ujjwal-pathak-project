@@ -37,6 +37,7 @@ STUDENT_ADMIN_AUDIT = "student_admin_audit"
 DASHBOARD_SHARED = "dashboard_shared"
 DASHBOARD_STUDENTS = "dashboard_students"
 STUDENT_SOLVED_SHEETS = "student_solved_sheets"
+ACCESS_SNAPSHOTS = "student_access_snapshots"  # daily "who was OFF" notes
 STUDENT_EXEMPTIONS = "student_exemptions"  # subject-wise submission exemptions (popup)
 SOLVED_QUESTION_CHAPTERS = "solved_question_chapters"
 SOLVED_CHAPTER_FILES = "solved_chapter_files"
