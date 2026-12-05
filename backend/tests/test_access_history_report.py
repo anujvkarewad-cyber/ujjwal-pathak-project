@@ -271,3 +271,76 @@ def test_access_range_and_join_date_bound_submission_strip(client, mentor_header
         headers=mentor_headers,
     )
     assert too_wide.status_code == 400
+
+
+def test_access_strip_shows_leave_and_absent_and_excuses_them(client, mentor_headers):
+    """Strip dots distinguish leave/absent; both are excused from not-submitted."""
+    from routers import attendance as attendance_lib
+    from routers.access_history_report import IST
+
+    db = get_db()
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(IST).date()
+    joined = today - timedelta(days=5)
+    start = joined + timedelta(days=1)          # tracker start = joined + 1
+    submitted_day = today - timedelta(days=2)
+    leave_day = today - timedelta(days=3)
+    absent_day = today - timedelta(days=1)
+    sid = "AHR0107"
+
+    async def seed():
+        await db[STUDENT_ACCOUNTS].delete_many({"studentId": sid})
+        await db[STUDENT_ACCESS_EVENTS].delete_many({"studentId": sid})
+        await db[DASHBOARD_STUDENTS].delete_many({"studentId": sid})
+        await db[STUDENT_ACCOUNTS].insert_one({
+            "studentId": sid,
+            "studentName": "Leave Absent Student",
+            "batch": "Before Result Batch 1",
+            "group": "Group 1",
+            "joinedOn": joined.isoformat(),
+            "accessEnabled": False,
+            "accessReason": "Daily tracker not submitted",
+            "accessUpdatedAt": (now - timedelta(hours=1)).isoformat(),
+        })
+        await db[STUDENT_ACCESS_EVENTS].insert_one({
+            "studentId": sid,
+            "enabled": False,
+            "at": (now - timedelta(hours=1)).isoformat(),
+            "reason": "Daily tracker not submitted",
+        })
+        await db[DASHBOARD_STUDENTS].insert_one({
+            "studentId": sid,
+            "studyLog": [{"date": submitted_day.isoformat(), "hours": 3}],
+        })
+
+    _run(seed())
+    _run(attendance_lib.request_leave(db, sid, leave_day, leave_day, "Family function"))
+    _run(attendance_lib.mark_absent(db, sid, absent_day, "No show"))
+
+    res = client.get("/api/student-dashboard/students/access-history", headers=mentor_headers)
+    assert res.status_code == 200, res.text
+    rec = next(
+        (r for r in res.json()["currentlyOffStudents"] if r["studentId"] == sid), None
+    )
+    assert rec is not None
+
+    by_date = {d["date"]: d for d in rec["recentTrackerDays"]}
+    assert by_date[submitted_day.isoformat()]["status"] == "submitted"
+    assert by_date[leave_day.isoformat()]["status"] == "leave"
+    assert by_date[leave_day.isoformat()]["submitted"] is False
+    assert by_date[absent_day.isoformat()]["status"] == "absent"
+
+    assert rec["leaveDays"] == 1
+    assert rec["absentDays"] == 1
+    assert rec["submittedDays"] == 1
+    assert rec["expectedDays"] == (today - start).days + 1
+    # Leave + absent are excused: only the remaining days count as not submitted.
+    assert rec["notSubmittedDays"] == rec["expectedDays"] - 1 - 1 - 1
+
+    off = client.get("/api/student-dashboard/students/access-off", headers=mentor_headers)
+    assert off.status_code == 200, off.text
+    off_rec = next((s for s in off.json()["students"] if s["studentId"] == sid), None)
+    assert off_rec is not None
+    assert off_rec["leaveDays"] == 1
+    assert off_rec["absentDays"] == 1
+    assert off_rec["notSubmittedDays"] == rec["notSubmittedDays"]

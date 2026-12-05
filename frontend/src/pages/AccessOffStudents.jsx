@@ -55,6 +55,8 @@ function exportRowsToCsv(rows, filename) {
     'Last Tracker Date',
     'Days Since Last Tracker',
     'Not Submitted (range)',
+    'Leave Days',
+    'Absent Days',
     'Range From',
     'Range To',
     'Complete Block Timeline',
@@ -85,6 +87,8 @@ function exportRowsToCsv(rows, filename) {
         r.lastTrackerLabel || 'Never',
         r.daysSinceLastTrackerLabel || 'Never',
         typeof r.expectedDays === 'number' ? `${r.notSubmittedDays ?? ''}/${r.expectedDays}` : '',
+        r.leaveDays ?? '',
+        r.absentDays ?? '',
         r.rangeFrom || '',
         r.rangeTo || '',
         timeline,
@@ -680,27 +684,53 @@ export default function AccessOffStudents() {
                                         className="mt-1.5 flex items-center gap-1 flex-wrap max-w-[260px]"
                                         title={`Daily Tracker submissions: ${s.rangeFrom || dateFrom} → ${s.rangeTo || dateTo} (counts start from join/tracker start)`}
                                       >
-                                        {s.recentTrackerDays.map((d) => (
-                                          <div
-                                            key={d.date}
-                                            title={`${d.date} (${d.dow}): ${d.submitted ? 'Submitted' : 'Not submitted'}`}
-                                            className="flex flex-col items-center"
-                                          >
-                                            <span className="text-[9px] leading-none text-slate-400 dark:text-slate-500 mb-0.5">
-                                              {d.day}
-                                            </span>
-                                            <span
-                                              className={cn(
-                                                'w-4 h-4 rounded-full inline-flex items-center justify-center text-[10px] font-bold leading-none',
-                                                d.submitted
-                                                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                                                  : 'bg-rose-100 text-rose-600 dark:bg-rose-950/50 dark:text-rose-400',
-                                              )}
+                                        {s.recentTrackerDays.map((d) => {
+                                          const dayStatus =
+                                            d.status || (d.submitted ? 'submitted' : 'missed');
+                                          const statusMeta = {
+                                            submitted: {
+                                              label: 'Submitted',
+                                              dot: 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300',
+                                              glyph: '✓',
+                                            },
+                                            leave: {
+                                              label: 'On leave (excused)',
+                                              dot: 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300',
+                                              glyph: 'L',
+                                            },
+                                            absent: {
+                                              label: 'Marked absent (excused)',
+                                              dot: 'bg-amber-100 text-amber-700 dark:bg-amber-950/60 dark:text-amber-300',
+                                              glyph: 'A',
+                                            },
+                                            missed: {
+                                              label: 'Not submitted',
+                                              dot: 'bg-rose-100 text-rose-600 dark:bg-rose-950/50 dark:text-rose-400',
+                                              glyph: '×',
+                                            },
+                                          };
+                                          const meta = statusMeta[dayStatus] || statusMeta.missed;
+                                          return (
+                                            <div
+                                              key={d.date}
+                                              title={`${d.date} (${d.dow}): ${meta.label}`}
+                                              data-testid={`strip-day-${d.date}`}
+                                              className="flex flex-col items-center"
                                             >
-                                              {d.submitted ? '✓' : '×'}
-                                            </span>
-                                          </div>
-                                        ))}
+                                              <span className="text-[9px] leading-none text-slate-400 dark:text-slate-500 mb-0.5">
+                                                {d.day}
+                                              </span>
+                                              <span
+                                                className={cn(
+                                                  'w-4 h-4 rounded-full inline-flex items-center justify-center text-[10px] font-bold leading-none',
+                                                  meta.dot,
+                                                )}
+                                              >
+                                                {meta.glyph}
+                                              </span>
+                                            </div>
+                                          );
+                                        })}
                                       </div>
                                     )}
                                   </div>
@@ -749,7 +779,7 @@ export default function AccessOffStudents() {
                                 {typeof s.expectedDays === 'number' && (
                                   <div
                                     className="text-[11px] mt-0.5 font-medium text-slate-500 dark:text-slate-400"
-                                    title={`Not submitted in ${s.rangeFrom || dateFrom} → ${s.rangeTo || dateTo}, counted from the student's join/tracker start`}
+                                    title={`Not submitted in ${s.rangeFrom || dateFrom} → ${s.rangeTo || dateTo}, counted from the student's join/tracker start. Leave/absent days are excused and excluded.`}
                                     data-testid={`not-submitted-${s.studentId}`}
                                   >
                                     Not submitted:{' '}
@@ -764,6 +794,19 @@ export default function AccessOffStudents() {
                                     </span>
                                     /{s.expectedDays} days
                                     {rangeDays > s.expectedDays ? ' (since join)' : ''}
+                                    {(s.leaveDays || 0) + (s.absentDays || 0) > 0 && (
+                                      <span
+                                        className="ml-1 font-bold"
+                                        data-testid={`excused-${s.studentId}`}
+                                      >
+                                        <span className="text-indigo-600 dark:text-indigo-400">
+                                          L{s.leaveDays || 0}
+                                        </span>{' '}
+                                        <span className="text-amber-600 dark:text-amber-400">
+                                          A{s.absentDays || 0}
+                                        </span>
+                                      </span>
+                                    )}
                                   </div>
                                 )}
                                 {s.currentlyOff && (
