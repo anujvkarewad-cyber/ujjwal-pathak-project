@@ -82,6 +82,11 @@ export const captureAccessSnapshot = () =>
     method: "POST",
   });
 
+export const turnOnAllAccess = () =>
+  backendApiCall("/api/student-dashboard/students/access-on-all", {
+    method: "POST",
+  });
+
 export const downloadAccessHistoryPdf = async ({
   scope = "all",
   batch = "",

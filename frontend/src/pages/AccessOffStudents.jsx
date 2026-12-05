@@ -23,6 +23,7 @@ import {
   captureAccessSnapshot,
   downloadAccessHistoryPdf,
   setStudentAccess,
+  turnOnAllAccess,
 } from '@/api/studentAdmin';
 import { cn } from '@/utils/format';
 
@@ -187,6 +188,7 @@ export default function AccessOffStudents() {
   const [repeatOnly, setRepeatOnly] = useState(false);
   const [search, setSearch] = useState('');
   const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [bulkOnRunning, setBulkOnRunning] = useState(false);
 
   const accessMutation = useMutation({
     mutationFn: ({ id, enabled, reason }) =>
@@ -215,6 +217,34 @@ export default function AccessOffStudents() {
       toast.error(err?.message || 'Snapshot could not be saved.');
     } finally {
       setSavingSnap(false);
+    }
+  };
+
+  const handleTurnOnAll = async () => {
+    const count = currentlyOffStudents.length;
+    if (count === 0 || bulkOnRunning) return;
+    const ok = window.confirm(
+      `Sabhi ${count} OFF students ka access ON karna hai?\n\n` +
+        'Wo app use kar sakenge aur unhe restore notice chala jayega.',
+    );
+    if (!ok) return;
+    setBulkOnRunning(true);
+    try {
+      const res = await turnOnAllAccess();
+      const n = Number(res?.enabled ?? count);
+      toast.success(
+        n > 0
+          ? `✅ ${n} students ka access ON — ab wo app use kar sakte hain.`
+          : 'Sabka access pehle se ON hai.',
+      );
+      await queryClient.invalidateQueries({ queryKey: ['access-off-students'] });
+      await queryClient.invalidateQueries({ queryKey: ['access-history-report'] });
+      await queryClient.invalidateQueries({ queryKey: ['access-snapshots'] });
+      await queryClient.invalidateQueries({ queryKey: ['students'] });
+    } catch (err) {
+      toast.error(err?.message || 'Access ON nahi ho paya — dobara try karo.');
+    } finally {
+      setBulkOnRunning(false);
     }
   };
 
@@ -439,6 +469,25 @@ export default function AccessOffStudents() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
+          {currentlyOffStudents.length > 0 && (
+            <button
+              type="button"
+              disabled={bulkOnRunning}
+              onClick={handleTurnOnAll}
+              data-testid="turn-on-all-access"
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm disabled:opacity-60"
+            >
+              {bulkOnRunning ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <span aria-hidden>🟢</span>
+              )}
+              {bulkOnRunning
+                ? 'ON ho raha hai…'
+                : `ON ALL (${currentlyOffStudents.length})`}
+            </button>
+          )}
+
           <button
             type="button"
             disabled={downloadingPdf}
