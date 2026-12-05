@@ -369,6 +369,7 @@ def _student_record_from_intervals(
     tracker_start_date: Optional[date] = None,
     range_start: Optional[date] = None,
     range_end: Optional[date] = None,
+    attendance_by_day: Optional[Dict[Any, Any]] = None,
 ) -> Dict[str, Any]:
     currently_off = acc.get("accessEnabled") is False
     closed_intervals = [iv for iv in intervals if not iv["active"]]
@@ -414,15 +415,29 @@ def _student_record_from_intervals(
     cursor_d = win_start
     while cursor_d <= win_end:
         if not (start_d and cursor_d < start_d):
+            # A submitted log always wins; otherwise leave/absent (mentor-
+            # excused) are shown as themselves, never as a raw "missed" X.
+            att_kind = str((attendance_by_day or {}).get(cursor_d) or "")
+            if cursor_d in sub_set:
+                status = "submitted"
+            elif att_kind in ("leave", "absent"):
+                status = att_kind
+            else:
+                status = "missed"
             recent_tracker_days.append({
                 "date": cursor_d.isoformat(),
                 "day": str(cursor_d.day),
                 "dow": cursor_d.strftime("%a"),
-                "submitted": cursor_d in sub_set,
+                "submitted": status == "submitted",
+                "status": status,
             })
         cursor_d += timedelta(days=1)
     expected_days = len(recent_tracker_days)
     submitted_days = sum(1 for dd in recent_tracker_days if dd["submitted"])
+    leave_days = sum(1 for dd in recent_tracker_days if dd.get("status") == "leave")
+    absent_days = sum(1 for dd in recent_tracker_days if dd.get("status") == "absent")
+    # Leave/absent days are excused — they are not "didn't submit" days.
+    not_submitted_days = max(0, expected_days - submitted_days - leave_days - absent_days)
 
     return {
         "id": sid,
@@ -458,7 +473,9 @@ def _student_record_from_intervals(
         "rangeTo": win_end.isoformat(),
         "expectedDays": expected_days,
         "submittedDays": submitted_days,
-        "notSubmittedDays": expected_days - submitted_days,
+        "leaveDays": leave_days,
+        "absentDays": absent_days,
+        "notSubmittedDays": not_submitted_days,
         "intervals": intervals,
     }
 
@@ -644,6 +661,22 @@ async def build_access_history_report(
     except Exception:
         tracker_cfg = None
 
+    # Leave/absent marks for the strip window (defaults match the last-20-day
+    # strip): excused days must render as L/A, not as a missed red X.
+    att_kind_by_sid: Dict[str, Dict[Any, Any]] = {}
+    try:
+        from routers import attendance as _att_mod
+        att_from = range_start or (today_ist - timedelta(days=19))
+        att_to = range_end or today_ist
+        att_index = await _att_mod.attendance_index(db, att_from, att_to)
+        for (a_sid, a_day), a_val in att_index.items():
+            a_key = str(a_sid or "").strip().upper()
+            a_kind = str((a_val or {}).get("kind") or "")
+            if a_key and a_day and a_kind:
+                att_kind_by_sid.setdefault(a_key, {})[a_day] = a_kind
+    except Exception:
+        att_kind_by_sid = {}
+
     records: List[Dict[str, Any]] = []
     seen_sids = set()
     for acc in accounts:
@@ -677,6 +710,7 @@ async def build_access_history_report(
                 tracker_start_date=eff_start,
                 range_start=range_start,
                 range_end=range_end,
+                attendance_by_day=att_kind_by_sid.get(sid, {}),
             )
         )
 

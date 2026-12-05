@@ -54,9 +54,13 @@ test('renders Batch-wise & Group-wise blocked students, repeat block badges, PDF
     expectedDays: 8,
     submittedDays: 3,
     notSubmittedDays: 5,
+    leaveDays: 1,
+    absentDays: 1,
     recentTrackerDays: [
-      { date: '2026-11-28', day: '28', dow: 'Sat', submitted: true },
-      { date: '2026-11-29', day: '29', dow: 'Sun', submitted: false },
+      { date: '2026-11-26', day: '26', dow: 'Thu', submitted: false, status: 'absent' },
+      { date: '2026-11-27', day: '27', dow: 'Fri', submitted: false, status: 'leave' },
+      { date: '2026-11-28', day: '28', dow: 'Sat', submitted: true, status: 'submitted' },
+      { date: '2026-11-29', day: '29', dow: 'Sun', submitted: false, status: 'missed' },
       { date: '2026-11-30', day: '30', dow: 'Mon', submitted: false },
     ],
     intervals: [
@@ -181,6 +185,16 @@ test('renders Batch-wise & Group-wise blocked students, repeat block badges, PDF
   const notSubmitted = container.querySelector('[data-testid="not-submitted-UMP0101"]');
   expect(notSubmitted).not.toBeNull();
   expect(notSubmitted.textContent).toContain('5');
+
+  // Leave/absent days render as their own dots (L / A) and are called out
+  // next to the not-submitted count as excused days.
+  expect(container.querySelector('[title*="On leave (excused)"]')).not.toBeNull();
+  expect(container.querySelector('[title*="Marked absent (excused)"]')).not.toBeNull();
+  expect(container.querySelector('[title*="Not submitted"]')).not.toBeNull();
+  const excused = container.querySelector('[data-testid="excused-UMP0101"]');
+  expect(excused).not.toBeNull();
+  expect(excused.textContent).toContain('L1');
+  expect(excused.textContent).toContain('A1');
 
   // Click Download Full PDF button
   const pdfBtn = container.querySelector('[data-testid="download-access-history-pdf"]');

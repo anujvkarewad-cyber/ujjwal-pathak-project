@@ -5063,6 +5063,15 @@ async def students_access_off(
     tracker_cfg = await _tracker_start_config(db, create_if_missing=False)
     now_dt = datetime.now(timezone.utc)
     today_ist = now_dt.astimezone(IST).date()
+    # Leave/absent marks for the strip window — rendered as L/A dots and
+    # excused from the not-submitted count.
+    att_kind_by_sid: dict[str, dict] = {}
+    att_index = await attendance_lib.attendance_index(db, range_start, range_end)
+    for (a_sid, a_day), a_val in att_index.items():
+        a_key = str(a_sid or "").strip().upper()
+        a_kind = str((a_val or {}).get("kind") or "")
+        if a_key and a_day and a_kind:
+            att_kind_by_sid.setdefault(a_key, {})[a_day] = a_kind
     submitted_dates_by_sid: dict[str, set[date]] = {}
     async for doc in db[DASHBOARD_STUDENTS].find({}, {"_id": 0, "studentId": 1, "studyLog": 1}):
         sid = str(doc.get("studentId") or "").strip().upper()
@@ -5110,6 +5119,7 @@ async def students_access_off(
             tracker_start_date=eff_start,
             range_start=range_start,
             range_end=range_end,
+            attendance_by_day=att_kind_by_sid.get(sid, {}),
         )
         items.append({
             "id": sid,
@@ -5140,6 +5150,8 @@ async def students_access_off(
             "rangeTo": enriched["rangeTo"],
             "expectedDays": enriched["expectedDays"],
             "submittedDays": enriched["submittedDays"],
+            "leaveDays": enriched["leaveDays"],
+            "absentDays": enriched["absentDays"],
             "notSubmittedDays": enriched["notSubmittedDays"],
             "intervals": enriched["intervals"],
         })
