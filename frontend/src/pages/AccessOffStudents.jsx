@@ -17,8 +17,10 @@ import { Link } from 'react-router-dom';
 import {
   useAccessHistoryReport,
   useAccessOffStudents,
+  useAccessSnapshots,
 } from '@/api/hooks';
 import {
+  captureAccessSnapshot,
   downloadAccessHistoryPdf,
   setStudentAccess,
 } from '@/api/studentAdmin';
@@ -115,6 +117,29 @@ const isoDay = (d) => {
 const DAY_MS = 86400000;
 const MAX_RANGE_DAYS = 93;
 
+// Does this block interval cover the IST calendar day starting at dayStartMs?
+const dayCoversInterval = (iv, dayStartMs) => {
+  const off = Date.parse((iv && iv.offAt) || '');
+  if (Number.isNaN(off) || off >= dayStartMs + DAY_MS) return false;
+  if (iv.active) return true;
+  const on = Date.parse(iv.onAt || '');
+  if (Number.isNaN(on)) return true;
+  return on > dayStartMs;
+};
+
+const formatSnapshotDate = (iso) =>
+  new Date(`${iso}T00:00:00`).toLocaleDateString('en-GB', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  });
+
+const formatCapturedAt = (iso) => {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })}, ${d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' })}`;
+};
+
 export default function AccessOffStudents() {
   // Submission strip / not-submitted counts are range-driven (default last
   // 20 days) and counted only from each student's tracker start (join date).
@@ -149,9 +174,14 @@ export default function AccessOffStudents() {
     isLoading: histLoading,
     refetch: refetchHistory,
   } = useAccessHistoryReport({ from: dateFrom, to: dateTo });
+  const { data: snapData, isLoading: snapLoading } = useAccessSnapshots({
+    from: dateFrom,
+    to: dateTo,
+  });
   const queryClient = useQueryClient();
 
-  const [tab, setTab] = useState('currently_off'); // 'currently_off' | 'previously_off' | 'all' | 'matrix'
+  const [tab, setTab] = useState('currently_off'); // 'currently_off' | 'previously_off' | 'all' | 'matrix' | 'snapshots'
+  const [savingSnap, setSavingSnap] = useState(false);
   const [batchFilter, setBatchFilter] = useState('All Batches');
   const [groupFilter, setGroupFilter] = useState('All Groups');
   const [repeatOnly, setRepeatOnly] = useState(false);
@@ -174,6 +204,19 @@ export default function AccessOffStudents() {
     },
     onError: (err) => toast.error(err?.message || 'Access could not be changed.'),
   });
+
+  const handleSaveSnapshot = async () => {
+    setSavingSnap(true);
+    try {
+      await captureAccessSnapshot();
+      await queryClient.invalidateQueries({ queryKey: ['access-snapshots'] });
+      toast.success("Today's OFF note saved.");
+    } catch (err) {
+      toast.error(err?.message || 'Snapshot could not be saved.');
+    } finally {
+      setSavingSnap(false);
+    }
+  };
 
   const handleDownloadPdf = async (pdfScope = 'all') => {
     setDownloadingPdf(true);
@@ -256,6 +299,56 @@ export default function AccessOffStudents() {
     repeatOnly,
     search,
   ]);
+
+  // Snapshot Log rows: saved notes win; gap dates are derived from block
+  // intervals (who was OFF that day) so the log works from day one.
+  const snapshotRows = useMemo(() => {
+    if (tab !== 'snapshots') return [];
+    const savedByDate = new Map(
+      (snapData?.snapshots || []).map((s) => [s.date, s]),
+    );
+    const q = search.trim().toLowerCase();
+    const passFilters = (stu) => {
+      if (batchFilter !== 'All Batches' && (stu.batch || 'Unassigned Batch') !== batchFilter) return false;
+      if (groupFilter !== 'All Groups' && (stu.group || 'Unassigned Group') !== groupFilter) return false;
+      if (q) {
+        const hay = `${stu.studentId || ''} ${stu.name || ''} ${stu.reason || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    };
+    const endMs = new Date(`${dateTo}T00:00:00`).getTime();
+    const startMs = new Date(`${dateFrom}T00:00:00`).getTime();
+    if (Number.isNaN(endMs) || Number.isNaN(startMs) || endMs < startMs) return [];
+    const rows = [];
+    for (let t = endMs; t >= startMs; t -= DAY_MS) {
+      const iso = isoDay(new Date(t));
+      const saved = savedByDate.get(iso);
+      if (saved) {
+        rows.push({
+          date: iso,
+          source: 'saved',
+          capturedAt: saved.capturedAt || '',
+          students: (saved.students || []).filter(passFilters),
+        });
+        continue;
+      }
+      const covered = allEverBlockedStudents
+        .filter((r) => (r.intervals || []).some((iv) => dayCoversInterval(iv, t)))
+        .map((r) => ({
+          studentId: r.studentId,
+          name: r.name,
+          batch: r.batch,
+          group: r.group,
+          reason: r.accessReason || r.lastReason || '',
+        }))
+        .filter(passFilters);
+      if (covered.length > 0) {
+        rows.push({ date: iso, source: 'derived', capturedAt: '', students: covered });
+      }
+    }
+    return rows;
+  }, [tab, snapData, dateFrom, dateTo, allEverBlockedStudents, batchFilter, groupFilter, search]);
 
   const groupedByBatchAndGroup = useMemo(() => {
     const out = [];
@@ -433,6 +526,7 @@ export default function AccessOffStudents() {
               { id: 'currently_off', label: `Currently OFF (${currentlyOffStudents.length})` },
               { id: 'previously_off', label: `Earlier OFF · Now ON (${previouslyOffStudents.length})` },
               { id: 'all', label: `All Ever Blocked (${allEverBlockedStudents.length})` },
+              { id: 'snapshots', label: '📌 Snapshot Log' },
               { id: 'matrix', label: 'Batch × Group Summary' },
             ].map((t) => (
               <button
@@ -547,8 +641,102 @@ export default function AccessOffStudents() {
         </div>
       </div>
 
-      {/* Batch x Group Matrix View */}
-      {tab === 'matrix' ? (
+      {/* Snapshot Log — "who was OFF at this time" daily notes */}
+      {tab === 'snapshots' ? (
+        <div
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 space-y-3"
+          data-testid="access-snapshot-log"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-heading font-semibold text-slate-900 dark:text-white text-sm">
+                Who was OFF — daily notes
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                Har access toggle aaj ki note khud update kar deta hai. Jis din ki saved
+                note nahi hai wo block history se auto dikhti hai.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleSaveSnapshot}
+              disabled={savingSnap}
+              data-testid="save-access-snapshot"
+              className="inline-flex items-center gap-1.5 h-9 px-3.5 rounded-lg bg-[#2563EB] hover:bg-blue-700 text-white text-xs font-semibold shadow-sm disabled:opacity-60"
+            >
+              {savingSnap ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Clock className="w-3.5 h-3.5" />
+              )}
+              {savingSnap ? 'Saving…' : "📌 Save today's note"}
+            </button>
+          </div>
+          {snapLoading ? (
+            <div className="text-sm text-slate-500 dark:text-slate-400 py-6 text-center">
+              Loading notes…
+            </div>
+          ) : snapshotRows.length === 0 ? (
+            <div className="text-sm text-slate-500 dark:text-slate-400 py-8 text-center">
+              Is range me koi OFF note nahi — “Save today's note” dabao ya kisi ka access
+              OFF karo.
+            </div>
+          ) : (
+            snapshotRows.map((row) => (
+              <div
+                key={row.date}
+                data-testid={`snapshot-${row.date}`}
+                className="rounded-lg border border-slate-200 dark:border-slate-800 p-3"
+              >
+                <div className="flex flex-wrap items-center gap-2 mb-2">
+                  <span className="text-xs font-bold text-slate-900 dark:text-white">
+                    {formatSnapshotDate(row.date)} —{' '}
+                    <span
+                      className={
+                        row.students.length > 0
+                          ? 'text-rose-600 dark:text-rose-400'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }
+                    >
+                      {row.students.length} OFF
+                    </span>
+                  </span>
+                  <span
+                    className={cn(
+                      'text-[10px] font-semibold px-1.5 py-0.5 rounded',
+                      row.source === 'saved'
+                        ? 'bg-blue-50 text-[#2563EB] dark:bg-blue-500/10'
+                        : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400',
+                    )}
+                  >
+                    {row.source === 'saved'
+                      ? `saved ${formatCapturedAt(row.capturedAt)}`
+                      : 'auto · block history'}
+                  </span>
+                </div>
+                {row.students.length === 0 ? (
+                  <div className="text-xs text-slate-400 dark:text-slate-500">
+                    Koi student OFF nahi — sab ON.
+                  </div>
+                ) : (
+                  <div className="flex flex-wrap gap-1.5">
+                    {row.students.map((stu) => (
+                      <span
+                        key={stu.studentId}
+                        title={`${stu.reason || 'No reason recorded'}${stu.batch ? ` · ${stu.batch}` : ''}`}
+                        className="inline-flex items-center gap-1 rounded bg-rose-50 dark:bg-rose-950/30 border border-rose-100 dark:border-rose-900/40 px-2 py-0.5 text-[11px] font-semibold text-rose-700 dark:text-rose-300"
+                      >
+                        {stu.name}
+                        <span className="font-normal opacity-60">{stu.studentId}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      ) : tab === 'matrix' ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
           <table className="w-full text-sm">
             <thead>

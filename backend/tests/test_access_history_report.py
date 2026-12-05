@@ -344,3 +344,68 @@ def test_access_strip_shows_leave_and_absent_and_excuses_them(client, mentor_hea
     assert off_rec["leaveDays"] == 1
     assert off_rec["absentDays"] == 1
     assert off_rec["notSubmittedDays"] == rec["notSubmittedDays"]
+
+
+def test_access_snapshot_log_records_who_was_off(client, mentor_headers):
+    """Daily 'who was OFF' note: manual capture, auto-refresh on toggle, range GET."""
+    from db import ACCESS_SNAPSHOTS
+    from routers.access_history_report import IST
+
+    db = get_db()
+    now = datetime.now(timezone.utc)
+    today = now.astimezone(IST).date()
+    sid = "AHR0108"
+
+    async def seed():
+        await db[STUDENT_ACCOUNTS].delete_many({"studentId": sid})
+        await db[STUDENT_ACCESS_EVENTS].delete_many({"studentId": sid})
+        await db[ACCESS_SNAPSHOTS].delete_many({})
+        await db[STUDENT_ACCOUNTS].insert_one({
+            "studentId": sid,
+            "studentName": "Snapshot Student",
+            "batch": "Before Result Batch 1",
+            "group": "Group 1",
+            "accessEnabled": False,
+            "accessReason": "Daily tracker not submitted",
+            "accessUpdatedAt": (now - timedelta(hours=1)).isoformat(),
+        })
+
+    _run(seed())
+
+    # Manual capture notes the current OFF roster for today.
+    cap = client.post(
+        "/api/student-dashboard/students/access-snapshots", headers=mentor_headers
+    )
+    assert cap.status_code == 200, cap.text
+    snap = cap.json()["snapshot"]
+    assert snap["date"] == today.isoformat()
+    assert snap["count"] == len(snap["students"]) >= 1
+    note_entry = next(s for s in snap["students"] if s["studentId"] == sid)
+    assert note_entry["name"] == "Snapshot Student"
+    assert note_entry["reason"] == "Daily tracker not submitted"
+
+    # Turning the student ON auto-refreshes today's note (they drop off it).
+    on = client.post(
+        f"/api/student-dashboard/students/{sid}/access",
+        headers=mentor_headers,
+        json={"enabled": True, "reason": ""},
+    )
+    assert on.status_code == 200, on.text
+    assert on.json()["accessChanged"] is True
+
+    lst = client.get(
+        "/api/student-dashboard/students/access-snapshots",
+        params={"from": today.isoformat(), "to": today.isoformat()},
+        headers=mentor_headers,
+    )
+    assert lst.status_code == 200, lst.text
+    rows = lst.json()["snapshots"]
+    assert len(rows) == 1, "one note per day — toggle must update, not duplicate"
+    assert rows[0]["date"] == today.isoformat()
+    assert rows[0]["capturedAt"]
+    assert all(s["studentId"] != sid for s in rows[0]["students"]), (
+        "restored student must drop off today's OFF note"
+    )
+
+    # Unauthenticated access is rejected.
+    assert client.get("/api/student-dashboard/students/access-snapshots").status_code in (401, 403)

@@ -23,6 +23,7 @@ from auth import require_mentor
 from config import settings
 import push as push_service
 from db import (
+    ACCESS_SNAPSHOTS,
     ANALYTICS_TEST_HISTORY,
     DASHBOARD_SHARED,
     DASHBOARD_STUDENTS,
@@ -326,6 +327,44 @@ class StudentAccessBody(BaseModel):
     reason: str = Field(default="", max_length=300)
 
 
+async def _capture_access_snapshot(db) -> dict:
+    """Upsert today's (IST) note listing every student whose access is OFF now.
+
+    One row per calendar day: each toggle refreshes that day's list so the
+    mentor can look back and see exactly who was off at that point.
+    """
+    today = datetime.now(IST).date().isoformat()
+    now = _now()
+    off_docs = await db[STUDENT_ACCOUNTS].find(
+        {"accessEnabled": False},
+        {"_id": 0, "studentId": 1, "studentName": 1, "batch": 1, "group": 1,
+         "accessReason": 1, "accessUpdatedAt": 1},
+    ).to_list(length=5000)
+    students = []
+    for acc in off_docs:
+        sid = str(acc.get("studentId") or "").strip().upper()
+        if not sid:
+            continue
+        students.append({
+            "studentId": sid,
+            "name": str(acc.get("studentName") or sid).strip(),
+            "batch": str(acc.get("batch") or "").strip(),
+            "group": str(acc.get("group") or "").strip(),
+            "reason": str(acc.get("accessReason") or "").strip(),
+            "since": str(acc.get("accessUpdatedAt") or "").strip(),
+        })
+    students.sort(
+        key=lambda s: (s["batch"].lower(), s["group"].lower(), s["name"].lower(), s["studentId"])
+    )
+    doc = {"date": today, "capturedAt": now, "count": len(students), "students": students}
+    await db[ACCESS_SNAPSHOTS].update_one(
+        {"date": today},
+        {"$set": doc, "$setOnInsert": {"createdAt": now}},
+        upsert=True,
+    )
+    return doc
+
+
 @router.post("/students/{student_id}/access")
 async def set_student_access(
     student_id: str,
@@ -381,6 +420,11 @@ async def set_student_access(
             db, sid, bool(body.enabled), reason="" if body.enabled else reason,
             by=mentor.get("sub") or "mentor", at=now,
         )
+        # Auto-note: refresh today's "who was OFF" snapshot on every toggle.
+        try:
+            await _capture_access_snapshot(db)
+        except Exception as exc:  # noqa: BLE001 - the note must never break a toggle
+            logger.warning("access snapshot capture failed: %s", exc)
         try:
             asyncio.get_running_loop().create_task(
                 access_report_lib.sync_access_history_to_tracker_sheet(db)
@@ -5158,6 +5202,39 @@ async def students_access_off(
 
     items.sort(key=lambda r: (r["accessUpdatedAt"] or ""), reverse=True)
     return {"students": items, "count": len(items), "source": "mongo"}
+
+
+@router.get("/students/access-snapshots")
+async def students_access_snapshots(
+    from_value: Optional[str] = Query(default=None, alias="from"),
+    to_value: Optional[str] = Query(default=None, alias="to"),
+    _mentor=Depends(require_mentor),
+):
+    """Stored 'who was OFF at this time' notes — one row per day.
+
+    Rows are upserted automatically on every access toggle and can also be
+    captured manually. ``from``/``to`` default to the last 20 days.
+    """
+    range_start, range_end = _parse_day_range(from_value, to_value)
+    db = get_db()
+    rows = await db[ACCESS_SNAPSHOTS].find(
+        {"date": {"$gte": range_start.isoformat(), "$lte": range_end.isoformat()}},
+        {"_id": 0},
+    ).sort("date", -1).to_list(length=200)
+    return {
+        "snapshots": rows,
+        "count": len(rows),
+        "from": range_start.isoformat(),
+        "to": range_end.isoformat(),
+    }
+
+
+@router.post("/students/access-snapshots")
+async def capture_access_snapshot_now(_mentor=Depends(require_mentor)):
+    """Manually save today's 'who is OFF right now' note."""
+    db = get_db()
+    doc = await _capture_access_snapshot(db)
+    return {"ok": True, "snapshot": doc}
 
 
 @router.get("/students/access-history")
