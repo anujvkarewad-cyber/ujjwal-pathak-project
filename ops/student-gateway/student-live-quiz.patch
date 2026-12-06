@@ -160,7 +160,7 @@ index 253e2da..6c4e525 100644
 @@ -1,5 +1,5 @@
 -const APP_VERSION = "2.9.2";
 -const LIVE_QUIZ_ENABLED = false;
-+const APP_VERSION = "2.9.10";
++const APP_VERSION = "2.9.11";
 +const LIVE_QUIZ_ENABLED = true;
  
  (function () {
@@ -1202,8 +1202,8 @@ index a548f52..2dd4e28 100644
  
 -<link rel="stylesheet" href="style.css?v=2.9.2">
 -<link rel="stylesheet" href="midnight.css?v=2.9.2">
-+<link rel="stylesheet" href="style.css?v=2.9.10">
-+<link rel="stylesheet" href="midnight.css?v=2.9.10">
++<link rel="stylesheet" href="style.css?v=2.9.11">
++<link rel="stylesheet" href="midnight.css?v=2.9.11">
  
  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
  </head>
@@ -1321,10 +1321,10 @@ index a548f52..2dd4e28 100644
 -<script src="firebase-init.js?v=2.9.2"></script>
 -<script src="learning-data.js?v=2.9.2"></script>
 -<script src="mentor-host.js?v=2.9.2"></script>
-+<script src="api.js?v=2.9.10"></script>
-+<script src="firebase-init.js?v=2.9.10"></script>
-+<script src="learning-data.js?v=2.9.10"></script>
-+<script src="mentor-host.js?v=2.9.10"></script>
++<script src="api.js?v=2.9.11"></script>
++<script src="firebase-init.js?v=2.9.11"></script>
++<script src="learning-data.js?v=2.9.11"></script>
++<script src="mentor-host.js?v=2.9.11"></script>
  <script>
    // Provider origins are not exposed to browsers. This guard uses only the
    // same-origin Cloudflare gateway if the resolver failed to load.
@@ -1343,20 +1343,20 @@ index a548f52..2dd4e28 100644
 -<script src="app-extras.js?v=2.9.2"></script>
 -    <script src="smart-targets-web.js?v=2.9.2"></script>
 -    <script src="app.js?v=2.9.2"></script>
-+<script src="live-bank-loader.js?v=2.9.10"></script>
-+<script src="mcq-cloud-sync.js?v=2.9.10"></script>
-+<script src="mcq-progress-share.js?v=2.9.10"></script>
-+<script src="practice-client.js?v=2.9.10"></script>
-+<script src="receipt-audio-vault.js?v=2.9.10"></script>
-+  <script src="receipt-voice.js?v=2.9.10"></script>
-+<script src="learning-tools.js?v=2.9.10"></script>
-+<script src="web-tests.js?v=2.9.10"></script>
-+<script src="app-extras.js?v=2.9.10"></script>
-+    <script src="smart-targets-web.js?v=2.9.10"></script>
-+    <script src="live-quiz-web.js?v=2.9.10"></script>
-+    <script src="pdf-annotator.js?v=2.9.10"></script>
-+  <script src="app.js?v=2.9.10"></script>
-+  <script type="module" src="companion.js?v=2.9.10"></script>
++<script src="live-bank-loader.js?v=2.9.11"></script>
++<script src="mcq-cloud-sync.js?v=2.9.11"></script>
++<script src="mcq-progress-share.js?v=2.9.11"></script>
++<script src="practice-client.js?v=2.9.11"></script>
++<script src="receipt-audio-vault.js?v=2.9.11"></script>
++  <script src="receipt-voice.js?v=2.9.11"></script>
++<script src="learning-tools.js?v=2.9.11"></script>
++<script src="web-tests.js?v=2.9.11"></script>
++<script src="app-extras.js?v=2.9.11"></script>
++    <script src="smart-targets-web.js?v=2.9.11"></script>
++    <script src="live-quiz-web.js?v=2.9.11"></script>
++    <script src="pdf-annotator.js?v=2.9.11"></script>
++  <script src="app.js?v=2.9.11"></script>
++  <script type="module" src="companion.js?v=2.9.11"></script>
  <script>
  
  if ("serviceWorker" in navigator) {
@@ -3822,7 +3822,7 @@ new file mode 100644
 index 0000000..dd597c7
 --- /dev/null
 +++ b/pdf-annotator.js
-@@ -0,0 +1,817 @@
+@@ -0,0 +1,822 @@
 +(function (global) {
 +  'use strict';
 +
@@ -3986,7 +3986,8 @@ index 0000000..dd597c7
 +    let releaseObs = null;
 +    const pageStates = {};
 +
-+    const dpr = () => Math.min(global.devicePixelRatio || 1, 2);
++    // ≥2× supersample (sharp on DPR-1 desktops) and native density on phones.
++    const dpr = () => Math.min(Math.max(global.devicePixelRatio || 1, 2), 3);
 +
 +    const saveAll = () => {
 +      try {
@@ -4617,7 +4618,11 @@ index 0000000..dd597c7
 +          headers['X-Student-Id'] = actor.studentId;
 +          headers['X-Session-Password'] = actor.password;
 +        }
-+        const source = data ? { data } : { url, httpHeaders: headers, withCredentials: false };
++        // maxCanvasPixels headroom: pdf.js's default 16.7M silently clamps the
++        // render scale on zoomed-in pages, which is what made zoom look blurry.
++        const source = data
++          ? { data, maxCanvasPixels: 33554432 }
++          : { url, httpHeaders: headers, withCredentials: false, maxCanvasPixels: 33554432 };
 +        return pdfjs.getDocument(source).promise;
 +      })
 +      .then(async (doc) => {
@@ -62668,7 +62673,7 @@ index 32f8fe8..5fec390 100644
  
  // ---------- PWA cache ----------
 -const CACHE_VERSION = "2.9.2"; // Include midnight.css in Cloud Run image + polished Live Quiz & Solved Questions cards
-+const CACHE_VERSION = "2.9.10"; // + access-OFF explained on auto-login (blocked screen, not silent logout)
++const CACHE_VERSION = "2.9.11"; // + sharp PDF viewer (2x supersample, zoom render headroom)
  const CACHE_NAME = `upm-static-${CACHE_VERSION}`;
 -const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
 +const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/smart-targets-web.js", "/live-quiz-web.js", "/icon/icon-192.png", "/icon/icon-512.png"];
