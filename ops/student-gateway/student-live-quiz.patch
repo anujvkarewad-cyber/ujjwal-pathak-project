@@ -160,7 +160,7 @@ index 253e2da..6c4e525 100644
 @@ -1,5 +1,5 @@
 -const APP_VERSION = "2.9.2";
 -const LIVE_QUIZ_ENABLED = false;
-+const APP_VERSION = "2.9.11";
++const APP_VERSION = "2.9.12";
 +const LIVE_QUIZ_ENABLED = true;
  
  (function () {
@@ -1202,8 +1202,8 @@ index a548f52..2dd4e28 100644
  
 -<link rel="stylesheet" href="style.css?v=2.9.2">
 -<link rel="stylesheet" href="midnight.css?v=2.9.2">
-+<link rel="stylesheet" href="style.css?v=2.9.11">
-+<link rel="stylesheet" href="midnight.css?v=2.9.11">
++<link rel="stylesheet" href="style.css?v=2.9.12">
++<link rel="stylesheet" href="midnight.css?v=2.9.12">
  
  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
  </head>
@@ -1321,10 +1321,10 @@ index a548f52..2dd4e28 100644
 -<script src="firebase-init.js?v=2.9.2"></script>
 -<script src="learning-data.js?v=2.9.2"></script>
 -<script src="mentor-host.js?v=2.9.2"></script>
-+<script src="api.js?v=2.9.11"></script>
-+<script src="firebase-init.js?v=2.9.11"></script>
-+<script src="learning-data.js?v=2.9.11"></script>
-+<script src="mentor-host.js?v=2.9.11"></script>
++<script src="api.js?v=2.9.12"></script>
++<script src="firebase-init.js?v=2.9.12"></script>
++<script src="learning-data.js?v=2.9.12"></script>
++<script src="mentor-host.js?v=2.9.12"></script>
  <script>
    // Provider origins are not exposed to browsers. This guard uses only the
    // same-origin Cloudflare gateway if the resolver failed to load.
@@ -1343,20 +1343,20 @@ index a548f52..2dd4e28 100644
 -<script src="app-extras.js?v=2.9.2"></script>
 -    <script src="smart-targets-web.js?v=2.9.2"></script>
 -    <script src="app.js?v=2.9.2"></script>
-+<script src="live-bank-loader.js?v=2.9.11"></script>
-+<script src="mcq-cloud-sync.js?v=2.9.11"></script>
-+<script src="mcq-progress-share.js?v=2.9.11"></script>
-+<script src="practice-client.js?v=2.9.11"></script>
-+<script src="receipt-audio-vault.js?v=2.9.11"></script>
-+  <script src="receipt-voice.js?v=2.9.11"></script>
-+<script src="learning-tools.js?v=2.9.11"></script>
-+<script src="web-tests.js?v=2.9.11"></script>
-+<script src="app-extras.js?v=2.9.11"></script>
-+    <script src="smart-targets-web.js?v=2.9.11"></script>
-+    <script src="live-quiz-web.js?v=2.9.11"></script>
-+    <script src="pdf-annotator.js?v=2.9.11"></script>
-+  <script src="app.js?v=2.9.11"></script>
-+  <script type="module" src="companion.js?v=2.9.11"></script>
++<script src="live-bank-loader.js?v=2.9.12"></script>
++<script src="mcq-cloud-sync.js?v=2.9.12"></script>
++<script src="mcq-progress-share.js?v=2.9.12"></script>
++<script src="practice-client.js?v=2.9.12"></script>
++<script src="receipt-audio-vault.js?v=2.9.12"></script>
++  <script src="receipt-voice.js?v=2.9.12"></script>
++<script src="learning-tools.js?v=2.9.12"></script>
++<script src="web-tests.js?v=2.9.12"></script>
++<script src="app-extras.js?v=2.9.12"></script>
++    <script src="smart-targets-web.js?v=2.9.12"></script>
++    <script src="live-quiz-web.js?v=2.9.12"></script>
++    <script src="pdf-annotator.js?v=2.9.12"></script>
++  <script src="app.js?v=2.9.12"></script>
++  <script type="module" src="companion.js?v=2.9.12"></script>
  <script>
  
  if ("serviceWorker" in navigator) {
@@ -3819,35 +3819,49 @@ index abe269c..c6c657e 100644
  };
 diff --git a/pdf-annotator.js b/pdf-annotator.js
 new file mode 100644
-index 0000000..dd597c7
+index 0000000..cfe47cc
 --- /dev/null
 +++ b/pdf-annotator.js
-@@ -0,0 +1,822 @@
+@@ -0,0 +1,838 @@
 +(function (global) {
 +  'use strict';
 +
-+  const PDFJS_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
-+  const PDFJS_WORKER_CDN = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
++  // pdf.js must come from somewhere reachable on the student's network; try
++  // well-known mirrors in order so one blocked CDN cannot kill PDF viewing.
++  const PDFJS_MIRRORS = [
++    'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174',
++    'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build',
++    'https://unpkg.com/pdfjs-dist@3.11.174/build',
++  ];
 +
 +  function loadPdfJs() {
 +    if (global.pdfjsLib) {
-+      global.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_CDN;
++      if (!global.pdfjsLib.GlobalWorkerOptions.workerSrc) {
++        global.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_MIRRORS[0] + '/pdf.worker.min.js';
++      }
 +      return Promise.resolve(global.pdfjsLib);
 +    }
-+    return new Promise((resolve, reject) => {
++    const tryMirror = (i) => new Promise((resolve, reject) => {
++      if (i >= PDFJS_MIRRORS.length) {
++        reject(new Error('Failed to load PDF.js (all mirrors unreachable)'));
++        return;
++      }
++      const base = PDFJS_MIRRORS[i];
 +      const s = document.createElement('script');
-+      s.src = PDFJS_CDN;
++      s.src = base + '/pdf.min.js';
 +      s.onload = () => {
 +        if (global.pdfjsLib) {
-+          global.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_WORKER_CDN;
++          global.pdfjsLib.GlobalWorkerOptions.workerSrc = base + '/pdf.worker.min.js';
 +          resolve(global.pdfjsLib);
 +        } else {
-+          reject(new Error('pdfjsLib failed to load'));
++          s.remove();
++          tryMirror(i + 1).then(resolve, reject);
 +        }
 +      };
-+      s.onerror = () => reject(new Error('Failed to load PDF.js'));
++      s.onerror = () => { s.remove(); tryMirror(i + 1).then(resolve, reject); };
 +      document.head.appendChild(s);
 +    });
++    return tryMirror(0);
 +  }
 +
 +  function injectStyles() {
@@ -4618,12 +4632,14 @@ index 0000000..dd597c7
 +          headers['X-Student-Id'] = actor.studentId;
 +          headers['X-Session-Password'] = actor.password;
 +        }
-+        // maxCanvasPixels headroom: pdf.js's default 16.7M silently clamps the
-+        // render scale on zoomed-in pages, which is what made zoom look blurry.
-+        const source = data
-+          ? { data, maxCanvasPixels: 33554432 }
-+          : { url, httpHeaders: headers, withCredentials: false, maxCanvasPixels: 33554432 };
-+        return pdfjs.getDocument(source).promise;
++        const source = data ? { data } : { url, httpHeaders: headers, withCredentials: false };
++        // One automatic retry: a transient proxy/network blip on the first
++        // fetch used to surface as "PDF will not load" — the second attempt
++        // recovers without the student reopening the document.
++        const attempt = () => pdfjs.getDocument(source).promise;
++        return attempt().catch(() => new Promise((resolve, reject) => {
++          setTimeout(() => attempt().then(resolve, reject), 700);
++        }));
 +      })
 +      .then(async (doc) => {
 +        if (closed) { try { doc.destroy(); } catch { /* noop */ } return; }
@@ -62665,21 +62681,41 @@ index 0000000..97f18b6
 +  };
 +}
 diff --git a/service-worker.js b/service-worker.js
-index 32f8fe8..5fec390 100644
+index 32f8fe8..5fe7eb6 100644
 --- a/service-worker.js
 +++ b/service-worker.js
-@@ -43,9 +43,9 @@ if (messaging) {
+@@ -43,14 +43,14 @@ if (messaging) {
  }
  
  // ---------- PWA cache ----------
 -const CACHE_VERSION = "2.9.2"; // Include midnight.css in Cloud Run image + polished Live Quiz & Solved Questions cards
-+const CACHE_VERSION = "2.9.11"; // + sharp PDF viewer (2x supersample, zoom render headroom)
++const CACHE_VERSION = "2.9.12"; // + resilient PDF viewer: CDN mirror fallback, no poisoned SW caches
  const CACHE_NAME = `upm-static-${CACHE_VERSION}`;
 -const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
 +const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/smart-targets-web.js", "/live-quiz-web.js", "/icon/icon-192.png", "/icon/icon-512.png"];
  
  self.addEventListener("install", (event) => {
    console.log("[SW] install", CACHE_VERSION);
+   self.skipWaiting();
+-  event.waitUntil(caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_FILES)));
++  event.waitUntil(caches.open(CACHE_NAME).then((cache) => Promise.all(STATIC_FILES.map((f) => cache.add(f).catch(() => null)))));
+ });
+ self.addEventListener("activate", (event) => {
+   console.log("[SW] activate", CACHE_VERSION);
+@@ -61,11 +61,11 @@ self.addEventListener("fetch", (event) => {
+   const url = new URL(event.request.url);
+   if (url.pathname === "/service-worker.js" || url.pathname === "/firebase-messaging-sw.js" || url.pathname.startsWith("/api/") || url.hostname.includes("fcm.googleapis.com") || url.hostname.includes("firebase") || url.hostname.includes("googleapis.com")) return;
+   if (event.request.mode === "navigate" || url.pathname === "/" || url.pathname.endsWith(".html")) {
+-    event.respondWith(fetch(event.request).then((resp) => { const copy = resp.clone(); caches.open(CACHE_NAME).then((c) => c.put(event.request, copy)); return resp; }).catch(() => caches.match("/")));
++    event.respondWith(fetch(event.request).then((resp) => { if (resp.ok) { const copy = resp.clone(); caches.open(CACHE_NAME).then((c) => c.put(event.request, copy).catch(() => {})); } return resp; }).catch(() => caches.match("/")));
+     return;
+   }
+   if (url.pathname.endsWith(".js") || url.pathname.endsWith(".css")) {
+-    event.respondWith((async () => { try { const r = await fetch(event.request); const c = await caches.open(CACHE_NAME); await c.put(event.request, r.clone()); return r; } catch { return caches.match(event.request); } })());
++    event.respondWith((async () => { try { const r = await fetch(event.request); if (r.ok) { try { const c = await caches.open(CACHE_NAME); await c.put(event.request, r.clone()); } catch (_) {} } return r; } catch { const hit = await caches.match(event.request); if (hit) return hit; return fetch(event.request); } })());
+     return;
+   }
+   event.respondWith((async () => { const cached = await caches.match(event.request); if (cached) return cached; try { const r = await fetch(event.request); if (r.ok) { const c = await caches.open(CACHE_NAME); await c.put(event.request, r.clone()); } return r; } catch { return cached || Response.error(); } })());
 diff --git a/smart-targets-web.js b/smart-targets-web.js
 index 2e15129..d653f65 100644
 --- a/smart-targets-web.js
