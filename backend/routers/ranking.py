@@ -123,7 +123,12 @@ def weights(use_mcq: bool = True) -> tuple[float, float, float]:
 
 
 def mcq_coverage(activities: list, start: date, end: date, floor: date | None = None) -> float:
-    """Share of scored students who have any synced MCQ attempts in the window."""
+    """Share of scored students the MCQ gate can see attempts for.
+
+    Individual policy counts attempts inside the window from cutover; the
+    frozen legacy gate keeps counting any synced attempt (its historical
+    behaviour) so the coverage decision itself never flips week to week.
+    """
     scored = [a for a in activities if expected_days(a.joined_on, start, end, floor) > 0]
     if not scored:
         return 0.0
@@ -182,6 +187,11 @@ class StudentActivity:
     questions_attempted: int = 0
     questions_correct: int = 0
     verified_mcq_by_date: dict = field(default_factory=dict)
+    # Raw synced MCQ attempts per IST day: date -> [attempted, correct].
+    # The legacy scoring path windows this so a weekly board never awards
+    # accuracy earned outside the week. Aggregate-only inputs (fixtures or
+    # older callers) leave it empty and keep the historical totals behaviour.
+    mcq_by_date: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -274,8 +284,15 @@ def score_student(
     """Composite score for one student over one window. Rank is assigned later."""
     exp_days = expected_days(activity.joined_on, start, end, floor)
 
-    hours = round(sum(h for d, h in (activity.hours_by_date or {}).items() if start <= d <= end), 2)
-    submitted = {d for d in (activity.submitted_dates or set()) if start <= d <= end}
+    # Numerators only count days the student was actually expected to submit —
+    # the history floor and their own join date. Without this, a mid-window
+    # joiner's pre-join submissions push attendance past 100% and inflate the
+    # daily average, and pre-floor days inflate a straddling monthly window.
+    effective_start = max(start, floor or DEFAULT_HISTORY_FLOOR, activity.joined_on or start)
+    hours = round(sum(h for d, h in (activity.hours_by_date or {}).items()
+                      if effective_start <= d <= end), 2)
+    submitted = {d for d in (activity.submitted_dates or set())
+                 if effective_start <= d <= end}
 
     base = dict(
         student_id=activity.student_id,
@@ -304,6 +321,14 @@ def score_student(
         lower = max(start, floor or start, activity.joined_on or start, INDIVIDUAL_MCQ_FROM)
         selected = [v for d, v in activity.verified_mcq_by_date.items() if lower <= d <= end]
         attempted = sum(v[0] for v in selected); correct = sum(v[1] for v in selected)
+    elif activity.mcq_by_date:
+        # Legacy policy keeps its frozen coverage gate, but a student's own
+        # attempts count only inside this window — a weekly board must not
+        # award accuracy earned last month. Aggregate-only inputs (no per-day
+        # data) fall back to the historical totals behaviour.
+        lower = max(start, floor or start, activity.joined_on or start)
+        selected = [v for d, v in activity.mcq_by_date.items() if lower <= d <= end]
+        attempted = sum(v[0] for v in selected); correct = sum(v[1] for v in selected)
     accuracy = 100.0 * correct / attempted if attempted else 0.0
     gate = min(1.0, attempted / _min_questions(period, start, end, floor))
     mcq_score = (accuracy / 100.0) * gate
@@ -321,7 +346,7 @@ def score_student(
         hours_per_day=round(hours / exp_days, 2),
         accuracy=round(accuracy, 1),
         attendance_rate=round(attendance_rate, 4),
-        is_active=bool(submitted or hours or activity.questions_attempted),
+        is_active=bool(submitted or hours or attempted),
         mcq_used=use_mcq,
         components=(["hours", "mcq", "attendance"] if use_mcq else ["hours", "attendance"]),
         breakdown={

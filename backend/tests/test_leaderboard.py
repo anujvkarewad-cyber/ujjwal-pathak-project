@@ -463,3 +463,30 @@ def test_individual_cutover_does_not_rewrite_previous_weekly_top_payloads(client
     after = client.get("/api/student-dashboard/leaderboard/weekly-tops", headers=mentor_headers, params=params)
     assert after.status_code == 200, after.text
     assert before.json()["weeks"][1:] == after.json()["weeks"][1:]
+
+
+def test_global_positions_exclude_students_who_are_not_ranked():
+    """Merged positions must never hand a number to a not-yet-enrolled row.
+
+    Regression: _global_positions sorted every row together, so a future-join
+    student (rank 0 inside their segment) still received a cohort position
+    that then leaked into the stored rank the app renders.
+    """
+    from datetime import date as _date
+    from routers.ranking import StudentActivity, rank_segments
+    from routers.student_dashboard import _global_positions
+
+    today = _date.today()
+    active = StudentActivity(
+        student_id="UMP0901", name="Active", batch="B1",
+        hours_by_date={today: 4.0}, submitted_dates={today},
+    )
+    ghost = StudentActivity(
+        student_id="UMP0902", name="Future Joiner", batch="B1",
+        joined_on=_date(today.year + 1, 1, 5),
+    )
+    segments = rank_segments([active, ghost], today, today, "weekly", "batch")
+    positions = _global_positions(segments)
+
+    assert positions.get("UMP0901") == 1
+    assert "UMP0902" not in positions, "not-ranked students must get no merged position"
