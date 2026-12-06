@@ -362,3 +362,53 @@ def test_scores_stay_within_zero_and_one_hundred_in_both_modes():
         rows = rank_segments(monsters, WEEK_START, WEEK_END, "weekly", "batch")
         for row in rows["B1"]:
             assert 0.0 <= row.score <= 100.0
+
+
+# ── audit fixes (Dec 2026): windowed MCQ, attendance ≤ 100% ────────────────
+
+def test_weekly_mcq_never_awards_attempts_from_outside_the_window():
+    """A weekly board must not award last month's accuracy.
+
+    With per-day MCQ data present, attempts are windowed: a student who did
+    all their MCQs before this week scores 0 on the MCQ component here, while
+    a student who actually worked this week keeps full marks. Aggregate-only
+    inputs (no per-day data) keep the historical totals behaviour.
+    """
+    in_window = activity("UMP0301", hours=24, days=[date(2026, 10, 5), date(2026, 10, 6)])
+    in_window.mcq_by_date = {date(2026, 10, 5): [10, 10], date(2026, 10, 6): [10, 10]}
+
+    stale = activity("UMP0302", hours=24, days=[date(2026, 10, 5), date(2026, 10, 6)])
+    stale.mcq_by_date = {date(2026, 9, 15): [200, 200]}   # all last month
+    stale.questions_attempted = 200                         # aggregate says all-time
+    stale.questions_correct = 200
+
+    row_in = score_student(in_window, WEEK_START, WEEK_END, "weekly", use_mcq=True)
+    row_stale = score_student(stale, WEEK_START, WEEK_END, "weekly", use_mcq=True)
+
+    assert row_in.breakdown["mcqScore"] == 30.0
+    assert row_in.accuracy == 100.0
+    assert row_stale.breakdown["mcqScore"] == 0.0, "zero MCQs this week must score zero"
+    assert row_stale.accuracy == 0.0
+
+
+def test_pre_join_days_never_inflate_attendance_or_the_daily_average():
+    """Submissions before the join date are outside the expected window.
+
+    Regression: a mid-window joiner with imported pre-join history showed
+    attendance above 100% and a daily average that counted days they were
+    not yet expected to submit.
+    """
+    joined = date(2026, 10, 6)
+    pre = [date(2026, 10, 5)]                      # day before they joined
+    post = [date(2026, 10, 6), date(2026, 10, 7)]
+    a = activity("UMP0310", hours=48, days=pre + post, joined=joined)
+    row = score_student(a, WEEK_START, WEEK_END, "weekly", use_mcq=False)
+
+    assert row.expected_days == 2                 # Oct 6..7 only
+    assert row.submitted_days == 2                # pre-join day excluded
+    assert row.attendance_rate == 1.0
+    assert row.attendance_rate <= 1.0
+    # 48 h spread over 3 days = 16 h/day; only the 2 enrolled days count
+    # (32 h), so the daily average is 16.0 — not 48/2 = 24.
+    assert row.hours == 32.0
+    assert row.hours_per_day == 16.0

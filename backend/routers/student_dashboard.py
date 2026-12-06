@@ -1530,6 +1530,7 @@ async def _ranking_activities(db, accounts: list, include_sheets: bool = False) 
             questions_attempted=attempted,
             questions_correct=correct,
             verified_mcq_by_date=verified_mcq.get(sid, {}),
+            mcq_by_date=mcq.get(sid) or {},
         ))
     return activities, {
         "mongoRows": len(mongo_rows),
@@ -1578,8 +1579,13 @@ def _global_positions(segments: dict) -> dict:
     The student app reads a single cross-batch list with a rank column and no batch
     column, so the student-facing number has to be unique across the whole cohort.
     Per-batch ranks would print the same number twice in that list.
+
+    Students who are not ranked yet (not enrolled in the window) are excluded —
+    ``rank_segment`` deliberately keeps them at 0, and handing them a merged
+    position here would contradict that on every surface that reads it.
     """
-    flat = [row for rows in segments.values() for row in rows]
+    flat = [row for rows in segments.values() for row in rows
+            if row.not_ranked_reason is None]
     flat.sort(key=ranking_lib.sort_key)
     return {row.student_id: index for index, row in enumerate(flat, start=1)}
 
@@ -4265,7 +4271,11 @@ async def _rebuild_leaderboard(db) -> None:
     monthly_rank = _global_positions(by_batch_monthly)
 
     flat = [r for rows in by_batch_weekly.values() for r in rows]
-    flat.sort(key=ranking_lib.sort_key)
+    # Not-yet-enrolled rows (rank 0) ride at the bottom so every ranked
+    # student's position in this list still equals the rank stored on their
+    # row — interleaving them by student id would desync tile and table.
+    flat.sort(key=lambda r: (1 if r.not_ranked_reason is not None else 0,)
+                            + ranking_lib.sort_key(r))
 
     # The stored board is the WEEKLY board (owner decision, 2026-10-13): the card
     # shows this week's hours, so the rank badge and the list order follow the
