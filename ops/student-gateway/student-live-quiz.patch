@@ -154,13 +154,13 @@ index 62db30b..9368449 100644
 +          });
          }
 diff --git a/app.js b/app.js
-index 253e2da..6c4e525 100644
+index 253e2da..6abf28c 100644
 --- a/app.js
 +++ b/app.js
 @@ -1,5 +1,5 @@
 -const APP_VERSION = "2.9.2";
 -const LIVE_QUIZ_ENABLED = false;
-+const APP_VERSION = "2.9.12";
++const APP_VERSION = "2.9.13";
 +const LIVE_QUIZ_ENABLED = true;
  
  (function () {
@@ -1193,7 +1193,7 @@ index 253e2da..6c4e525 100644
          btn.addEventListener("click", async () => {
            const r = flatRows[Number(btn.dataset.sqDel)];
 diff --git a/index.html b/index.html
-index a548f52..2dd4e28 100644
+index a548f52..c4624e3 100644
 --- a/index.html
 +++ b/index.html
 @@ -23,8 +23,8 @@
@@ -1202,8 +1202,8 @@ index a548f52..2dd4e28 100644
  
 -<link rel="stylesheet" href="style.css?v=2.9.2">
 -<link rel="stylesheet" href="midnight.css?v=2.9.2">
-+<link rel="stylesheet" href="style.css?v=2.9.12">
-+<link rel="stylesheet" href="midnight.css?v=2.9.12">
++<link rel="stylesheet" href="style.css?v=2.9.13">
++<link rel="stylesheet" href="midnight.css?v=2.9.13">
  
  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
  </head>
@@ -1321,10 +1321,10 @@ index a548f52..2dd4e28 100644
 -<script src="firebase-init.js?v=2.9.2"></script>
 -<script src="learning-data.js?v=2.9.2"></script>
 -<script src="mentor-host.js?v=2.9.2"></script>
-+<script src="api.js?v=2.9.12"></script>
-+<script src="firebase-init.js?v=2.9.12"></script>
-+<script src="learning-data.js?v=2.9.12"></script>
-+<script src="mentor-host.js?v=2.9.12"></script>
++<script src="api.js?v=2.9.13"></script>
++<script src="firebase-init.js?v=2.9.13"></script>
++<script src="learning-data.js?v=2.9.13"></script>
++<script src="mentor-host.js?v=2.9.13"></script>
  <script>
    // Provider origins are not exposed to browsers. This guard uses only the
    // same-origin Cloudflare gateway if the resolver failed to load.
@@ -1343,20 +1343,20 @@ index a548f52..2dd4e28 100644
 -<script src="app-extras.js?v=2.9.2"></script>
 -    <script src="smart-targets-web.js?v=2.9.2"></script>
 -    <script src="app.js?v=2.9.2"></script>
-+<script src="live-bank-loader.js?v=2.9.12"></script>
-+<script src="mcq-cloud-sync.js?v=2.9.12"></script>
-+<script src="mcq-progress-share.js?v=2.9.12"></script>
-+<script src="practice-client.js?v=2.9.12"></script>
-+<script src="receipt-audio-vault.js?v=2.9.12"></script>
-+  <script src="receipt-voice.js?v=2.9.12"></script>
-+<script src="learning-tools.js?v=2.9.12"></script>
-+<script src="web-tests.js?v=2.9.12"></script>
-+<script src="app-extras.js?v=2.9.12"></script>
-+    <script src="smart-targets-web.js?v=2.9.12"></script>
-+    <script src="live-quiz-web.js?v=2.9.12"></script>
-+    <script src="pdf-annotator.js?v=2.9.12"></script>
-+  <script src="app.js?v=2.9.12"></script>
-+  <script type="module" src="companion.js?v=2.9.12"></script>
++<script src="live-bank-loader.js?v=2.9.13"></script>
++<script src="mcq-cloud-sync.js?v=2.9.13"></script>
++<script src="mcq-progress-share.js?v=2.9.13"></script>
++<script src="practice-client.js?v=2.9.13"></script>
++<script src="receipt-audio-vault.js?v=2.9.13"></script>
++  <script src="receipt-voice.js?v=2.9.13"></script>
++<script src="learning-tools.js?v=2.9.13"></script>
++<script src="web-tests.js?v=2.9.13"></script>
++<script src="app-extras.js?v=2.9.13"></script>
++    <script src="smart-targets-web.js?v=2.9.13"></script>
++    <script src="live-quiz-web.js?v=2.9.13"></script>
++    <script src="pdf-annotator.js?v=2.9.13"></script>
++  <script src="app.js?v=2.9.13"></script>
++  <script type="module" src="companion.js?v=2.9.13"></script>
  <script>
  
  if ("serviceWorker" in navigator) {
@@ -61930,10 +61930,10 @@ index 0000000..c342726
 +})();
 diff --git a/glb-character.js b/glb-character.js
 new file mode 100644
-index 0000000..a75c7b5
+index 0000000..c29f720
 --- /dev/null
 +++ b/glb-character.js
-@@ -0,0 +1,608 @@
+@@ -0,0 +1,785 @@
 +// UMP 3D Companion — GLB girl character: parse, auto-rig, skin, blink.
 +// The Drive model (annomotion-1253.glb) is a static PBR student-girl mesh
 +// (no bones). We bake it to our world scale, derive a skeleton with the
@@ -62214,10 +62214,10 @@ index 0000000..a75c7b5
 +    let type;
 +    if (s.cnt < 8) type = 'tiny';
 +    else if (s.ymin >= 56) type = (w < 9 && s.ymax < 63.5) ? 'neck' : 'head';
-+    else if (s.ymax <= 13 && s.ymin < 13) type = 'leg';                       // shoes
-+    else if (Math.abs(cx) > 5.5 && Math.abs(s.xmin) > 3 && h > 14 && s.ymax > 40) type = 'arm'; // true arm shells (inner edge clear of centre)
++    else if (s.ymax <= 14) type = 'leg';                                     // shoes + ankle cuffs + wide toe caps (y0-14; NO cx guard — toe caps reach |cx|≈13)
++    else if (Math.abs(cx) > 5.5 && (s.xmin > 3 || s.xmax < -3) && h > 14 && s.ymax > 40) type = 'arm'; // true arm shells — inner edge clear of centre ON THE ISLAND'S OWN SIDE (|xmin| alone let left panels spanning x=0.8 into arm and split them L/R by sign(x))
 +    else if (Math.abs(cx) > 7.5 && s.ymax <= 40 && s.ymin >= 24) type = 'arm'; // hand/held shells
-+    else if (s.ymax <= 42 && s.ymin < 26 && Math.abs(cx) < 9 && h > 10) type = 'leg';
++    else if (s.ymax <= 42 && s.ymin < 26 && Math.abs(cx) < 9 && h > 4) type = 'leg';
 +    else if (w > 17 && s.ymin > 24 && s.ymax < 44 && h < 20) type = 'skirt';   // flared pleated shell
 +    else type = 'torso';
 +    islandType.set(r, type);
@@ -62234,6 +62234,43 @@ index 0000000..a75c7b5
 +    const ax = Math.abs(x);
 +    for (const k in W) delete W[k];
 +    const type = islandType.get(find(v)) || 'tiny';
++    // centreline L/R blend — only islands that actually cross x=0 (the
++    // crotch/seat/inner-leg shells) get a blend, and ALL of them share ONE
++    // fixed 8-unit ramp so adjacent islands agree on the side at the same x
++    // (a per-island width made islands disagree at shared seams; a fixed ±1
++    // ramp tore the seat at 4× on walk; ±2 dragged soles to the other foot).
++    // Islands that stay on one side (feet, outer thighs) get a hard side at
++    // island level — no intra-island flip possible.
++    // lr is a pure function of (x, y) — NO island test. Two shells that
++    // duplicate the same surface must derive the same side blend from the
++    // same coordinates or they split apart under any pose: the walk ankle
++    // tear was a crossing trouser island taking ramp lr≈0.4 at x≈−1.5 while
++    // its non-crossing duplicate took hard side 0 (40% of one shell followed
++    // the opposite leg → 2-5 unit gap). The ±8 ramp only exists where the
++    // legs still OVERLAP (crotch/inner thigh): yMix gates it to full ramp
++    // at y≥KNEE_Y, hard side at y≤KNEE_Y−4 (below the knee each shin is an
++    // unambiguous single-side column — feet/outer edges stay pure), smooth
++    // between. putSide is leg-only (arms write their bones directly), so
++    // this cannot leak cross-side blend into sleeves.
++    const ramp = Math.min(1, Math.max(0, (x + 8) / 16));
++    const hard = x > 0 ? 1 : 0;
++    // 8-unit transition (KNEE_Y−8 → KNEE_Y): the centreline edge strain in
++    // this band is Δlr × LegL↔LegR stride separation / rest — a 4-unit band
++    // peaked at 2.19 (gate 2.2, no margin); 8 units halves the slope.
++    const yMix = Math.min(1, Math.max(0, (y - (KNEE_Y - 8)) / 8));
++    const lr = hard + (ramp - hard) * yMix;
++    const putSide = (base, w) => {
++      if (w <= 0.001) return;
++      if (lr > 0.001) put(`${base}L`, w * lr);
++      if (lr < 0.999) put(`${base}R`, w * (1 - lr));
++    };
++    // Spine↔Chest hand-over across WAIST_Y — the hard flip there tore the
++    // waist at 2.8× on walk; split the weight over a 4-unit band instead
++    const wc = Math.min(1, Math.max(0, (y - (WAIST_Y - 3)) / 6));
++    const putTC = (w) => {
++      put('Spine', w * (1 - wc));
++      put('Chest', w * wc);
++    };
 +
 +    if (type === 'head') {
 +      put('Head', 1);
@@ -62243,116 +62280,191 @@ index 0000000..a75c7b5
 +      put('Head', nt * 0.6);
 +    } else if (type === 'arm') {
 +      const side = x > 0 ? 'L' : 'R';
-+      if (y > ELB_Y + 3) put(`UpperArm${side}`, 1);
-+      else if (y > ELB_Y - 3) {
-+        const t = (y - (ELB_Y - 3)) / 6;
-+        put(`UpperArm${side}`, 1 - t);
-+        put(`ForeArm${side}`, t);
++      if (y > ELB_Y + 4) put(`UpperArm${side}`, 1);
++      else if (y > ELB_Y - 4) {
++        // t ramps UP with y: UpperArm (above the elbow) takes t, ForeArm takes
++        // 1−t. The old mapping was inverted — it put ForeArm≈1 on the upper
++        // arm at y=50 and UpperArm≈1 on the forearm at y=44, flipping bones
++        // hard at both band edges.
++        const t = (y - (ELB_Y - 4)) / 8;
++        put(`UpperArm${side}`, t);
++        put(`ForeArm${side}`, 1 - t);
 +      } else if (y > WRIST_Y) put(`ForeArm${side}`, 1);
 +      else if (y > WRIST_Y - 5) {
++        // same inversion fix as the elbow: ForeArm takes t (t=1 at the
++        // wrist y=35), Hand takes 1−t (t=0 at y=30) — continuous with
++        // both neighbouring bands.
 +        const t = (y - (WRIST_Y - 5)) / 5;
-+        put(`ForeArm${side}`, 1 - t);
-+        put(`Hand${side}`, t);
++        put(`ForeArm${side}`, t);
++        put(`Hand${side}`, 1 - t);
 +      } else put(`Hand${side}`, 1);
 +      // gentle chest anchor at the shoulder cap only — the pivot now sits at
 +      // the anatomical shoulder, so this blends without tearing; distal arm
 +      // stays pure arm-bone (wave/stretch stay attached)
 +      if (y > 48) {
 +        const t = Math.min(1, (y - 48) / 8) * 0.45;
-+        put(y > WAIST_Y ? 'Chest' : 'Spine', t);
++        putTC(t);
 +        put(`UpperArm${side}`, 1 - t);
 +      }
 +    } else if (type === 'leg') {
-+      const side = x > 0 ? 'L' : 'R';
 +      // hip region OVERRIDES the y-band (no base dilution): pelvis verts stay
 +      // with Hips while the thigh rotates — additive blends tore the trouser
 +      // on the −85° sit
-+      const hipT = y > hipY - 6 ? Math.min(1, Math.max(0, (y - (hipY - 6)) / 6)) : 0;
++      // hipT ramp: gate hipY−12 / dur 12 — SAME profile as the coat's tUp so
++      // the coincident seat shells (trouser seat ↔ coat butt) get identical
++      // weight vectors and the seam gap closes. Slope 1/12 keeps the
++      // Hips↔thigh hand-over at ≈1.33 per y-edge (gates: max 2.2, p99 1.35).
++      // smoothstep (not linear): Hips↔thigh travel is ~16 low on the thigh
++      // and ~3 near the hip bone, so a linear ramp puts its max slope exactly
++      // where travel is highest. t'=0 at both ends parks the gradient in the
++      // low-travel middle → every ramp edge lands <1.35 (p99 gate).
++      const u = Math.min(1, Math.max(0, (y - (hipY - 12.5)) / 12.5));
++      const hipT = y > hipY - 12.5 ? u * u * (3 - 2 * u) : 0;
 +      if (hipT >= 1) put('Hips', 1);
 +      else if (hipT > 0) {
 +        put('Hips', hipT);
-+        put(`UpLeg${side}`, 1 - hipT);
-+      } else if (y > KNEE_Y + 3.5) put(`UpLeg${side}`, 1);
-+      else if (y > KNEE_Y - 3.5) {
-+        const t = (y - (KNEE_Y - 3.5)) / 7;
-+        put(`UpLeg${side}`, 1 - t);
-+        put(`Leg${side}`, t);
-+      } else if (y > ANKLE_Y + 2) put(`Leg${side}`, 1);
++        putSide('UpLeg', 1 - hipT);
++      } else if (y > KNEE_Y + 4.5) putSide('UpLeg', 1);
++      else if (y > KNEE_Y - 4.5) {
++        // knee band (20.5 → hipY−12): t reaches exactly 1 at the hipT gate so
++        // the Hips hand-over doesn't jump (0.24 × ~11 travel = 3× tear at
++        // y=27.4). Bottom stays at the original 20.5 — stretching it into the
++        // pure-Leg shin (y13-20.5) put a new ~1.45 gradient population into
++        // p99. Slope 1/6.86 costs a bit more than /9 but stays ≤2.2 on walk.
++        const s = (y - (KNEE_Y - 4.5)) / ((hipY - 12.5) - (KNEE_Y - 4.5));
++        const t = s * s * (3 - 2 * s);
++        putSide('UpLeg', t);
++        putSide('Leg', 1 - t);
++      } else if (y > ANKLE_Y + 2) putSide('Leg', 1);
 +      else {
++        // ankle blend: sole (y<9) must sit on Foot, shin above y13 on Leg —
++        // the old ramp had Foot owning only the y9-13 band and the SOLE on
++        // Leg, so foot-flap did nothing and the shoe tore off on walk/sit
 +        const t = Math.min(1, Math.max(0, (y - (ANKLE_Y - 2)) / 4));
-+        put(`Leg${side}`, 1 - t);
-+        put(`Foot${side}`, t);
++        putSide('Foot', 1 - t);
++        putSide('Leg', t);
 +      }
 +    } else if (type === 'skirt') {
 +      // waistband rides the hips; hem splits gently to the thighs
 +      if (y > 34) put('Hips', 1);
 +      else {
-+        const side = x > 0 ? 'L' : 'R';
 +        const t = Math.min(1, (34 - y) / 6);
 +        put('Hips', 1 - t);
-+        put(`UpLeg${side}`, t);
++        putSide('UpLeg', t);
 +      }
 +    } else if (type === 'torso') {
 +      // sleeves merged into the torso shell → lateral arm rule
 +      // sleeve = side-hugging (|z|<6), above the hip only — jacket panels at
 +      // hip height must never pick up arm weights (they tore during sit)
 +      const z = pos[v * 3 + 2];
-+      const armT = y > 35 && y < SH_Y + 1 && ax > ARM_LO && Math.abs(z) < 6
-+        ? Math.min(1, Math.max(0, (ax - ARM_LO) / (ARM_HI - ARM_LO)))
-+        : 0;
++      // armT (sleeve-follows-arm) is DISABLED: the guard strips its arm
++      // weights anyway, so all it ever did was replace the hip/waist band
++      // blend with pure Spine on lateral torso verts (ax>7, y35-57, |z|<6)
++      // — tearing the y=35.4 hip seam at 7–12× on sit/stretch/sleep.
++      const armT = 0;
 +      if (armT > 0) {
 +        const side = x > 0 ? 'L' : 'R';
 +        if (y > ELB_Y + 3) put(`UpperArm${side}`, armT);
 +        else if (y > WRIST_Y) put(`ForeArm${side}`, armT);
 +        else put(`Hand${side}`, armT);
-+        put(y > WAIST_Y ? 'Chest' : 'Spine', 1 - armT);
++        putTC(1 - armT);
 +      } else if (y > SH_Y) {
 +        if (ax > ARM_LO) { put('Chest', 1); }              // sleeve tops ride the chest, never the head
 +        else {
 +          const t = Math.min(1, Math.max(0, (y - SH_Y) / (NECK_Y + 3 - SH_Y)));
-+          if (ax < 4.6 && y > 57) {
-+            put('Neck', 1 - t * 0.5);
-+            put('Head', t * 0.5);
-+          } else {
-+            put('Head', (1 - t) * 0.35);
-+            put('Chest', 1 - (1 - t) * 0.35);
-+          }
++          // Head/Neck share RAMP FROM ZERO at y=56 — the old (1−t)*0.35
++          // dropped a 0.35 Head weight instantly at the boundary, and the
++          // y=57 / ax=4.6 sub-branch flips added more (2–4× tears on
++          // stretch/sleep/lookAround).
++          if (ax < 4.6) { put('Neck', t * 0.5); put('Chest', 1 - t * 0.5); }
++          else { put('Head', t * 0.35); put('Chest', 1 - t * 0.35); }
 +        }
 +      } else if (y > hipY - 4) {
-+        const t = Math.min(1, Math.max(0, (y - (hipY - 4)) / 6));
-+        put('Hips', t);
-+        put(y > WAIST_Y ? 'Chest' : 'Spine', 1 - t);
++        // peak at the hip bone then hand over to the spine: the old ramp
++        // SATURATED at y≥41.4 → whole ribcage bound to Hips (bent-forward
++        // study = broken back). Below the hip bone the side panels keep the
++        // same UpLeg sideShare as the zone just under y=35.36 — otherwise
++        // the thigh share vanished at the boundary and tore at ~10× on
++        // sleep/stretch/idle. Above the hip bone the remainder is Spine/Chest.
++        // tUp MUST reach exactly 1 at hipY so the `y <= hipY` UpLeg share is 0
++        // there (with /8 rem=0.25 at hipY and the thigh share vanished in one
++        // step → 3.4× tear). Gate hipY−12 / dur 12: same profile as the
++        // trouser hipT (seat shells match → seam closes) and slope 1/12 puts
++        // the Hips↔thigh hand-over at ≈1.33/y-edge — inside both gates even
++        // with back sideShare=1 (UpLeg-target). tDn (post-hip hand-over to
++        // Spine/Chest) can be gentler: /8.
++        const uT = Math.min(1, Math.max(0, (y - (hipY - 12.5)) / 12.5));
++        const tUp = uT * uT * (3 - 2 * uT);
++        const tDn = Math.min(1, Math.max(0, (y - hipY) / 8));
++        const hipsW = tUp * (1 - tDn);
++        const rem = 1 - hipsW;
++        const side = x > 0 ? 'L' : 'R';
++        const lap = 0.6 + 0.4 * Math.min(1, Math.max(0, (pos[v * 3 + 2] + 6) / 4));
++        // back gate: the coat butt over the seat must ride the thigh exactly
++        // like the trousers beneath it — centre-back (|x|<2.5, z<−4) was
++        // Spine-bound while the trouser seat was UpLeg-bound → 10× seat-tear
++        // on sit/sleep. max() keeps the front/belly path (xGate×lap) intact;
++        // the back arc of the hem ring sits uniformly at z≤−7 (back=1) so no
++        // new steep gradient lands on its mesh edges (sides already ≈1 via
++        // xGate, and front↔back is bridged around the side arcs).
++        const back = Math.min(1, Math.max(0, (-pos[v * 3 + 2] - 4) / 3));
++        const sideShare = Math.max(Math.min(1, Math.max(0, (ax - 2.5) / 5)) * lap, back);
++        put('Hips', hipsW);
++        if (y <= hipY) put(`UpLeg${side}`, rem * sideShare);
++        putTC(y <= hipY ? rem * (1 - sideShare) : rem);
 +      } else if (y > 21) {
 +        // hip zone: side/lap panels use the SAME weights as the leg island at
 +        // this height — a static jacket hem over a rotating thigh shredded the
 +        // mesh during the −85° sit
 +        const side = x > 0 ? 'L' : 'R';
-+        const lap = pos[v * 3 + 2] > -4 ? 1 : 0.6;
-+        const sideShare = Math.min(1, Math.max(0, (ax - 2.5) / 5)) * lap;
-+        const hipT = y > hipY - 6 ? Math.min(1, Math.max(0, (y - (hipY - 6)) / 6)) : 0;
-+        const torsoW = y > WAIST_Y ? 'Chest' : 'Spine';
++        // smooth lap ramp — the old hard flip at z=−4 (sideShare 1↔0.6) tore
++        // the hip/seat seam at 6–10× on sit/stretch/sleep
++        const lap = 0.6 + 0.4 * Math.min(1, Math.max(0, (pos[v * 3 + 2] + 6) / 4));
++        const back = Math.min(1, Math.max(0, (-pos[v * 3 + 2] - 4) / 3));
++        const sideShare = Math.max(Math.min(1, Math.max(0, (ax - 2.5) / 5)) * lap, back);
++        const uZ = Math.min(1, Math.max(0, (y - (hipY - 12.5)) / 12.5));
++        const hipT = y > hipY - 12.5 ? uZ * uZ * (3 - 2 * uZ) : 0;
 +        if (hipT > 0) {
 +          put('Hips', hipT);
 +          put(`UpLeg${side}`, (1 - hipT) * sideShare);
-+          put(torsoW, (1 - hipT) * (1 - sideShare));
-+        } else if (y > KNEE_Y + 3.5) {
++          putTC((1 - hipT) * (1 - sideShare));
++        } else if (y > KNEE_Y + 4.5) {
 +          put(`UpLeg${side}`, sideShare);
-+          put(torsoW, 1 - sideShare);
++          putTC(1 - sideShare);
 +        } else {
-+          const t = Math.min(1, Math.max(0, (y - (KNEE_Y - 3.5)) / 7));
-+          put(`UpLeg${side}`, sideShare * (1 - t));
-+          put(`Leg${side}`, sideShare * t);
-+          put(torsoW, 1 - sideShare);
++          // t ramps UP with y → UpLeg takes t (continuous with the branch
++          // above), Leg takes 1−t (continuous with the shin below). The old
++          // mapping was inverted, same as the leg island's knee band.
++          const t = Math.min(1, Math.max(0, (y - (KNEE_Y - 4.5)) / 9));
++          put(`UpLeg${side}`, sideShare * t);
++          put(`Leg${side}`, sideShare * (1 - t));
++          putTC(1 - sideShare);
 +        }
 +      } else {
-+        put(y > WAIST_Y ? 'Chest' : 'Spine', 1);
++        putTC(1);
 +      }
 +    } else {
-+      // tiny shells (buttons, badge…) — position fallback
++      // tiny shells (buttons, badge, shoe trim…) — position fallback, only
++      // kept for the few with no host vertex within r=4 (the inheritance
++      // pass below reassigns the rest to their host's exact weights): shoe/
++      // cuff detail rides the foot, hand-height detail rides the arm
 +      if (y > 60) put('Head', 1);
 +      else if (y > SH_Y) put('Chest', 1);
-+      else if (y > hipY) put(y > WAIST_Y ? 'Chest' : 'Spine', 1);
-+      else if (ax > LEG_X) put(`UpLeg${x > 0 ? 'L' : 'R'}`, 1);
++      else if (y > hipY) putTC(1);
++      else if (y < 14) {
++        const side = x > 0 ? 'L' : 'R';
++        const t = Math.min(1, Math.max(0, (y - (ANKLE_Y - 2)) / 4));
++        put(`Foot${side}`, 1 - t);
++        put(`Leg${side}`, t);
++      } else if (y >= 24 && y <= 40 && ax > 7.5) {
++        const side = x > 0 ? 'L' : 'R';
++        if (y > WRIST_Y) put(`ForeArm${side}`, 1);
++        else if (y > WRIST_Y - 5) {
++          const t = (y - (WRIST_Y - 5)) / 5;
++          put(`ForeArm${side}`, 1 - t);
++          put(`Hand${side}`, t);
++        } else put(`Hand${side}`, 1);
++      } else if (ax > LEG_X) put(`UpLeg${x > 0 ? 'L' : 'R'}`, 1);
 +      else put('Hips', 1);
 +    }
 +
@@ -62364,7 +62476,10 @@ index 0000000..a75c7b5
 +    if (type !== 'arm' || type !== 'leg') {
 +      const side = x > 0 ? 'L' : 'R';
 +      for (const k of Object.keys(W)) {
-+        if (armFam(k) && type !== 'arm') {
++        // tiny is exempt from the arm strip: its fallback may deliberately
++        // bind hand-height detail to the arm (host-inheritance below is the
++        // main path; this only affects isolated leftovers)
++        if (armFam(k) && type !== 'arm' && type !== 'tiny') {
 +          const to = type === 'leg'
 +            ? (y >= 26 ? `UpLeg${side}` : (y >= 14 ? `Leg${side}` : `Foot${side}`))
 +            : (y > WAIST_Y ? 'Chest' : 'Spine');
@@ -62393,6 +62508,64 @@ index 0000000..a75c7b5
 +      skinWeight[v * 4 + i] = w / sum;
 +    });
 +  }
++
++  /* --- step 4: tiny shells inherit the weights of their nearest non-tiny
++     host vertex. Detail islands (shoe trim, badge, cuff) sit ON a shell, so
++     the host is usually at distance ~0 — copying its final normalized
++     weights makes coincident pairs transform identically and seam gaps drop
++     to 0 by construction (walk/sit/wave tore 10-55× at these seams because
++     the position fallback sent one side to Hips/UpLeg and the other to
++     Leg/Spine). Isolated tiny verts (no host within r=4) keep the position
++     fallback written above. --- */
++  const CELL = 4;
++  const grid = new Map();
++  for (let v = 0; v < n; v++) {
++    if ((islandType.get(find(v)) || 'tiny') === 'tiny') continue;
++    const k = Math.floor(pos[v * 3] / CELL) + ',' + Math.floor(pos[v * 3 + 1] / CELL) + ',' + Math.floor(pos[v * 3 + 2] / CELL);
++    let arr = grid.get(k);
++    if (!arr) grid.set(k, arr = []);
++    arr.push(v);
++  }
++  const R2 = 16; // 4.0²
++  // ONE host per tiny island (nearest non-tiny vertex to the island
++  // centroid). Per-vertex hosts let a 3-vert island straddle two shells
++  // (dress vs sleeve, shoe vs hem) and tear along its OWN mesh edges on
++  // big poses — wave/idle worst edges were exactly those mixed islands.
++  const groups = new Map();
++  for (let v = 0; v < n; v++) {
++    if ((islandType.get(find(v)) || 'tiny') !== 'tiny') continue;
++    const r = find(v);
++    let g = groups.get(r);
++    if (!g) groups.set(r, g = { sx: 0, sy: 0, sz: 0, verts: [] });
++    g.sx += pos[v * 3]; g.sy += pos[v * 3 + 1]; g.sz += pos[v * 3 + 2];
++    g.verts.push(v);
++  }
++  for (const g of groups.values()) {
++    const px = g.sx / g.verts.length, py = g.sy / g.verts.length, pz = g.sz / g.verts.length;
++    const cx = Math.floor(px / CELL), cy = Math.floor(py / CELL), cz = Math.floor(pz / CELL);
++    let best = -1, bd = R2;
++    for (let dx = -1; dx <= 1; dx++) {
++      for (let dy = -1; dy <= 1; dy++) {
++        for (let dz = -1; dz <= 1; dz++) {
++          const arr = grid.get((cx + dx) + ',' + (cy + dy) + ',' + (cz + dz));
++          if (!arr) continue;
++          for (const u of arr) {
++            const d = (pos[u * 3] - px) ** 2 + (pos[u * 3 + 1] - py) ** 2 + (pos[u * 3 + 2] - pz) ** 2;
++            if (d <= bd) { bd = d; best = u; }
++          }
++        }
++      }
++    }
++    if (best >= 0) {
++      for (const v of g.verts) {
++        for (let c = 0; c < 4; c++) {
++          skinIndex[v * 4 + c] = skinIndex[best * 4 + c];
++          skinWeight[v * 4 + c] = skinWeight[best * 4 + c];
++        }
++      }
++    }
++  }
++
 +  geo.setAttribute('skinIndex', new THREE.BufferAttribute(skinIndex, 4));
 +  geo.setAttribute('skinWeight', new THREE.BufferAttribute(skinWeight, 4));
 +}
@@ -62529,10 +62702,14 @@ index 0000000..a75c7b5
 +    const tracks = src.tracks.map((tr) => {
 +      if (tr.name !== 'Hips.position') return tr;
 +      const values = tr.values.slice();
-+      // sit-space keys need +7.9 so real-length shins reach the floor;
-+      // standing keys shift by the rest delta.
++      // sit-space keys need +8.3 so real-length shins reach the floor, plus
++      // a +3.3 lift tapering out by y=30 (this rig's shins planted the soles
++      // at −0.7 with the old +7.9 and sank the palms into the desk top; the
++      // chair cushion rises +3.3 to match). Standing keys shift by the rest
++      // delta only.
 +      for (let i = 1; i < values.length; i += 3) {
-+        values[i] += values[i] < 30 ? 7.9 : offset;
++        const y = values[i];
++        values[i] += y < 30 ? 8.3 + 3.3 * Math.min(1, Math.max(0, (30 - y) / 12)) : offset;
 +      }
 +      return new THREE.VectorKeyframeTrack(tr.name, tr.times.slice(), values);
 +    });
@@ -62681,7 +62858,7 @@ index 0000000..97f18b6
 +  };
 +}
 diff --git a/service-worker.js b/service-worker.js
-index 32f8fe8..5fe7eb6 100644
+index 32f8fe8..0b63b55 100644
 --- a/service-worker.js
 +++ b/service-worker.js
 @@ -43,14 +43,14 @@ if (messaging) {
@@ -62689,7 +62866,7 @@ index 32f8fe8..5fe7eb6 100644
  
  // ---------- PWA cache ----------
 -const CACHE_VERSION = "2.9.2"; // Include midnight.css in Cloud Run image + polished Live Quiz & Solved Questions cards
-+const CACHE_VERSION = "2.9.12"; // + resilient PDF viewer: CDN mirror fallback, no poisoned SW caches
++const CACHE_VERSION = "2.9.13"; // + resilient PDF viewer: CDN mirror fallback, no poisoned SW caches
  const CACHE_NAME = `upm-static-${CACHE_VERSION}`;
 -const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
 +const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/smart-targets-web.js", "/live-quiz-web.js", "/icon/icon-192.png", "/icon/icon-512.png"];
