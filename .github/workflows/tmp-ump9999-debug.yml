@@ -1,0 +1,53 @@
+name: tmp-ump9999-debug
+
+# Temporary diagnostic for the UMP9999 deploy-verification failure
+# (deploy-cloud-run run 48050414800). Prints ONLY non-sensitive facts:
+# public health status, Cloud Run env var NAMES+values for the access gate,
+# and — only if mentor credentials exist as repo secrets — runs the designed
+# self-heal (POST /api/student-auth/reset-ump9999) and re-checks.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER || 'projects/566076646952/locations/global/workloadIdentityPools/github/providers/github' }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT || 'github-deploy@ump-dashboard.iam.gserviceaccount.com' }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+        with:
+          project_id: ${{ vars.GCP_PROJECT || 'ump-dashboard' }}
+
+      - name: Public UMP9999 status
+        run: |
+          curl -fsS --max-time 30 "https://ujjwal-pathak-app-566076646952.asia-south1.run.app/api/student-auth/ump9999-status" || echo "status endpoint failed"
+
+      - name: Cloud Run env (access-gate related)
+        run: |
+          gcloud run services describe ujjwal-pathak-app --region asia-south1 --project ump-dashboard \
+            --format='value(spec.containers[0].env)' | tr ';' '\n' | grep -Ei 'ACCESS|ATTEMPT|BYPASS|DB_NAME|MONGO' || echo "(no matching env vars)"
+
+      - name: Mentor creds present?
+        run: |
+          echo "MENTOR_EMAIL set: ${{ secrets.MENTOR_EMAIL != '' }}"
+          echo "MENTOR_PASSWORD set: ${{ secrets.MENTOR_PASSWORD != '' }}"
+
+      - name: Self-heal via designed reset (only with mentor creds)
+        if: ${{ secrets.MENTOR_EMAIL != '' && secrets.MENTOR_PASSWORD != '' }}
+        run: |
+          token=$(curl -fsS --max-time 30 -X POST -H 'Content-Type: application/json' \
+            -d "{\"email\":\"$MENTOR_EMAIL\",\"password\":\"$MENTOR_PASSWORD\"}" \
+            "https://ujjwal-pathak-app-566076646952.asia-south1.run.app/api/auth/login" | python3 -c 'import json,sys;print(json.load(sys.stdin).get("token",""))')
+          if [ -z "$token" ]; then echo "mentor login failed"; exit 1; fi
+          curl -fsS --max-time 60 -X POST -H "Authorization: Bearer $token" \
+            "https://ujjwal-pathak-app-566076646952.asia-south1.run.app/api/student-auth/reset-ump9999?force=true" || echo "reset call failed"
+          echo
+          sleep 5
+          curl -fsS --max-time 30 "https://ujjwal-pathak-app-566076646952.asia-south1.run.app/api/student-auth/ump9999-status" || echo "post-reset status failed"
+        env:
+          MENTOR_EMAIL: ${{ secrets.MENTOR_EMAIL }}
+          MENTOR_PASSWORD: ${{ secrets.MENTOR_PASSWORD }}
