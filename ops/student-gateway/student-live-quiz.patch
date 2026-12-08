@@ -31895,7 +31895,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/api.js b/api.js
-index 30cae9d..40387ee 100644
+index 30cae9d..038f00c 100644
 --- a/api.js
 +++ b/api.js
 @@ -178,6 +178,42 @@ async function readPrivateWorkspace(section, expectedStudentId) {
@@ -31972,7 +31972,15 @@ index 30cae9d..40387ee 100644
    const url=new URL(data.proofUrl,window.location.origin);
    if(url.username || url.password || url.origin!==window.location.origin || url.pathname!=='/api/proof-file' || url.hash || [...url.searchParams.keys()].some(k=>k!=='fileId') || url.searchParams.getAll('fileId').length!==1) throw new Error('Invalid proof acknowledgement.');
    return url.origin===window.location.origin ? url.pathname+url.search : url.href;
-@@ -215,6 +261,55 @@ async function readPrivateStudyProof(value) {
+@@ -208,13 +254,62 @@ async function readPrivateStudyProof(value) {
+   const mimeType=(response.headers.get('Content-Type')||'').split(';')[0];
+   if(!['image/jpeg','image/png','image/webp','application/pdf'].includes(mimeType) || !response.body) throw new Error('Invalid proof response.');
+   const reader=response.body.getReader(), chunks=[];let size=0;
+-  try {for(;;){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>10*1024*1024)throw new Error('Proof exceeds 10 MB.');chunks.push(value);}}
++  try {for(;;){const {done,value}=await reader.read();if(done)break;size+=value.byteLength;if(size>64*1024*1024)throw new Error('Proof exceeds 64 MB.');chunks.push(value);}}
+   finally {await reader.cancel().catch(()=>{});}
+   const current=savedActor();
+   if(epoch!==privateGeneration || current?.studentId!==actor.studentId || current?.password!==actor.password) throw privateChanged();
    if(!size)throw new Error('Proof is empty.');
    return new Blob(chunks,{type:mimeType});
  }
@@ -32118,13 +32126,13 @@ index 62db30b..9368449 100644
          return res.status(200).json({ result: body.result });
        } catch {
 diff --git a/app.js b/app.js
-index 253e2da..dc5b339 100644
+index 253e2da..9777ff5 100644
 --- a/app.js
 +++ b/app.js
 @@ -1,5 +1,5 @@
 -const APP_VERSION = "2.9.2";
 -const LIVE_QUIZ_ENABLED = false;
-+const APP_VERSION = "2.9.14";
++const APP_VERSION = "2.9.15";
 +const LIVE_QUIZ_ENABLED = true;
  
  (function () {
@@ -36015,7 +36023,7 @@ index 0000000..c29f720
 +  return out;
 +}
 diff --git a/index.html b/index.html
-index a548f52..ce5aaff 100644
+index a548f52..25f16e2 100644
 --- a/index.html
 +++ b/index.html
 @@ -23,8 +23,8 @@
@@ -36024,8 +36032,8 @@ index a548f52..ce5aaff 100644
  
 -<link rel="stylesheet" href="style.css?v=2.9.2">
 -<link rel="stylesheet" href="midnight.css?v=2.9.2">
-+<link rel="stylesheet" href="style.css?v=2.9.14">
-+<link rel="stylesheet" href="midnight.css?v=2.9.14">
++<link rel="stylesheet" href="style.css?v=2.9.15">
++<link rel="stylesheet" href="midnight.css?v=2.9.15">
  
  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
  </head>
@@ -36143,10 +36151,10 @@ index a548f52..ce5aaff 100644
 -<script src="firebase-init.js?v=2.9.2"></script>
 -<script src="learning-data.js?v=2.9.2"></script>
 -<script src="mentor-host.js?v=2.9.2"></script>
-+<script src="api.js?v=2.9.14"></script>
-+<script src="firebase-init.js?v=2.9.14"></script>
-+<script src="learning-data.js?v=2.9.14"></script>
-+<script src="mentor-host.js?v=2.9.14"></script>
++<script src="api.js?v=2.9.15"></script>
++<script src="firebase-init.js?v=2.9.15"></script>
++<script src="learning-data.js?v=2.9.15"></script>
++<script src="mentor-host.js?v=2.9.15"></script>
  <script>
    // Provider origins are not exposed to browsers. This guard uses only the
    // same-origin Cloudflare gateway if the resolver failed to load.
@@ -36165,20 +36173,20 @@ index a548f52..ce5aaff 100644
 -<script src="app-extras.js?v=2.9.2"></script>
 -    <script src="smart-targets-web.js?v=2.9.2"></script>
 -    <script src="app.js?v=2.9.2"></script>
-+<script src="live-bank-loader.js?v=2.9.14"></script>
-+<script src="mcq-cloud-sync.js?v=2.9.14"></script>
-+<script src="mcq-progress-share.js?v=2.9.14"></script>
-+<script src="practice-client.js?v=2.9.14"></script>
-+<script src="receipt-audio-vault.js?v=2.9.14"></script>
-+  <script src="receipt-voice.js?v=2.9.14"></script>
-+<script src="learning-tools.js?v=2.9.14"></script>
-+<script src="web-tests.js?v=2.9.14"></script>
-+<script src="app-extras.js?v=2.9.14"></script>
-+    <script src="smart-targets-web.js?v=2.9.14"></script>
-+    <script src="live-quiz-web.js?v=2.9.14"></script>
-+    <script src="pdf-annotator.js?v=2.9.14"></script>
-+  <script src="app.js?v=2.9.14"></script>
-+  <script type="module" src="companion.js?v=2.9.14"></script>
++<script src="live-bank-loader.js?v=2.9.15"></script>
++<script src="mcq-cloud-sync.js?v=2.9.15"></script>
++<script src="mcq-progress-share.js?v=2.9.15"></script>
++<script src="practice-client.js?v=2.9.15"></script>
++<script src="receipt-audio-vault.js?v=2.9.15"></script>
++  <script src="receipt-voice.js?v=2.9.15"></script>
++<script src="learning-tools.js?v=2.9.15"></script>
++<script src="web-tests.js?v=2.9.15"></script>
++<script src="app-extras.js?v=2.9.15"></script>
++    <script src="smart-targets-web.js?v=2.9.15"></script>
++    <script src="live-quiz-web.js?v=2.9.15"></script>
++    <script src="pdf-annotator.js?v=2.9.15"></script>
++  <script src="app.js?v=2.9.15"></script>
++  <script type="module" src="companion.js?v=2.9.15"></script>
  <script>
  
  if ("serviceWorker" in navigator) {
@@ -36472,7 +36480,7 @@ index ffc0063..27a82d2 100644
  const validId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{5,200}$/.test(value);
  const fail = () => { throw new Error('Private proof access could not be confirmed. Keep your draft.'); };
 diff --git a/lib/proof-upload.js b/lib/proof-upload.js
-index 34da2f5..1df450d 100644
+index 34da2f5..0c6a968 100644
 --- a/lib/proof-upload.js
 +++ b/lib/proof-upload.js
 @@ -14,7 +14,12 @@ import { uploadPrivateProof, retrievePrivateProof, checkPrivateProofDestination,
@@ -36529,7 +36537,34 @@ index 34da2f5..1df450d 100644
    }
  
    const uploadInput = { studentId, fileName:safeFileName(studentId, headers["x-file-name"]), mimeType, bytes };
-@@ -260,6 +283,6 @@ export async function handlePrivateProofCapabilities({method,headers,mentorApiUr
+@@ -225,13 +248,19 @@ export async function handleProofUpload({ method, headers, readBody, mentorApiUr
+     return {status:200,body};
+   } catch (directErr) {
+     if (!cfg.appsScriptConfigured) throw directErr;
+-    const uploaded = await uploadViaAppsScript(cfg, uploadInput);
+-    await bindPrivateProof(uploaded.fileId, studentId, token);
+-    // The script shares every upload "anyone with the link" for old APKs; modern
+-    // clients get only /api/proof-file, and requirePrivateAcl must not see a
+-    // public grant on a bound proof (29-Oct-2026 read-outage fix).
+-    await stripPublicProofGrants(uploaded.fileId, token);
+-    return {status:200, body:{ success:true, fileId:uploaded.fileId, proofUrl:`/api/proof-file?fileId=${encodeURIComponent(uploaded.fileId)}` }};
++    try {
++      const uploaded = await uploadViaAppsScript(cfg, uploadInput);
++      await bindPrivateProof(uploaded.fileId, studentId, token);
++      // The script shares every upload "anyone with the link" for old APKs; modern
++      // clients get only /api/proof-file, and requirePrivateAcl must not see a
++      // public grant on a bound proof (29-Oct-2026 read-outage fix).
++      await stripPublicProofGrants(uploaded.fileId, token);
++      return {status:200, body:{ success:true, fileId:uploaded.fileId, proofUrl:`/api/proof-file?fileId=${encodeURIComponent(uploaded.fileId)}` }};
++    } catch (scriptErr) {
++      // The script's bare status hid why the direct Drive write (the real
++      // path) gave up — surface both legs so the next failure is diagnosable.
++      throw new Error(`${scriptErr.message} \u00b7 direct Drive: ${directErr.message}`);
++    }
+   }
+ }
+ 
+@@ -260,6 +289,6 @@ export async function handlePrivateProofCapabilities({method,headers,mentorApiUr
      // Direct Drive writes can lack consumer-quota support; the hardened owner
      // script endpoint keeps the private path available without downgrading.
      if(!cfg.appsScriptConfigured)throw err;
@@ -36538,7 +36573,7 @@ index 34da2f5..1df450d 100644
    }
  }
 diff --git a/mobile/src/api/client.ts b/mobile/src/api/client.ts
-index 039f95b..2320c8d 100644
+index 039f95b..076ffb0 100644
 --- a/mobile/src/api/client.ts
 +++ b/mobile/src/api/client.ts
 @@ -13,6 +13,12 @@ const PRIVATE_ACTIONS = new Set(['getStats','getStudyLog','getSolvedQuestions','
@@ -36563,7 +36598,7 @@ index 039f95b..2320c8d 100644
  ): Promise<NativeJsonResponse<T>> {
    return new Promise((resolve, reject) => {
      const xhr = new XMLHttpRequest();
-@@ -234,67 +240,110 @@ class ApiClient {
+@@ -234,67 +240,114 @@ class ApiClient {
      const ready=await getSavedSession();
      if(epoch!==getSessionGeneration() || ready?.studentId!==actor.studentId || ready?.password!==actor.password) throw new Error('Student session changed. Keep your draft.');
      const support=capability.data as unknown as {protocol?:string;private?:boolean;maxBytes?:number};
@@ -36604,7 +36639,11 @@ index 039f95b..2320c8d 100644
 +      'X-File-Name': encodeURIComponent(input.fileName),
 +      'X-Proof-Protocol': 'private-v1',
 +    };
-+    const gateway = config.proofUploadUrl.replace(/\/proof-upload$/, '');
++    // proofUploadUrl = <origin>/api/proof-upload — strip the WHOLE
++    // /api/proof-upload suffix. Stripping only /proof-upload leaves "/api"
++    // behind and every chunk URL becomes /api/api/upload/* (server answers
++    // "Unknown API route: /api/api/upload/init").
++    const gateway = config.proofUploadUrl.replace(/\/api\/proof-upload$/, '');
 +    let status = 0;
 +    let result: { success?: boolean; ok?: boolean; proofUrl?: string; error?: string } = {};
 +
@@ -40131,7 +40170,7 @@ index abe269c..c6c657e 100644
  export type SolvedDayItem = {
 diff --git a/mobile/test/answer-chunked-upload.test.cjs b/mobile/test/answer-chunked-upload.test.cjs
 new file mode 100644
-index 0000000..19fde3a
+index 0000000..22501cc
 --- /dev/null
 +++ b/mobile/test/answer-chunked-upload.test.cjs
 @@ -0,0 +1,87 @@
@@ -40151,11 +40190,11 @@ index 0000000..19fde3a
 +  const fetcher=async(url,init={})=>{
 +    const u=String(url);
 +    fetches.push({u,init});
-+    if(u.includes('/api/upload/init')){
++    if(u==='https://gateway.invalid/api/upload/init'){
 +      if(initStatus!==200)return{ok:false,json:async()=>({error:'Upload could not start.'})};
 +      return{ok:true,json:async()=>({uploadId:'session-1',chunkSize:CHUNK,chunks:Math.ceil(size/CHUNK)})};
 +    }
-+    if(u.includes('/api/upload/chunk')){
++    if(u==='https://gateway.invalid/api/upload/chunk'){
 +      const index=Number((init.headers||{})['X-Upload-Index']);
 +      chunks.push({index,id:(init.headers||{})['X-Upload-Id'],body:JSON.parse(init.body)});
 +      if(changeAt!==null&&index===changeAt){epoch++;actor={studentId:'OTHER',password:'other-synthetic'};}
@@ -40224,7 +40263,7 @@ index 0000000..19fde3a
 +});
 diff --git a/mobile/test/proof-chunked-upload.test.cjs b/mobile/test/proof-chunked-upload.test.cjs
 new file mode 100644
-index 0000000..808d1a6
+index 0000000..ec74450
 --- /dev/null
 +++ b/mobile/test/proof-chunked-upload.test.cjs
 @@ -0,0 +1,104 @@
@@ -40245,13 +40284,13 @@ index 0000000..808d1a6
 +        respond(capabilityStatus,missingCapability?{success:true}:{protocol:'private-v1',private:true,maxBytes});
 +        return;
 +      }
-+      if(this.method==='POST'&&/api\/upload\/init$/.test(this.url)){
++      if(this.method==='POST'&&this.url==='https://synthetic.invalid/api/upload/init'){
 +        initBodies.push(JSON.parse(body));
 +        if(initStatus!==200){respond(initStatus,{error:'Upload could not start.'});return;}
 +        respond(200,{uploadId:'synthetic-session',chunkSize:CHUNK,chunks:Math.ceil(size/CHUNK)});
 +        return;
 +      }
-+      if(this.method==='PUT'&&/api\/upload\/chunk$/.test(this.url)){
++      if(this.method==='PUT'&&this.url==='https://synthetic.invalid/api/upload/chunk'){
 +        const index=Number(this.headers['X-Upload-Index']);
 +        chunkBodies.push({index,id:this.headers['X-Upload-Id'],body:JSON.parse(body)});
 +        if(changeAt!==null&&index===changeAt){epoch++;session={studentId:'UMP0002',password:'synthetic-b'};}
@@ -41311,7 +41350,7 @@ index dc4f6e9..a399d37 100644
      if (pathname.startsWith("/api/")) {
        sendJson(res, 404, { error: `Unknown API route: ${pathname}` });
 diff --git a/service-worker.js b/service-worker.js
-index 32f8fe8..9e037cc 100644
+index 32f8fe8..9906f86 100644
 --- a/service-worker.js
 +++ b/service-worker.js
 @@ -43,14 +43,14 @@ if (messaging) {
@@ -41319,7 +41358,7 @@ index 32f8fe8..9e037cc 100644
  
  // ---------- PWA cache ----------
 -const CACHE_VERSION = "2.9.2"; // Include midnight.css in Cloud Run image + polished Live Quiz & Solved Questions cards
-+const CACHE_VERSION = "2.9.14"; // + chunked uploads: any-size proofs & answer sheets (no single-shot MB ceiling)
++const CACHE_VERSION = "2.9.15"; // + chunked header-case fix, dual-leg upload errors, 64 MB proof viewer
  const CACHE_NAME = `upm-static-${CACHE_VERSION}`;
 -const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
 +const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/smart-targets-web.js", "/live-quiz-web.js", "/icon/icon-192.png", "/icon/icon-512.png"];
