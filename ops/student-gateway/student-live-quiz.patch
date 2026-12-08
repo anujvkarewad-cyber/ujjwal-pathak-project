@@ -36470,7 +36470,7 @@ index 0000000..b4af5d6
 +  for (const id of [...sessions.keys()]) drop(id);
 +}
 diff --git a/lib/private-proof.js b/lib/private-proof.js
-index ffc0063..2a53e50 100644
+index ffc0063..69f2076 100644
 --- a/lib/private-proof.js
 +++ b/lib/private-proof.js
 @@ -1,28 +1,37 @@
@@ -36492,13 +36492,14 @@ index ffc0063..2a53e50 100644
 +// student, and a bare generic sentence hid which Drive check refused.
 +const fail = reason => { throw new Error(reason ? `Private proof access could not be confirmed (${reason}). Keep your draft.` : 'Private proof access could not be confirmed. Keep your draft.'); };
  const options = token => ({ headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(25000) });
- async function metadata(id, token) {
+-async function metadata(id, token) {
++async function metadata(id, token, label = 'file') {
    const response = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}?supportsAllDrives=true&fields=id,mimeType,size,trashed,appProperties,driveId,capabilities(canAddChildren)`, options(token));
 -  if (!response.ok || response.redirected) fail();
-+  if (!response.ok || response.redirected) fail(`metadata HTTP ${response.status}`);
++  if (!response.ok || response.redirected) fail(`${label} metadata HTTP ${response.status} [${String(id).slice(0, 8)}]`);
    const data = await response.json();
 -  if (!data || data.id !== id || data.trashed !== false || data.error || data.ok === false || data.success === false) fail();
-+  if (!data || data.id !== id || data.trashed !== false || data.error || data.ok === false || data.success === false) fail('metadata body');
++  if (!data || data.id !== id || data.trashed !== false || data.error || data.ok === false || data.success === false) fail(`${label} metadata body`);
    return data;
  }
  async function requirePrivateAcl(id, token, principal) {
@@ -36549,15 +36550,17 @@ index ffc0063..2a53e50 100644
 +  if (!validId(fileId) || typeof studentId !== 'string' || !studentId.trim()) fail('bind input');
    const response = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?supportsAllDrives=true&fields=id,appProperties`, { method:'PATCH', headers:{ Authorization:`Bearer ${token}`, 'Content-Type':'application/json' }, body:JSON.stringify({ appProperties:{ umpOwner: studentId.trim().toUpperCase(), umpPurpose:'study-proof', umpSchema:PRIVATE_PROOF_PROTOCOL } }), redirect:'error', signal:AbortSignal.timeout(25000) });
 -  if (!response.ok || response.redirected) fail();
-+  if (!response.ok || response.redirected) fail(`bind HTTP ${response.status}`);
-   const saved = await metadata(fileId, token);
+-  const saved = await metadata(fileId, token);
 -  if (saved.appProperties?.umpOwner !== studentId.trim().toUpperCase() || saved.appProperties?.umpPurpose !== 'study-proof' || saved.appProperties?.umpSchema !== PRIVATE_PROOF_PROTOCOL) fail();
++  if (!response.ok || response.redirected) fail(`bind HTTP ${response.status}`);
++  const saved = await metadata(fileId, token, 'bound file');
 +  if (saved.appProperties?.umpOwner !== studentId.trim().toUpperCase() || saved.appProperties?.umpPurpose !== 'study-proof' || saved.appProperties?.umpSchema !== PRIVATE_PROOF_PROTOCOL) fail('bind properties');
  }
  export async function checkPrivateProofDestination({folderId,principal,token}) {
 -  if(!validId(folderId))fail();
+-  const folder=await metadata(folderId,token);
 +  if(!validId(folderId))fail('folder id');
-   const folder=await metadata(folderId,token);
++  const folder=await metadata(folderId,token,'folder');
    // The folder must be a real folder the principal can add children to. Direct
    // writes can still fail (service accounts carry no consumer storage quota);
    // the upload route falls back to the owner-controlled script endpoint then.
@@ -36631,7 +36634,7 @@ index ffc0063..2a53e50 100644
 +    if (!response.ok || response.redirected || !validId(created?.id) || created.error || created.ok === false || created.success === false) fail(response.ok ? 'multipart create body' : `multipart HTTP ${response.status}`);
 +    fileId = created.id;
 +  }
-+  const saved = await metadata(fileId, token);
++  const saved = await metadata(fileId, token, 'file');
 +  if (saved.appProperties?.umpOwner !== studentId || saved.appProperties?.umpPurpose !== 'study-proof' || saved.appProperties?.umpSchema !== PRIVATE_PROOF_PROTOCOL || saved.mimeType !== mimeType) fail('saved properties');
 +  if (Number(saved.size) !== bytes.byteLength) fail(`saved size ${saved.size} != sent ${bytes.byteLength}`);
 +  await requirePrivateAcl(fileId, token, principal);
@@ -36639,7 +36642,8 @@ index ffc0063..2a53e50 100644
  }
  export async function retrievePrivateProof({ fileId, studentId, principal, token }) {
    if (!validId(fileId)) return { status:404, body:{error:'Private proof unavailable.'} };
-   const file = await metadata(fileId, token);
+-  const file = await metadata(fileId, token);
++  const file = await metadata(fileId, token, 'file');
    if (file.appProperties?.umpOwner !== studentId || file.appProperties?.umpPurpose !== 'study-proof' || file.appProperties?.umpSchema !== PRIVATE_PROOF_PROTOCOL) return { status:404, body:{error:'Private proof unavailable.'} };
    const size = Number(file.size);
 -  if (!Number.isSafeInteger(size) || size < 1 || size > MAX || !TYPES.has(file.mimeType)) fail();

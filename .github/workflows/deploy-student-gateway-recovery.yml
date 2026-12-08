@@ -109,9 +109,9 @@ jobs:
 
             img_tag="asia-south1-docker.pkg.dev/${GCP_PROJECT_ID}/cloud-run-source-deploy/${GCP_WEB_SERVICE}:web-$(date -u +%Y%m%d-%H%M%S)"
             if command -v docker >/dev/null 2>&1 && gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet && DOCKER_BUILDKIT=1 docker build -t "$img_tag" . && docker push "$img_tag"; then
-              gcloud run deploy "$GCP_WEB_SERVICE" --image "$img_tag" --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --no-traffic --tag "$tag" --memory 2Gi --timeout 300 --quiet
+              gcloud run deploy "$GCP_WEB_SERVICE" --image "$img_tag" --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --no-traffic --tag "$tag" --memory 2Gi --timeout 300 --update-env-vars DRIVE_PROOF_FOLDER_ID=1uBArxJLOLx2CqzwBSeZCY86QHQbztaQU --quiet
             else
-              gcloud run deploy "$GCP_WEB_SERVICE" --source . --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --no-traffic --tag "$tag" --memory 2Gi --timeout 300 --quiet
+              gcloud run deploy "$GCP_WEB_SERVICE" --source . --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --no-traffic --tag "$tag" --memory 2Gi --timeout 300 --update-env-vars DRIVE_PROOF_FOLDER_ID=1uBArxJLOLx2CqzwBSeZCY86QHQbztaQU --quiet
             fi
             candidate=$(gcloud run services describe "$GCP_WEB_SERVICE" --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --format='json(status.traffic)')
             candidate_url=$(jq -er --arg tag "$tag" '.status.traffic[] | select(.tag == $tag) | .url' <<< "$candidate")
