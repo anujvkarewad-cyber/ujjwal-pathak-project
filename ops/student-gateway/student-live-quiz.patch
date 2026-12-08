@@ -31895,7 +31895,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/api.js b/api.js
-index 30cae9d..3d4d7f7 100644
+index 30cae9d..40387ee 100644
 --- a/api.js
 +++ b/api.js
 @@ -178,6 +178,42 @@ async function readPrivateWorkspace(section, expectedStudentId) {
@@ -31941,7 +31941,7 @@ index 30cae9d..3d4d7f7 100644
  async function uploadStudyProof(studentId, file) {
    const actor=savedActor(), epoch=privateGeneration;
    if(!actor?.password || actor.studentId!==studentId) throw privateChanged();
-@@ -185,15 +221,19 @@ async function uploadStudyProof(studentId, file) {
+@@ -185,15 +221,25 @@ async function uploadStudyProof(studentId, file) {
    const support=await capability.json();
    const ready=savedActor();
    if(epoch!==privateGeneration || ready?.studentId!==actor.studentId || ready?.password!==actor.password) throw privateChanged();
@@ -31956,7 +31956,13 @@ index 30cae9d..3d4d7f7 100644
 +    flow:'proof', bytes,
 +    name:file.fileName||'proof', mime:file.mimeType||'application/octet-stream',
 +    headers:{'Content-Type':file.mimeType||'application/octet-stream','X-File-Name':encodeURIComponent(file.fileName||'proof'),'X-Student-Id':actor.studentId,'X-Session-Password':actor.password,'X-Proof-Protocol':'private-v1'},
-+  }).catch(()=>{throw new Error('Proof upload outcome is unknown. Keep your draft and check before retrying.');});
++  }).catch((err)=>{
++    // umpChunkedUpload already throws user-safe, specific messages (start
++    // failure, chunk N failed, session problems) — only a message-less
++    // rejection keeps the deliberately vague outcome-unknown wording.
++    if (err && err.message) throw err;
++    throw new Error('Proof upload outcome is unknown. Keep your draft and check before retrying.');
++  });
    const current=savedActor();
    if(epoch!==privateGeneration || current?.studentId!==actor.studentId || current?.password!==actor.password) throw privateChanged();
 -  let data;try{data=await response.json();}catch{throw new Error('Proof upload outcome is unknown. Keep your draft and check before retrying.');}
@@ -31966,7 +31972,7 @@ index 30cae9d..3d4d7f7 100644
    const url=new URL(data.proofUrl,window.location.origin);
    if(url.username || url.password || url.origin!==window.location.origin || url.pathname!=='/api/proof-file' || url.hash || [...url.searchParams.keys()].some(k=>k!=='fileId') || url.searchParams.getAll('fileId').length!==1) throw new Error('Invalid proof acknowledgement.');
    return url.origin===window.location.origin ? url.pathname+url.search : url.href;
-@@ -215,6 +255,55 @@ async function readPrivateStudyProof(value) {
+@@ -215,6 +261,55 @@ async function readPrivateStudyProof(value) {
    if(!size)throw new Error('Proof is empty.');
    return new Blob(chunks,{type:mimeType});
  }
@@ -32022,7 +32028,7 @@ index 30cae9d..3d4d7f7 100644
  
  window.UMP_API = {
  
-@@ -294,10 +383,29 @@ window.UMP_API = {
+@@ -294,10 +389,29 @@ window.UMP_API = {
  
    getPrivateProof(value) { return readPrivateStudyProof(value); },
  
@@ -36267,10 +36273,10 @@ index 34b4943..a0e8b82 100644
    const fileName = safeAnswerFileName(studentId, headers["x-file-name"]);
 diff --git a/lib/chunked-upload.js b/lib/chunked-upload.js
 new file mode 100644
-index 0000000..4451a2b
+index 0000000..2a22a15
 --- /dev/null
 +++ b/lib/chunked-upload.js
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,180 @@
 +/**
 + * Chunked upload sessions — lifts the 10/15 MB single-request ceilings on
 + * study proofs and live-quiz answer sheets (any size, bounded only by the
@@ -36356,7 +36362,13 @@ index 0000000..4451a2b
 +    size,
 +    name: String(name || 'file').slice(0, 200),
 +    mime: String(mime || 'application/octet-stream').slice(0, 120),
-+    headers: headers && typeof headers === 'object' ? headers : {},
++    // Normalise to lowercase keys: Node's raw req.headers are lowercase and the
++    // flow handlers read `headers['x-student-id']` etc. Clients (web + React
++    // Native) send PascalCase (`X-Student-Id`) — without this the final chunk
++    // dispatch saw an empty content-type and rejected every upload with 415.
++    headers: headers && typeof headers === 'object'
++      ? Object.fromEntries(Object.entries(headers).map(([k, v]) => [String(k).toLowerCase(), v]))
++      : {},
 +  }));
 +  const filePath = path.join(dir, 'file');
 +  fs.writeFileSync(filePath, Buffer.alloc(size)); // pre-sized: positional writes
@@ -42074,10 +42086,10 @@ index b544169..911ebd7 100644
  test('rejects unsupported media types', async () => {
 diff --git a/test/chunked-upload.test.mjs b/test/chunked-upload.test.mjs
 new file mode 100644
-index 0000000..72c9e41
+index 0000000..d5ca35f
 --- /dev/null
 +++ b/test/chunked-upload.test.mjs
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,122 @@
 +import assert from 'node:assert/strict';
 +import test from 'node:test';
 +import fs from 'node:fs';
@@ -42165,6 +42177,32 @@ index 0000000..72c9e41
 +  assert.equal(Buffer.compare(viaJson, payload), 0);
 +  assert.throws(() => decodeChunkBody('application/json', Buffer.from('not-json')), (err) => err.status === 400);
 +  assert.throws(() => decodeChunkBody('application/json', Buffer.from(JSON.stringify({ nope: 1 }))), (err) => err.status === 400);
++});
++
++test('init normalises flow headers to lowercase so the final dispatch can read them', () => {
++  _resetForTests();
++  const { uploadId } = initUpload({
++    flow: 'proof',
++    size: 4,
++    name: 'sheet.pdf',
++    mime: 'application/pdf',
++    headers: {
++      'Content-Type': 'application/pdf',
++      'X-File-Name': 'sheet.pdf',
++      'X-Student-Id': 'UMP0001',
++      'X-Session-Password': 'synthetic',
++      'X-Proof-Protocol': 'private-v1',
++    },
++  });
++  const result = writeChunk(uploadId, 0, Buffer.from('abcd'));
++  assert.equal(result.done, true);
++  assert.equal(result.headers['content-type'], 'application/pdf');
++  assert.equal(result.headers['x-student-id'], 'UMP0001');
++  assert.equal(result.headers['x-session-password'], 'synthetic');
++  assert.equal(result.headers['x-proof-protocol'], 'private-v1');
++  assert.equal(result.headers['x-file-name'], 'sheet.pdf');
++  assert.equal(result.headers['X-Student-Id'], undefined, 'client casing must not survive');
++  abortUpload(uploadId);
 +});
 +
 +test('abort is idempotent and cleans the temp dir', () => {
