@@ -1,5 +1,10 @@
 name: Publish APK Live OTA
 
+# workflow_dispatch for manual publishes; push trigger so that whenever the
+# student-gateway patch (which carries the mobile JS APKs receive) lands on
+# main, the OTA actually ships — installed apps would otherwise keep stale JS
+# until someone remembers to press Run. Editing this workflow file itself also
+# fires a run, which is how a already-merged patch gets (re)published.
 on:
   workflow_dispatch:
     inputs:
@@ -7,6 +12,12 @@ on:
         description: "OTA release note"
         required: false
         default: "Chapter Solved Questions (Home + Tracker)"
+  push:
+    branches:
+      - main
+    paths:
+      - ops/student-gateway/**
+      - .github/workflows/publish-apk-ota.yml
 
 permissions:
   contents: read
@@ -66,5 +77,5 @@ jobs:
           npm test
           npm run typecheck || true
           node tools/ota-preflight.cjs --publish || true
-          npx --yes eas-cli@25.2.0 update --channel production --platform android --non-interactive --message "${{ inputs.message || 'Chapter Solved Questions + PDF Viewer Fix' }}"
+          npx --yes eas-cli@25.2.0 update --channel production --platform android --non-interactive --message "${{ inputs.message || 'Any-size uploads: chunked proof + answer transfers (10 MB caps lifted)' }}"
           echo "::notice title=APK Live OTA Published::Successfully published OTA to Expo channel production (runtimeVersion 7be1710a01174bc61c7f6e6e6243247b0b905d68)."
