@@ -16,7 +16,7 @@ import httpx
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from routers.dashboard_access import dashboard_student, own_payload, READ_ACTIONS, WRITE_ACTIONS, deny
 from auth import require_mentor
@@ -2312,7 +2312,10 @@ class SolvedQuestionsRemindBody(BaseModel):
     message: Optional[str] = Field(default=None, max_length=400)
 
 
-SOLVED_CHAPTER_FILE_MAX_BYTES = 15 * 1024 * 1024
+# Inline base64 ceiling ≈ Cloud Run's 32 MB request cap minus base64 overhead.
+# Larger attachments stage through /api/uploads (chunked); storage is chunked
+# (file_chunks) so Mongo's 16 MB document limit no longer binds.
+SOLVED_CHAPTER_FILE_MAX_BYTES = 20 * 1024 * 1024
 SOLVED_CHAPTER_FILE_MIMES = {
     "application/pdf",
     "image/jpeg",
@@ -2324,7 +2327,14 @@ SOLVED_CHAPTER_FILE_MIMES = {
 class SolvedChapterAttachmentInput(BaseModel):
     fileName: str = Field(default="document.pdf", max_length=200)
     mimeType: str = Field(default="application/pdf", max_length=120)
-    base64: str = Field(..., min_length=1, max_length=24 * 1024 * 1024)
+    base64: str = Field(default="", max_length=30_000_000)
+    stagedId: Optional[str] = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _one_source(self):
+        if bool(self.base64) == bool(self.stagedId):
+            raise ValueError("Provide exactly one of base64 or stagedId")
+        return self
 
 
 class CreateSolvedQuestionChapterBody(BaseModel):
@@ -2623,17 +2633,27 @@ async def _store_solved_chapter_attachment(
     attachment: SolvedChapterAttachmentInput,
     now_iso: str,
 ) -> dict:
-    raw_b64 = str(attachment.base64 or "").strip()
-    if "," in raw_b64 and raw_b64.startswith("data:"):
-        raw_b64 = raw_b64.split(",", 1)[1]
-    try:
-        raw_bytes = base64.b64decode(raw_b64)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid {role} file data.") from exc
+    if attachment.stagedId:
+        from routers.chunked_uploads import release_staged, resolve_staged
+
+        staged_path, _meta = resolve_staged(attachment.stagedId)
+        raw_bytes = staged_path.read_bytes()
+        release_staged(attachment.stagedId)
+    else:
+        raw_b64 = str(attachment.base64 or "").strip()
+        if "," in raw_b64 and raw_b64.startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            raw_bytes = base64.b64decode(raw_b64)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid {role} file data.") from exc
+        if len(raw_bytes) > SOLVED_CHAPTER_FILE_MAX_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Single-request uploads accept up to {SOLVED_CHAPTER_FILE_MAX_BYTES // (1024 * 1024)} MB — larger files upload chunked.",
+            )
     if not raw_bytes:
         raise HTTPException(status_code=400, detail=f"{role.capitalize()} file cannot be empty.")
-    if len(raw_bytes) > SOLVED_CHAPTER_FILE_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="Attached file must be 15 MB or smaller.")
 
     mime = str(attachment.mimeType or "").split(";")[0].strip().lower()
     fname = re.sub(r"[^a-zA-Z0-9._ ()\-]", "_", str(attachment.fileName or "").strip())[:180] or f"{role}.pdf"
@@ -2645,7 +2665,17 @@ async def _store_solved_chapter_attachment(
         raise HTTPException(status_code=415, detail="Only PDF, JPG, PNG, or WebP files are supported.")
 
     file_id = f"SQF-{role[0].upper()}-{int(datetime.now(timezone.utc).timestamp() * 1000)}-{hashlib.md5(raw_bytes).hexdigest()[:8]}"
+    from file_chunks import delete_file as delete_stored_file
+
+    replaced = [
+        d["fileId"]
+        async for d in db[SOLVED_CHAPTER_FILES].find(
+            {"chapterId": chapter_id, "role": role}, {"fileId": 1}
+        )
+    ]
     await db[SOLVED_CHAPTER_FILES].delete_many({"chapterId": chapter_id, "role": role})
+    for fid in replaced:
+        await delete_stored_file(db, SOLVED_CHAPTER_FILES, fid)
     await db[SOLVED_CHAPTER_FILES].insert_one(
         {
             "fileId": file_id,
@@ -2654,10 +2684,12 @@ async def _store_solved_chapter_attachment(
             "fileName": fname,
             "mimeType": mime,
             "size": len(raw_bytes),
-            "data": base64.b64encode(raw_bytes).decode("ascii"),
             "createdAt": now_iso,
         }
     )
+    from file_chunks import put_file as put_stored_file
+
+    await put_stored_file(db, SOLVED_CHAPTER_FILES, file_id, raw_bytes)
     return {"fileId": file_id, "fileName": fname, "mimeType": mime, "size": len(raw_bytes)}
 
 
@@ -2944,7 +2976,12 @@ async def delete_solved_question_chapter(
     res = await db[SOLVED_QUESTION_CHAPTERS].delete_one({"chapterId": cid})
     if not res.deleted_count:
         raise HTTPException(status_code=404, detail="Chapter not found.")
+    from file_chunks import delete_file as delete_stored_file
+
+    replaced = [d["fileId"] async for d in db[SOLVED_CHAPTER_FILES].find({"chapterId": cid}, {"fileId": 1})]
     await db[SOLVED_CHAPTER_FILES].delete_many({"chapterId": cid})
+    for fid in replaced:
+        await delete_stored_file(db, SOLVED_CHAPTER_FILES, fid)
     return {"ok": True, "deleted": True, "chapterId": cid}
 
 
@@ -3027,7 +3064,14 @@ async def get_solved_chapter_file(
     if not file_doc:
         raise HTTPException(status_code=404, detail="Attached file not found.")
 
-    raw_bytes = base64.b64decode(file_doc["data"])
+    if file_doc.get("data") is not None:
+        raw_bytes = base64.b64decode(file_doc["data"])  # legacy single-doc store
+    else:
+        from file_chunks import get_file as get_stored_file
+
+        raw_bytes = await get_stored_file(db, SOLVED_CHAPTER_FILES, file_doc["fileId"])
+        if raw_bytes is None:
+            raise HTTPException(status_code=404, detail="File data not found.")
     safe_name = re.sub(r'["\\\r\n]', "_", str(file_doc.get("fileName") or f"{role}.pdf"))
     return Response(
         content=raw_bytes,

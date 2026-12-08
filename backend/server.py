@@ -157,6 +157,11 @@ app.include_router(smart_targets.router)
 from routers import live_quiz
 app.include_router(live_quiz.router)
 
+# Chunked upload staging — lets any single PDF exceed the ~20 MB
+# single-request transport ceiling (see routers/chunked_uploads.py).
+from routers import chunked_uploads
+app.include_router(chunked_uploads.router)
+
 
 # Workbook-only surface; receipt routes and their private test-account gate stay unchanged.
 from routers import workbook_practice

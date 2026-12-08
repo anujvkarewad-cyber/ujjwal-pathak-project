@@ -62,7 +62,12 @@ JOIN_LEAD_MS = 5 * 60 * 1000
 SUBMIT_GRACE_MS = 90 * 1000
 DEFAULT_MAX_PARTICIPANTS = 300
 MAX_ALLOWED_PARTICIPANTS = 500
-PDF_MAX_BYTES = 15 * 1024 * 1024
+# Single-request (inline base64 / multipart) ceiling ≈ Cloud Run's 32 MB
+# request cap minus base64 overhead. Larger PDFs stage through /api/uploads
+# (chunked) and are accepted up to PARSE_MAX_BYTES — parsing loads the whole
+# PDF into memory on a 1 Gi instance, so the processing ceiling is separate.
+PDF_MAX_BYTES = 20 * 1024 * 1024
+PARSE_MAX_BYTES = int(os.environ.get("UMP_PARSE_MAX_MB", "256")) * 1024 * 1024
 
 ALLOWED_GROUPS = ("Group 1", "Group 2", "Both Groups")
 
@@ -400,9 +405,11 @@ class ParsePdfJsonBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     fileName: str = Field(default="daily-mcq.pdf", max_length=240)
     pdfBase64: Optional[str] = None
+    pdfStagedId: Optional[str] = Field(default=None, max_length=64)
     rawText: Optional[str] = Field(default=None, max_length=200_000)
     answerFileName: str = Field(default="", max_length=240)
     answerPdfBase64: Optional[str] = None
+    answerPdfStagedId: Optional[str] = Field(default=None, max_length=64)
     answerRawText: Optional[str] = Field(default=None, max_length=200_000)
     defaultMarks: int = Field(default=1, ge=1, le=20)
 
@@ -411,6 +418,7 @@ class ParseAnswerPdfJsonBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     fileName: str = Field(default="answer-key.pdf", max_length=240)
     pdfBase64: Optional[str] = None
+    pdfStagedId: Optional[str] = Field(default=None, max_length=64)
     rawText: Optional[str] = Field(default=None, max_length=200_000)
     questions: list[dict[str, Any]] = Field(default_factory=list, max_length=200)
 
@@ -863,7 +871,27 @@ def _decode_b64_pdf(raw_b64: str) -> bytes:
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid base64 PDF payload.") from None
     if len(data) > PDF_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="PDF must be under 15 MB.")
+        raise HTTPException(
+            status_code=413,
+            detail=f"Single-request PDFs must be under {PDF_MAX_BYTES // (1024 * 1024)} MB — larger PDFs upload chunked via /api/uploads.",
+        )
+    return data
+
+
+def _read_staged_pdf(staged_id: Optional[str]) -> Optional[bytes]:
+    """Resolve a chunked-upload stagedId to PDF bytes (None when absent)."""
+    if not staged_id:
+        return None
+    from routers.chunked_uploads import release_staged, resolve_staged
+
+    path, _meta = resolve_staged(staged_id)
+    data = path.read_bytes()
+    release_staged(staged_id)
+    if len(data) > PARSE_MAX_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"PDF parsing accepts up to {PARSE_MAX_BYTES // (1024 * 1024)} MB (processing limit). Try a lighter PDF export.",
+        )
     return data
 
 
@@ -889,13 +917,13 @@ async def mentor_parse_pdf_json(
             file_name = str(getattr(upload, "filename", "") or file_name)
             pdf_bytes = await upload.read()
             if len(pdf_bytes) > PDF_MAX_BYTES:
-                raise HTTPException(status_code=413, detail="Questions PDF must be under 15 MB.")
+                raise HTTPException(status_code=413, detail=f"Questions PDF must be under {PDF_MAX_BYTES // (1024 * 1024)} MB.")
         ans_upload = form.get("answerFile")
         if ans_upload is not None and hasattr(ans_upload, "read"):
             answer_file_name = str(getattr(ans_upload, "filename", "") or "answer-key.pdf")
             answer_pdf_bytes = await ans_upload.read()
             if len(answer_pdf_bytes) > PDF_MAX_BYTES:
-                raise HTTPException(status_code=413, detail="Answer Key PDF must be under 15 MB.")
+                raise HTTPException(status_code=413, detail=f"Answer Key PDF must be under {PDF_MAX_BYTES // (1024 * 1024)} MB.")
         raw_text_val = form.get("rawText")
         if raw_text_val:
             raw_text = str(raw_text_val)
@@ -915,8 +943,10 @@ async def mentor_parse_pdf_json(
         default_marks = payload.defaultMarks
         raw_text = payload.rawText
         answer_raw_text = payload.answerRawText
+        pdf_bytes = _read_staged_pdf(payload.pdfStagedId)
         if payload.pdfBase64:
             pdf_bytes = _decode_b64_pdf(payload.pdfBase64)
+        answer_pdf_bytes = _read_staged_pdf(payload.answerPdfStagedId)
         if payload.answerPdfBase64:
             answer_pdf_bytes = _decode_b64_pdf(payload.answerPdfBase64)
 
@@ -956,7 +986,7 @@ async def mentor_parse_answer_pdf(
             answer_file_name = str(getattr(upload, "filename", "") or answer_file_name)
             answer_pdf_bytes = await upload.read()
             if len(answer_pdf_bytes) > PDF_MAX_BYTES:
-                raise HTTPException(status_code=413, detail="Answer Key PDF must be under 15 MB.")
+                raise HTTPException(status_code=413, detail=f"Answer Key PDF must be under {PDF_MAX_BYTES // (1024 * 1024)} MB.")
         raw_text_val = form.get("rawText") or form.get("answerRawText")
         if raw_text_val:
             answer_raw_text = str(raw_text_val)
@@ -973,6 +1003,7 @@ async def mentor_parse_answer_pdf(
         answer_file_name = payload.fileName or answer_file_name
         answer_raw_text = payload.rawText
         existing_questions = [q for q in payload.questions if isinstance(q, dict)]
+        answer_pdf_bytes = _read_staged_pdf(payload.pdfStagedId)
         if payload.pdfBase64:
             answer_pdf_bytes = _decode_b64_pdf(payload.pdfBase64)
 

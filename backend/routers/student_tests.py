@@ -35,9 +35,10 @@ from urllib.parse import parse_qs, urlparse, quote
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from auth import require_mentor
+from file_chunks import get_file as get_stored_file, put_file as put_stored_file
 from db import (
     ANALYTICS_TEST_HISTORY,
     ANSWER_SHEET_FILES,
@@ -556,7 +557,10 @@ async def submit(body: SubmitRequest):
 # --------------------------------------------------------------------------- #
 # Answer-sheet upload (paper tests)
 # --------------------------------------------------------------------------- #
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB — matches the webapp client limit
+# Inline base64 ceiling ≈ Cloud Run's 32 MB request cap minus base64
+# overhead. Larger sheets stage through /api/uploads (chunked) — storage is
+# chunked too (file_chunks), so Mongo's 16 MB document limit no longer binds.
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 ALLOWED_UPLOAD_MIME = {"application/pdf", "image/jpeg", "image/png", "image/webp"}
 
 
@@ -565,9 +569,16 @@ class AnswerSheetUpload(BaseModel):
     studentId: str = Field(min_length=3, max_length=32)
     password: str = Field(min_length=1, max_length=128)
     testId: str = Field(min_length=2, max_length=96)
-    base64: str = Field(min_length=1, max_length=20 * 1024 * 1024)  # ~15 MB base64
+    base64: str = Field(default="", max_length=30_000_000)  # ~20 MB file inline
+    stagedId: Optional[str] = Field(default=None, max_length=64)
     mimeType: str = Field(default="application/pdf", max_length=120)
     filename: str = Field(default="answer-sheet", max_length=200)
+
+    @model_validator(mode="after")
+    def _one_source(self):
+        if bool(self.base64) == bool(self.stagedId):
+            raise ValueError("Provide exactly one of base64 or stagedId")
+        return self
 
 
 @router.post("/upload")
@@ -587,15 +598,25 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
     if not test:
         raise HTTPException(status_code=404, detail="Test nahi mila ya abhi publish nahi hua")
 
-    try:
-        file_bytes = base64.b64decode(body.base64)
-    except Exception:
-        raise HTTPException(status_code=400, detail="File data invalid")
+    if body.stagedId:
+        from routers.chunked_uploads import release_staged, resolve_staged
+
+        staged_path, _meta = resolve_staged(body.stagedId)
+        file_bytes = staged_path.read_bytes()
+        release_staged(body.stagedId)
+    else:
+        try:
+            file_bytes = base64.b64decode(body.base64)
+        except Exception:
+            raise HTTPException(status_code=400, detail="File data invalid")
+        if len(file_bytes) > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Single-request uploads accept up to {MAX_UPLOAD_BYTES // (1024 * 1024)} MB — larger sheets upload chunked.",
+            )
 
     if not file_bytes:
         raise HTTPException(status_code=400, detail="File khali nahi honi chahiye")
-    if len(file_bytes) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File 10 MB se bada nahi hona chahiye")
 
     mime = body.mimeType.split(";")[0].strip().lower()
     if mime not in ALLOWED_UPLOAD_MIME:
@@ -612,12 +633,13 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
                 "filename": body.filename[:200],
                 "mimeType": mime,
                 "size": len(file_bytes),
-                "data": base64.b64encode(file_bytes).decode("ascii"),
                 "createdAt": _now_iso(),
-            }
+            },
+            "$unset": {"data": ""},
         },
         upsert=True,
     )
+    await put_stored_file(db, ANSWER_SHEET_FILES, file_id, file_bytes)
 
     return {
         "ok": True,
@@ -666,7 +688,12 @@ async def get_answer_sheet(file_id: str, request: Request):
         if result.get("success") is not True:
             raise HTTPException(status_code=401, detail="Session expired. Sign in again.")
 
-    file_bytes = base64.b64decode(doc["data"])
+    if doc.get("data") is not None:
+        file_bytes = base64.b64decode(doc["data"])  # legacy single-doc store
+    else:
+        file_bytes = await get_stored_file(db, ANSWER_SHEET_FILES, file_id)
+        if file_bytes is None:
+            raise HTTPException(status_code=404, detail="Answer sheet data nahi mili")
     return Response(
         content=file_bytes,
         media_type=doc["mimeType"],

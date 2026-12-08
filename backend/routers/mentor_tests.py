@@ -24,6 +24,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+
+from routers.chunked_uploads import release_staged, resolve_staged
 import re
 import secrets
 import time
@@ -32,7 +34,7 @@ from typing import Literal, Optional
 
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from auth import require_mentor
 import push as push_service
@@ -49,7 +51,13 @@ TARGET_MAX = 80
 # Dashboard file uploads (question paper / answer sheet). The browser sends
 # base64 to the backend, which hands it to the mentor's Apps Script — the only
 # writer that can create files in his Drive.
-UPLOAD_MAX_BYTES = 10 * 1024 * 1024  # 10 MB, same cap as the app
+# Inline (single-request) uploads are bounded by Cloud Run's 32 MB request
+# cap minus base64 overhead ≈ 20 MB files. Larger files arrive as a stagedId
+# from /api/uploads (chunked) instead.
+UPLOAD_MAX_BYTES = 20 * 1024 * 1024
+# The Drive relay posts base64 JSON to the owner Apps Script, whose incoming
+# payload wall is 50 MB — 34 MB of file leaves headroom for the wrapper.
+RELAY_MAX_BYTES = 34 * 1024 * 1024
 UPLOAD_MIME_OK = {
     "application/pdf": "pdf",
     "image/jpeg": "jpg",
@@ -127,7 +135,14 @@ class TestUploadBody(BaseModel):
     kind: Literal["qp", "as"] = "qp"
     filename: str = Field(min_length=1, max_length=180)
     mimeType: str = Field(default="application/pdf", max_length=100)
-    base64: str = Field(min_length=1)
+    base64: str = Field(default="", max_length=30_000_000)
+    stagedId: Optional[str] = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _one_source(self):
+        if bool(self.base64) == bool(self.stagedId):
+            raise ValueError("Provide exactly one of base64 or stagedId")
+        return self
 
 
 # --------------------------------------------------------------------------- #
@@ -376,19 +391,32 @@ async def upload_test_file(
             detail="Only PDF, JPG or PNG files can be uploaded.",
         )
 
-    raw = body.base64.strip()
-    if raw.startswith("data:") and "," in raw:
-        raw = raw.split(",", 1)[1]
-    try:
-        content = base64.b64decode(raw, validate=True)
-    except (binascii.Error, ValueError):
-        raise HTTPException(status_code=422, detail="The file could not be read. Try again.")
-    if not content:
-        raise HTTPException(status_code=422, detail="The file is empty.")
-    if len(content) > UPLOAD_MAX_BYTES:
+    if body.stagedId:
+        # Chunked path: bytes were assembled on disk by /api/uploads — no
+        # transport ceiling, only the Drive-relay payload wall applies.
+        path, _meta = resolve_staged(body.stagedId)
+        content = path.read_bytes()
+        release_staged(body.stagedId)
+        raw = base64.b64encode(content).decode("ascii")
+    else:
+        raw = body.base64.strip()
+        if raw.startswith("data:") and "," in raw:
+            raw = raw.split(",", 1)[1]
+        try:
+            content = base64.b64decode(raw, validate=True)
+        except (binascii.Error, ValueError):
+            raise HTTPException(status_code=422, detail="The file could not be read. Try again.")
+        if not content:
+            raise HTTPException(status_code=422, detail="The file is empty.")
+        if len(content) > UPLOAD_MAX_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Single-request uploads accept up to {UPLOAD_MAX_BYTES // (1024 * 1024)} MB. Larger files upload through the chunked uploader.",
+            )
+    if len(content) > RELAY_MAX_BYTES:
         raise HTTPException(
             status_code=413,
-            detail=f"File is larger than {UPLOAD_MAX_BYTES // (1024 * 1024)} MB. Compress the PDF and try again.",
+            detail=f"The Drive relay accepts up to {RELAY_MAX_BYTES // (1024 * 1024)} MB. Compress the PDF and try again.",
         )
 
     name = re.sub(r"[^\w.\- ()\[\]]+", "_", body.filename.strip())[:180] or f"test-{body.kind}.{extension}"

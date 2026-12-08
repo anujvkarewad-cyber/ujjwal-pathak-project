@@ -1,4 +1,5 @@
 import { AUTH_EVENT, apiCall, apiUrl, getToken } from './backendClient';
+import { stageFile } from './chunkedUpload';
 
 export const getLiveQuizSettings = () => apiCall('/api/live-quiz/mentor/settings');
 
@@ -14,17 +15,27 @@ export async function parseLiveQuizPdf(
 ) {
   const token = getToken();
   if (file || answerFile) {
-    const fd = new FormData();
-    if (file) fd.append('file', file);
-    if (answerFile) fd.append('answerFile', answerFile);
-    fd.append('defaultMarks', String(defaultMarks || 1));
-    if (rawText) fd.append('rawText', rawText);
-    if (answerRawText) fd.append('answerRawText', answerRawText);
+    // Chunked staging: any-size PDFs (processing ceiling applies at parse).
+    const pdfStagedId = file ? await stageFile(file, { baseUrl: apiUrl('') }) : undefined;
+    const answerPdfStagedId = answerFile
+      ? await stageFile(answerFile, { baseUrl: apiUrl('') })
+      : undefined;
 
     const res = await fetch(apiUrl('/api/live-quiz/mentor/parse-pdf'), {
       method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-      body: fd,
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        fileName: file?.name || 'daily-mcq.pdf',
+        answerFileName: answerFile?.name || '',
+        pdfStagedId,
+        answerPdfStagedId,
+        defaultMarks: Number(defaultMarks) || 1,
+        rawText: rawText || undefined,
+        answerRawText: answerRawText || undefined,
+      }),
     });
     if (res.status === 401) {
       window.dispatchEvent(new CustomEvent(AUTH_EVENT));
@@ -54,15 +65,19 @@ export async function parseLiveQuizAnswerPdf(
 ) {
   const token = getToken();
   if (answerFile) {
-    const fd = new FormData();
-    fd.append('file', answerFile);
-    fd.append('questions', JSON.stringify(questions || []));
-    if (rawText) fd.append('rawText', rawText);
-
+    const pdfStagedId = await stageFile(answerFile, { baseUrl: apiUrl('') });
     const res = await fetch(apiUrl('/api/live-quiz/mentor/parse-answer-pdf'), {
       method: 'POST',
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-      body: fd,
+      headers: {
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        fileName: answerFile.name || 'answer-key.pdf',
+        pdfStagedId,
+        rawText: rawText || undefined,
+        questions: questions || [],
+      }),
     });
     if (res.status === 401) {
       window.dispatchEvent(new CustomEvent(AUTH_EVENT));

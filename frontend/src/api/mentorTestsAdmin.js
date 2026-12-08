@@ -8,8 +8,11 @@
 // Script. Students read the published test from the backend, so nothing here
 // depends on the Sheet.
 import { apiCall } from './backendClient';
+import { stageFile } from './chunkedUpload';
 
-export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB — same cap as the app
+// Legacy single-request cap (kept for callers that still inline base64);
+// uploadTestFile now stages through /api/uploads and has no size ceiling.
+export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
 export const listMentorTests = () => apiCall('/api/mentor/tests');
 
@@ -56,14 +59,18 @@ export const formatBytes = (bytes) => {
  * Upload one file (question paper / answer sheet).
  * Returns { fileId, viewUrl, downloadUrl, fileName, bytes }.
  */
-export async function uploadTestFile({ kind, file }) {
+export async function uploadTestFile({ kind, file, onProgress }) {
   if (!file) throw new Error('Choose a file first.');
-  if (file.size > MAX_UPLOAD_BYTES) {
-    throw new Error('File is larger than 10 MB. Compress the PDF and try again.');
-  }
-  const { base64, mimeType } = await readFileAsBase64(file);
+  // Chunked staging: no client-side size ceiling (any size the Drive relay
+  // accepts — 34 MB — goes through; single-request base64 is the old path).
+  const stagedId = await stageFile(file, { onProgress });
   return apiCall('/api/mentor/tests/upload', {
     method: 'POST',
-    body: { kind, filename: file.name || `${kind}.pdf`, mimeType, base64 },
+    body: {
+      kind,
+      filename: file.name || `${kind}.pdf`,
+      mimeType: file.type || 'application/pdf',
+      stagedId,
+    },
   });
 }
