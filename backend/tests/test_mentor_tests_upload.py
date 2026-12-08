@@ -102,7 +102,7 @@ def test_upload_rejects_unexpected_file_types(client, mentor_headers):
     assert "PDF, JPG or PNG" in res.json()["detail"]
 
 
-def test_upload_rejects_files_over_the_ten_megabyte_cap(client, mentor_headers, monkeypatch):
+def test_upload_rejects_files_over_the_single_request_cap(client, mentor_headers, monkeypatch):
     monkeypatch.setattr(mentor_tests, "UPLOAD_MAX_BYTES", 8)  # smaller than the tiny pdf
     res = client.post(
         "/api/mentor/tests/upload",
@@ -110,7 +110,8 @@ def test_upload_rejects_files_over_the_ten_megabyte_cap(client, mentor_headers, 
         json={"kind": "qp", "filename": "big.pdf", "mimeType": "application/pdf", "base64": TINY_PDF},
     )
     assert res.status_code == 413
-    assert "larger than" in res.json()["detail"]
+    assert "Single-request" in res.json()["detail"]
+    assert "chunked" in res.json()["detail"]
 
 
 def test_upload_reports_apps_script_errors_without_crashing(client, mentor_headers, monkeypatch):

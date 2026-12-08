@@ -183,11 +183,15 @@ def test_retrieve_unknown_file(client, mentor_headers):
     assert res.status_code == 404
 
 
-def test_upload_rejects_oversized_file(client, mentor_headers):
+def test_upload_rejects_oversized_file(client, mentor_headers, monkeypatch):
+    import routers.student_tests as student_tests_mod
+
     _seed_paper_test()
     _seed_student(client, mentor_headers, "UMP0007", "pass-123")
 
-    # 11 MB of data → exceeds the 10 MB limit
+    # Cap now sits at the single-request transport ceiling (20 MB); shrink it
+    # to prove the guard still fires (bigger files go through /api/uploads).
+    monkeypatch.setattr(student_tests_mod, "MAX_UPLOAD_BYTES", 8)
     big = b"x" * (11 * 1024 * 1024)
     res = client.post("/api/student-tests/upload", json={
         "studentId": "UMP0007",
@@ -198,3 +202,4 @@ def test_upload_rejects_oversized_file(client, mentor_headers):
         "filename": "big.pdf",
     })
     assert res.status_code == 413
+    assert "Single-request" in res.json()["detail"]
