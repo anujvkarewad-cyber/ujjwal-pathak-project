@@ -36267,10 +36267,10 @@ index 34b4943..a0e8b82 100644
    const fileName = safeAnswerFileName(studentId, headers["x-file-name"]);
 diff --git a/lib/chunked-upload.js b/lib/chunked-upload.js
 new file mode 100644
-index 0000000..da4399d
+index 0000000..4451a2b
 --- /dev/null
 +++ b/lib/chunked-upload.js
-@@ -0,0 +1,154 @@
+@@ -0,0 +1,174 @@
 +/**
 + * Chunked upload sessions — lifts the 10/15 MB single-request ceilings on
 + * study proofs and live-quiz answer sheets (any size, bounded only by the
@@ -36416,6 +36416,26 @@ index 0000000..da4399d
 +  return { done: true, flow: session.flow, bytes, ...meta };
 +}
 +
++/**
++ * Chunk bodies arrive as raw bytes (web fetch) or as JSON {data: base64}
++ * (React Native, which slices files into base64 strings). Both wire shapes
++ * assemble to the same bytes; writeChunk's exact-size check catches any
++ * base64 corruption.
++ */
++export function decodeChunkBody(contentType, raw) {
++  if (String(contentType || '').includes('application/json')) {
++    let parsed = null;
++    try {
++      parsed = JSON.parse(raw.toString('utf8'));
++    } catch { parsed = null; }
++    if (!parsed || typeof parsed.data !== 'string') {
++      throw Object.assign(new Error('JSON chunks must be {data: base64}.'), { status: 400 });
++    }
++    return Buffer.from(parsed.data, 'base64');
++  }
++  return raw;
++}
++
 +export function abortUpload(uploadId) {
 +  if (isUploadId(uploadId)) drop(uploadId);
 +  return { ok: true };
@@ -36505,6 +36525,194 @@ index 34da2f5..1df450d 100644
 +    return{status:200,body:{protocol:PRIVATE_PROOF_PROTOCOL,private:true,maxBytes:ABSOLUTE_PROOF_MAX}};
    }
  }
+diff --git a/mobile/src/api/client.ts b/mobile/src/api/client.ts
+index 039f95b..2320c8d 100644
+--- a/mobile/src/api/client.ts
++++ b/mobile/src/api/client.ts
+@@ -13,6 +13,12 @@ const PRIVATE_ACTIONS = new Set(['getStats','getStudyLog','getSolvedQuestions','
+ 
+ const MODE_STORAGE_KEY = 'ump_api_mode_v2';
+ 
++// Proof transfers above the gateway's chunk size (8 MiB) switch to the
++// chunked /api/upload protocol; anything larger than the server-advertised
++// maxBytes is rejected before a single byte leaves the phone.
++const PROOF_CHUNK_THRESHOLD_BYTES = 8 * 1024 * 1024;
++const PROOF_CHUNK_TIMEOUT_MS = 120_000;
++
+ /**
+  * React Native's fetch implementation can cancel otherwise healthy Android
+  * requests before response.json() runs (the affected devices report
+@@ -28,7 +34,7 @@ function postJsonNative<T>(
+   timeoutMs: number,
+   studyLogWrite = false,
+   actorHeaders: Record<string,string> = {},
+-  method: 'POST' | 'GET' = 'POST',
++  method: 'POST' | 'GET' | 'PUT' = 'POST',
+ ): Promise<NativeJsonResponse<T>> {
+   return new Promise((resolve, reject) => {
+     const xhr = new XMLHttpRequest();
+@@ -234,67 +240,110 @@ class ApiClient {
+     const ready=await getSavedSession();
+     if(epoch!==getSessionGeneration() || ready?.studentId!==actor.studentId || ready?.password!==actor.password) throw new Error('Student session changed. Keep your draft.');
+     const support=capability.data as unknown as {protocol?:string;private?:boolean;maxBytes?:number};
+-    if(capability.status!==200 || support.protocol!=='private-v1' || support.private!==true || support.maxBytes!==10*1024*1024) throw new Error('Private proof upload is unavailable. Keep your draft; no file was uploaded.');
++    const maxBytes = Number(support?.maxBytes) || 0;
++    if(capability.status!==200 || support.protocol!=='private-v1' || support.private!==true || !Number.isFinite(maxBytes) || maxBytes<=0) throw new Error('Private proof upload is unavailable. Keep your draft; no file was uploaded.');
+ 
+       // file:// URIs that uploadAsync cannot stream must fail with student
+       // guidance, not the raw native "uploadTaskStartAsync" rejection.
+       const localFile = await FileSystem.getInfoAsync(input.fileUri);
+       if (!localFile.exists) throw new Error('The proof photo was cleared by your phone before upload. Attach it again, then submit once more.');
+-
+-    // Stream from app-owned storage in native code. Loading the whole proof into a
+-    // JavaScript ArrayBuffer made low-memory/older Android phones hang or lose
+-    // the picked file before the request ever reached Cloud Run.
+-    const uploadTask = FileSystem.createUploadTask(config.proofUploadUrl, input.fileUri, {
+-      httpMethod: 'PUT',
+-      uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
+-      mimeType: input.mimeType,
+-      headers: {
+-        'Content-Type': input.mimeType,
+-        'X-Student-Id': input.studentId,
+-        'X-Session-Password': input.password,
+-        'X-File-Name': encodeURIComponent(input.fileName),
+-        'X-Proof-Protocol': 'private-v1',
+-      },
+-    });
++    const size = Number(('size' in localFile && localFile.size) || 0);
++    // Old gateways advertise the historical10 MB single-shot ceiling; the
++    // chunked gateway advertises the protocol ceiling (4 GB). Either way the
++    // server's number is the contract — no client-side10 MB hardcoding.
++    if (size > maxBytes) throw new Error(`Study proof must be ${Math.floor(maxBytes / (1024 * 1024))} MB or smaller.`);
++
++    const proofHeaders = {
++      'Content-Type': input.mimeType,
++      'X-Student-Id': input.studentId,
++      'X-Session-Password': input.password,
++      'X-File-Name': encodeURIComponent(input.fileName),
++      'X-Proof-Protocol': 'private-v1',
++    };
++    const gateway = config.proofUploadUrl.replace(/\/proof-upload$/, '');
++    let status = 0;
++    let result: { success?: boolean; ok?: boolean; proofUrl?: string; error?: string } = {};
++
++    if (size > PROOF_CHUNK_THRESHOLD_BYTES) {
++      // Any-size transfer: init, then JSON {data:base64} PUT chunks. The
++      // gateway assembles positionally and dispatches the same private proof
++      // handler on the final chunk, answering with its legacy-shaped result.
++      const init = await postJsonNative<{ uploadId?: string; chunkSize?: number; chunks?: number }>(
++        `${gateway}/api/upload/init`,
++        { flow: 'proof', size, name: input.fileName, mime: input.mimeType, headers: proofHeaders },
++        config.requestTimeoutMs, false, {}, 'POST');
++      const plan = init.data as unknown as { uploadId?: string; chunkSize?: number; chunks?: number; error?: string };
++      if (init.status !== 200 || !plan?.uploadId || !plan.chunkSize || !plan.chunks) {
++        throw new Error(plan?.error || 'Upload could not start. Check your connection and try again.');
++      }
++      for (let index = 0; index < plan.chunks; index += 1) {
++        const live = await getSavedSession();
++        if (epoch !== getSessionGeneration() || live?.studentId !== actor.studentId || live?.password !== actor.password) throw new Error('Student session changed. Keep your draft.');
++        const position = index * plan.chunkSize;
++        const length = Math.min(plan.chunkSize, size - position);
++        const slice = await FileSystem.readAsStringAsync(input.fileUri, { encoding: 'base64', position, length });
++        const chunk = await postJsonNative<{ done?: boolean; error?: string }>(
++          `${gateway}/api/upload/chunk`,
++          { data: slice },
++          PROOF_CHUNK_TIMEOUT_MS, false,
++          { 'X-Upload-Id': plan.uploadId, 'X-Upload-Index': String(index) }, 'PUT');
++        if ((chunk.data as { done?: boolean })?.done !== false) {
++          status = chunk.status;
++          result = chunk.data as unknown as typeof result;
++          break;
++        }
++        if (index === plan.chunks - 1) throw new Error('Upload ended unexpectedly. Check your connection, then try again.');
++      }
++      if (!status) throw new Error('Upload ended unexpectedly. Check your connection, then try again.');
++    } else {
++      // Small files keep the proven native single-shot stream (no temp copies,
++      // no extra round trips) — bounded by the gateway's30 MB request cap.
++      const uploadTask = FileSystem.createUploadTask(config.proofUploadUrl, input.fileUri, {
++        httpMethod: 'PUT',
++        uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
++        mimeType: input.mimeType,
++        headers: proofHeaders,
++      });
+       const upload = uploadTask.uploadAsync();
+-    let timer: ReturnType<typeof setTimeout> | undefined;
+-    const timeout = new Promise<never>((_, reject) => {
+-      timer = setTimeout(() => {
+-        void uploadTask.cancelAsync();
+-        reject(new Error('Proof upload outcome is unknown. Keep your draft and check before retrying.'));
+-      }, 90_000);
+-    });
+-
+-    try {
+-      let response;
++      let timer: ReturnType<typeof setTimeout> | undefined;
++      const timeout = new Promise<never>((_, reject) => {
++        timer = setTimeout(() => {
++          void uploadTask.cancelAsync();
++          reject(new Error('Proof upload outcome is unknown. Keep your draft and check before retrying.'));
++        }, 90_000);
++      });
+       try {
+-        response = await Promise.race([upload, timeout]);
+-      } catch (nativeErr) {
+-        const raw = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+-        if (/doesn'?t exist|does not exist|ENOENT|uploadTaskStartAsync/i.test(raw)) {
+-          throw new Error('The proof photo was cleared by your phone before upload. Attach it again, then submit once more.');
++        let response;
++        try {
++          response = await Promise.race([upload, timeout]);
++        } catch (nativeErr) {
++          const raw = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
++          if (/doesn'?t exist|does not exist|ENOENT|uploadTaskStartAsync/i.test(raw)) {
++            throw new Error('The proof photo was cleared by your phone before upload. Attach it again, then submit once more.');
++          }
++          throw nativeErr;
+         }
+-        throw nativeErr;
+-      }
+-      if (!response) throw new Error('Proof upload was cancelled. Please select the file again.');
+-      const active = await getSavedSession();
+-      if (epoch !== getSessionGeneration() || active?.studentId !== actor.studentId || active?.password !== actor.password) throw new Error('Student session changed. Keep your draft.');
+-      if (response.status === 401 || response.status === 403) {
+-        await clearSavedSession();
+-        throw new Error('Student session unavailable. Keep your draft and sign in again.');
++        if (!response) throw new Error('Proof upload was cancelled. Please select the file again.');
++        status = response.status;
++        try { result = JSON.parse(response.body || '{}') as typeof result; }
++        catch { throw new Error('Proof upload outcome is unknown. Keep your draft and check before retrying.'); }
++      } finally {
++        if (timer) clearTimeout(timer);
+       }
+-      let result: { success?: boolean; ok?: boolean; proofUrl?: string; error?: string } = {};
+-      try { result = JSON.parse(response.body || '{}') as typeof result; }
+-      catch { throw new Error('Proof upload outcome is unknown. Keep your draft and check before retrying.'); }
+-      if (response.status < 200 || response.status >= 300 || result.success !== true || result.ok === false || result.error || typeof result.proofUrl !== 'string' || !result.proofUrl.trim()) {
+-        throw new Error(result.error || `Proof upload failed (${response.status}).`);
+-      }
+-      const proof=new URL(result.proofUrl,config.proofUploadUrl);
+-      if(proof.origin!==new URL(config.proofUploadUrl).origin || proof.pathname!=='/api/proof-file' || proof.username || proof.password || proof.hash || [...proof.searchParams.keys()].some(k=>k!=='fileId') || proof.searchParams.getAll('fileId').length!==1) throw new Error('Private proof was not acknowledged. Keep your draft.');
+-      return { proofUrl: proof.pathname+proof.search };
+-    } finally {
+-      if (timer) clearTimeout(timer);
+     }
++
++    const active = await getSavedSession();
++    if (epoch !== getSessionGeneration() || active?.studentId !== actor.studentId || active?.password !== actor.password) throw new Error('Student session changed. Keep your draft.');
++    if (status === 401 || status === 403) {
++      await clearSavedSession();
++      throw new Error('Student session unavailable. Keep your draft and sign in again.');
++    }
++    if (status < 200 || status >= 300 || result.success !== true || result.ok === false || result.error || typeof result.proofUrl !== 'string' || !result.proofUrl.trim()) {
++      throw new Error(result.error || `Proof upload failed (${status}).`);
++    }
++    const proof=new URL(result.proofUrl,config.proofUploadUrl);
++    if(proof.origin!==new URL(config.proofUploadUrl).origin || proof.pathname!=='/api/proof-file' || proof.username || proof.password || proof.hash || [...proof.searchParams.keys()].some(k=>k!=='fileId') || proof.searchParams.getAll('fileId').length!==1) throw new Error('Private proof was not acknowledged. Keep your draft.');
++    return { proofUrl: proof.pathname+proof.search };
+   }
+ 
+   async addStudyLog(studentId: string, entry: StudyLogPayload): Promise<ApiSuccess> {
 diff --git a/mobile/src/components/ExemptionPrompt.tsx b/mobile/src/components/ExemptionPrompt.tsx
 new file mode 100644
 index 0000000..2e280b9
@@ -37122,6 +37330,44 @@ index bf76f27..e1ea29c 100644
      /** Server clock at list time, used to correct device skew. */
      serverNow?: number;
    };
+diff --git a/mobile/src/screens/AddStudyLogScreen.tsx b/mobile/src/screens/AddStudyLogScreen.tsx
+index aacdfc5..43a65e3 100644
+--- a/mobile/src/screens/AddStudyLogScreen.tsx
++++ b/mobile/src/screens/AddStudyLogScreen.tsx
+@@ -29,9 +29,9 @@ const ownDrafts = new Map<string, LocalDraft>();
+ const subjectsList = ['Accounts', 'Law', 'DT', 'GST', 'Costing', 'Audit', 'FM', 'SM', 'Revision', 'Mock Test', 'Question Bank Practice'];
+ const reasons = ['Health Issue', 'Family Function', 'Office / Job', 'College', 'Travelling', 'Power / Internet Issue', 'Personal Work', 'Low Motivation', 'Other'];
+ const supportOptions = ['No', 'Subject Doubt', 'Time Management', 'Motivation', 'Study Planning', 'Personal Discussion'];
+-// Cloud Run accepts the original binary and enforces the same limit/type list.
+-// Keep this in sync with lib/proof-upload.js.
+-const MAX_PROOF_BYTES = 10 * 1024 * 1024;
++// Cloud Run accepts the original binary and enforces the mime-type list.
++// Keep this in sync with lib/proof-upload.js. Size has no client-side cap:
++// files above the gateway chunk size (8 MiB) upload through /api/upload.
+ const PROOF_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+ const proofMimeType = (name: string, reported?: string | null) => {
+   const mime = String(reported || '').split(';')[0].toLowerCase();
+@@ -118,11 +118,6 @@ export const AddStudyLogScreen = ({ navigation }: Props) => {
+       const info = await FileSystem.getInfoAsync(uri);
+       if (!info.exists) throw new Error('The selected proof could not be read. Choose it again from Downloads or Gallery.');
+       const size = Number(('size' in info && info.size) || asset.size || 0);
+-      if (size > MAX_PROOF_BYTES) {
+-        setProof(null);
+-        setError('Study proof must be 10 MB or smaller.');
+-        return;
+-      }
+       if (size <= 0) throw new Error('The selected proof is empty or unreadable. Choose another file.');
+       setProof({ uri, name: asset.name, mimeType, size });
+     } catch (error) {
+@@ -262,7 +257,7 @@ export const AddStudyLogScreen = ({ navigation }: Props) => {
+                   <View style={styles.uploadIcon}><Ionicons name={proof ? 'checkmark' : 'cloud-upload-outline'} size={24} color={proof ? colors.success : colors.primary} /></View>
+                   <View style={styles.uploadBody}>
+                     <Text style={styles.uploadTitle} numberOfLines={1}>{proof?.name || 'Choose a photo or PDF'}</Text>
+-                    <Text style={styles.uploadText}>{proof ? `${(proof.size / 1024 / 1024).toFixed(2)} MB selected` : 'Maximum file size: 10 MB'}</Text>
++                    <Text style={styles.uploadText}>{proof ? `${(proof.size / 1024 / 1024).toFixed(2)} MB selected` : 'Any size — large files upload in parts'}</Text>
+                   </View>
+                   <Ionicons name="chevron-forward" size={19} color={colors.muted} />
+                 </Pressable>
 diff --git a/mobile/src/screens/DailyTargetScreen.tsx b/mobile/src/screens/DailyTargetScreen.tsx
 index 469df52..45c1d1b 100644
 --- a/mobile/src/screens/DailyTargetScreen.tsx
@@ -37393,6 +37639,28 @@ index bb7f7e4..9c60693 100644
                </View>
              </View>
            </View>
+diff --git a/mobile/src/screens/MentorTestScreen.tsx b/mobile/src/screens/MentorTestScreen.tsx
+index bb7e097..d3ca0fa 100644
+--- a/mobile/src/screens/MentorTestScreen.tsx
++++ b/mobile/src/screens/MentorTestScreen.tsx
+@@ -214,13 +214,14 @@ export const MentorTestScreen = () => {
+       const info = await LegacyFileSystem.getInfoAsync(uri);
+       const size = (info as { size?: number }).size || 0;
+       if (size > MAX_UPLOAD_BYTES) {
+-        setUploadError('File is larger than 10 MB. Photograph fewer pages or compress the PDF, then try again.');
++        setUploadError('File is larger than 34 MB. Photograph fewer pages or compress the PDF, then try again.');
+         return;
+       }
+       setUploadSize(`${(size / (1024 * 1024)).toFixed(1)} MB`);
+       setUploading(true);
+-      const base64 = await LegacyFileSystem.readAsStringAsync(uri, { encoding: LegacyFileSystem.EncodingType.Base64 });
+-      const url = await uploadAnswerSheet({ base64, mimeType: mime, filename: name });
++      // Hand the file URI straight to the uploader: slices go as 8 MiB chunks,
++      // so the whole PDF is never held in memory as one base64 string.
++      const url = await uploadAnswerSheet({ uri, size, mimeType: mime, filename: name });
+       setAnswerUrl(url);
+     } catch (e) {
+       setUploadError(e instanceof Error ? `Upload failed: ${e.message}` : 'Upload failed. Try again.');
 diff --git a/mobile/src/screens/NotesScreen.tsx b/mobile/src/screens/NotesScreen.tsx
 index 7eb0bc3..d213107 100644
 --- a/mobile/src/screens/NotesScreen.tsx
@@ -37471,7 +37739,7 @@ index 16ca59d..b06439e 100644
  
          <Text style={styles.sectionTitle}>WhatsApp</Text>
 diff --git a/mobile/src/screens/SolvedQuestionsScreen.tsx b/mobile/src/screens/SolvedQuestionsScreen.tsx
-index b4cbf99..f83ef67 100644
+index b4cbf99..1bbb0da 100644
 --- a/mobile/src/screens/SolvedQuestionsScreen.tsx
 +++ b/mobile/src/screens/SolvedQuestionsScreen.tsx
 @@ -20,11 +20,17 @@ import {
@@ -37493,7 +37761,17 @@ index b4cbf99..f83ef67 100644
  import { getSavedSession, getSessionGeneration } from '../storage/session';
  import { colors, radius, shadow, spacing } from '../theme';
  import type { SolvedAssignedChapter, SolvedQuestionsSummary } from '../types';
-@@ -92,6 +98,12 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+@@ -33,7 +39,8 @@ type Props = NativeStackScreenProps<RootStackParamList, 'SolvedQuestions'>;
+ type PickedProof = { uri: string; name: string; mimeType: string; size: number };
+ 
+ export const SOLVED_SUBJECTS = ['Accounts', 'Law', 'DT', 'GST', 'Costing', 'Audit', 'FM', 'SM'] as const;
+-const MAX_PROOF_BYTES = 10 * 1024 * 1024;
++// No client-side size cap: files above the gateway chunk size (8 MiB)
++// upload through /api/upload (staged chunks), same as study-log proofs.
+ const PROOF_MIME_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+ 
+ const proofMimeType = (name: string, reported?: string | null) => {
+@@ -92,6 +99,12 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
    const [refreshing, setRefreshing] = useState(false);
    const [error, setError] = useState('');
    const [subjectFilter, setSubjectFilter] = useState<string>(route.params?.subject || 'All');
@@ -37506,7 +37784,7 @@ index b4cbf99..f83ef67 100644
    const [proofViewer, setProofViewer] = useState<PrivateProof | null>(null);
  
    // Submit modal state
-@@ -164,7 +176,8 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+@@ -164,7 +177,8 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
    }, [openSubmitModal, route.params?.chapterId, summary.assignedChapters]);
  
    const assigned = useMemo(
@@ -37516,7 +37794,7 @@ index b4cbf99..f83ef67 100644
      [summary.assignedChapters],
    );
    const completedCount = useMemo(() => assigned.filter((c) => c.submitted).length, [assigned]);
-@@ -187,6 +200,7 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+@@ -187,6 +201,7 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
      (summary.entries || []).forEach((dayEntry) => {
        (dayEntry.items || []).forEach((item) => {
          if (subjectFilter !== 'All' && item.subject !== subjectFilter) return;
@@ -37524,7 +37802,19 @@ index b4cbf99..f83ef67 100644
          out.push({
            date: dayEntry.date,
            subject: item.subject,
-@@ -250,6 +264,19 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+@@ -226,11 +241,6 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+       const info = await FileSystem.getInfoAsync(uri);
+       if (!info.exists) throw new Error('Selected sheet file could not be read. Choose it again.');
+       const size = Number(('size' in info && info.size) || asset.size || 0);
+-      if (size > MAX_PROOF_BYTES) {
+-        setPickedProof(null);
+-        setSubmitError('Practice sheet proof must be 10 MB or smaller.');
+-        return;
+-      }
+       if (size <= 0) throw new Error('Selected file is empty. Choose another file.');
+       setPickedProof({ uri, name: asset.name, mimeType, size });
+     } catch (err) {
+@@ -250,6 +260,19 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
        setSubmitError('Enter how many questions you solved (1 to 500).');
        return;
      }
@@ -37544,7 +37834,7 @@ index b4cbf99..f83ef67 100644
      setSubmitError('');
      setSubmitting(true);
      try {
-@@ -296,10 +323,20 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+@@ -296,10 +319,20 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
        if (!res || res.success === false) {
          throw new Error(res?.message || 'Could not submit solved questions.');
        }
@@ -37567,7 +37857,7 @@ index b4cbf99..f83ef67 100644
      } catch (err) {
        setSubmitError(err instanceof Error ? err.message : 'Could not submit solved questions.');
      } finally {
-@@ -307,6 +344,18 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+@@ -307,6 +340,18 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
      }
    };
  
@@ -37586,7 +37876,7 @@ index b4cbf99..f83ef67 100644
    const viewProof = async (value: string) => {
      try {
        if (isPrivateProofLink(value)) {
-@@ -407,7 +456,7 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+@@ -407,7 +452,7 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
          </View>
  
          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterRow}>
@@ -37595,7 +37885,7 @@ index b4cbf99..f83ef67 100644
              <Chip
                key={subj}
                label={subj === 'All' ? 'All Subjects' : subj}
-@@ -461,6 +510,61 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+@@ -461,6 +506,61 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
                      .join(' · ') || 'Assigned by Mentor'}
                  </Text>
  
@@ -37657,7 +37947,7 @@ index b4cbf99..f83ef67 100644
                  <View style={styles.chapterActions}>
                    {ch.proofUrl ? (
                      <Pressable style={styles.proofLink} onPress={() => void viewProof(ch.proofUrl!)}>
-@@ -570,12 +674,38 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+@@ -570,12 +670,38 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
                  <View style={styles.selectedChapterBox}>
                    <Text style={styles.selectedChapterSubj}>{selectedMentorChapter.subject}</Text>
                    <Text style={styles.selectedChapterTitle}>{selectedMentorChapter.chapterName}</Text>
@@ -37697,7 +37987,7 @@ index b4cbf99..f83ef67 100644
                        <Chip
                          key={subj}
                          label={subj}
-@@ -616,7 +746,13 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+@@ -616,11 +742,17 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
                  placeholder="Any doubt or tricky question numbers"
                />
  
@@ -37712,7 +38002,12 @@ index b4cbf99..f83ef67 100644
                <Pressable style={styles.proofPicker} onPress={() => void chooseProof()}>
                  <Ionicons name="attach" size={19} color={colors.primary} />
                  <Text style={styles.proofPickerText} numberOfLines={1}>
-@@ -791,6 +927,76 @@ const styles = StyleSheet.create({
+-                  {pickedProof ? pickedProof.name : 'Attach solved sheet photo or PDF (max 10 MB)'}
++                  {pickedProof ? pickedProof.name : 'Attach solved sheet photo or PDF (any size)'}
+                 </Text>
+                 {pickedProof ? (
+                   <Pressable onPress={() => setPickedProof(null)} hitSlop={8}>
+@@ -791,6 +923,76 @@ const styles = StyleSheet.create({
    },
    selectedChapterSubj: { fontSize: 11, fontWeight: '900', color: colors.primary },
    selectedChapterTitle: { fontSize: 14.5, fontWeight: '800', color: colors.ink },
@@ -39551,6 +39846,147 @@ index 0000000..b5a2698
 +  await persist(next);
 +  return next;
 +}
+diff --git a/mobile/src/services/mentorTests.ts b/mobile/src/services/mentorTests.ts
+index 4ae34e8..d17368c 100644
+--- a/mobile/src/services/mentorTests.ts
++++ b/mobile/src/services/mentorTests.ts
+@@ -1,4 +1,6 @@
+ import { getSavedSession, getSessionGeneration } from '../storage/session';
++import * as LegacyFileSystem from 'expo-file-system/legacy';
++import { config } from '../config';
+ 
+ /**
+  * Native Mentor Tests flow (v1.15.0).
+@@ -12,8 +14,12 @@ const PYTHON_BACKEND = 'https://ujjwal-pathak-app-566076646952.asia-south1.run.a
+ const APPS_SCRIPT_URL =
+   'https://script.google.com/macros/s/AKfycbzyfWa8agayMB0XLjkbfhfj2MdIRElAiY2Wnd7-eQKd1zlMl099ky6Cif06TWydzr8D/exec';
+ 
+-export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // Apps Script times out above this (web parity)
++// Google's Apps Script incoming-payload wall (~50 MB) leaves ~34 MB of file
++// after base64 + wrapper overhead — the same ceiling lib/answer-upload.js
++// enforces on the web relay path. Bigger files are rejected before upload.
++export const MAX_UPLOAD_BYTES = 34 * 1024 * 1024;
+ export const UPLOAD_TIMEOUT_MS = 120 * 1000; // Bound the Apps Script round-trip (base64 -> Drive).
++const ANSWER_CHUNK_TIMEOUT_MS = 120 * 1000; // Per-slice bound on the chunked gateway path.
+ 
+ export type MentorTest = {
+   id: string;
+@@ -192,7 +198,9 @@ export async function submitMcqAnswers(opts: {
+ 
+ /** Direct Apps Script base64 upload (same payload shape as the web app). Returns the Drive share URL. */
+ export async function uploadAnswerSheet(opts: {
+-  base64: string;
++  base64?: string;
++  uri?: string;
++  size?: number;
+   mimeType: string;
+   filename: string;
+ }): Promise<string> {
+@@ -203,6 +211,95 @@ export async function uploadAnswerSheet(opts: {
+     return generation === getSessionGeneration() && current?.studentId === actor.studentId && current?.password === actor.password;
+   };
+   if (!await stillOwner()) throw new Error('Session changed. Keep the original file.');
++
++  const size = opts.uri
++    ? Math.max(0, Number(opts.size) || 0)
++    : Math.ceil(((opts.base64 || '').replace(/=+$/, '').length * 3) / 4);
++  if (size > MAX_UPLOAD_BYTES) {
++    throw new Error('File is larger than 34 MB. Photograph fewer pages or compress the PDF, then try again.');
++  }
++
++  // Chunked path: the phone never materialises the whole file as one base64
++  // string. Slices (8 MiB) ride JSON {data:base64} PUTs to the gateway, which
++  // assembles them and relays to Apps Script on the final chunk — the same
++  // relay the web app uses, with Google's payload wall enforced there.
++  if (opts.uri) {
++    if (!config.gatewayOrigin) throw new Error('Upload is not configured for this build.');
++    const flowHeaders = {
++      'X-Student-Id': actor.studentId,
++      'X-Session-Password': actor.password,
++      'X-File-Name': encodeURIComponent(opts.filename),
++      'Content-Type': opts.mimeType,
++    };
++    const initController = new AbortController();
++    const initTimer = setTimeout(() => initController.abort(), UPLOAD_TIMEOUT_MS);
++    let initRes: Response;
++    try {
++      initRes = await fetch(`${config.gatewayOrigin}/api/upload/init`, {
++        method: 'POST',
++        headers: { 'Content-Type': 'application/json' },
++        body: JSON.stringify({ flow: 'answer', size, name: opts.filename, mime: opts.mimeType, headers: flowHeaders }),
++        signal: initController.signal,
++      });
++    } catch (e) {
++      if (initController.signal.aborted) throw new Error('Upload could not start. Check your connection, then try again.');
++      throw e;
++    } finally {
++      clearTimeout(initTimer);
++    }
++    const plan = await initRes.json().catch(() => null) as { uploadId?: string; chunkSize?: number; chunks?: number; error?: string } | null;
++    if (!initRes.ok || !plan?.uploadId || !plan.chunkSize || !plan.chunks) {
++      throw new Error(plan?.error || 'Upload could not start. Check your connection, then try again.');
++    }
++    let final: { ok: boolean; body: Record<string, unknown> } | null = null;
++    for (let index = 0; index < plan.chunks; index += 1) {
++      if (!await stillOwner()) throw new Error('Session changed. Keep the original file.');
++      const position = index * plan.chunkSize;
++      const length = Math.min(plan.chunkSize, size - position);
++      const data = await LegacyFileSystem.readAsStringAsync(opts.uri, { encoding: 'base64', position, length });
++      const controller = new AbortController();
++      const timer = setTimeout(() => controller.abort(), ANSWER_CHUNK_TIMEOUT_MS);
++      let res: Response;
++      try {
++        res = await fetch(`${config.gatewayOrigin}/api/upload/chunk`, {
++          method: 'PUT',
++          headers: {
++            'Content-Type': 'application/json',
++            'X-Upload-Id': String(plan.uploadId),
++            'X-Upload-Index': String(index),
++          },
++          body: JSON.stringify({ data }),
++          signal: controller.signal,
++        });
++      } catch (e) {
++        if (controller.signal.aborted) {
++          throw new Error('Upload timed out after 2 minutes. Check your connection, keep the original file, then try again — Wi-Fi is more reliable for multi-MB PDFs.');
++        }
++        throw e;
++      } finally {
++        clearTimeout(timer);
++      }
++      const body = await res.json().catch(() => null) as Record<string, unknown> | null;
++      if (body && (body as { done?: boolean }).done !== false) {
++        final = { ok: res.ok, body: body || {} };
++        break;
++      }
++      if (index === plan.chunks - 1) throw new Error('Upload ended unexpectedly. Check your connection, then try again.');
++    }
++    if (!final) throw new Error('Upload ended unexpectedly. Check your connection, then try again.');
++    if (!await stillOwner()) throw new Error('Session changed. Keep the original file.');
++    const data = final.body;
++    const result = data?.result;
++    const url = typeof result === 'string' ? result : (result as { url?: unknown })?.url;
++    if (!final.ok || data.error || data.ok === false || data.success === false
++      || (result as { error?: unknown })?.error || (result as { ok?: unknown })?.ok === false || (result as { success?: unknown })?.success === false
++      || typeof url !== 'string' || !url.trim()) {
++      throw new Error(String(data.error || 'Upload could not be confirmed. Keep the original file and check before retrying.'));
++    }
++    return url;
++  }
++
++  const base64 = String(opts.base64 || '');
+   // This preserves the existing Script wire contract, NOT proof of Script-side
+   // authentication/private ACLs. Those require the authoritative source.
+   // Apps Script converts the base64 payload server-side and can be slow on
+@@ -213,7 +310,7 @@ export async function uploadAnswerSheet(opts: {
+   let res: Response;
+   try {
+     res = await fetch(APPS_SCRIPT_URL, {
+-      method: 'POST', body: JSON.stringify({ action: 'student.test.uploadSubmission', payload: opts }),
++      method: 'POST', body: JSON.stringify({ action: 'student.test.uploadSubmission', payload: { base64, mimeType: opts.mimeType, filename: opts.filename } }),
+       signal: controller.signal,
+     });
+   } catch (e) {
 diff --git a/mobile/src/services/pdfViewerBundle.ts b/mobile/src/services/pdfViewerBundle.ts
 index 4a9fcfc..f00c5a5 100644
 --- a/mobile/src/services/pdfViewerBundle.ts
@@ -39565,7 +40001,7 @@ index 4a9fcfc..f00c5a5 100644
    }).then(function(){if(window.ReactNativeWebView){window.ReactNativeWebView.postMessage('rendered');}})
    .catch(function(e){document.getElementById('err').textContent='Render failed: '+e;if(window.ReactNativeWebView){window.ReactNativeWebView.postMessage('error:'+e);}});
 diff --git a/mobile/src/services/privateProof.ts b/mobile/src/services/privateProof.ts
-index 5c2ae77..66b6719 100644
+index 5c2ae77..4466e01 100644
 --- a/mobile/src/services/privateProof.ts
 +++ b/mobile/src/services/privateProof.ts
 @@ -34,3 +34,80 @@ export async function loadPrivateProof(value: string): Promise<PrivateProof> {
@@ -39597,9 +40033,9 @@ index 5c2ae77..66b6719 100644
 +    xhr.setRequestHeader('X-Student-Id', actor.studentId);
 +    xhr.setRequestHeader('X-Session-Password', actor.password);
 +    xhr.onprogress = (e) => {
-+      if (e.loaded > 16 * 1024 * 1024) {
++      if (e.loaded > 64 * 1024 * 1024) {
 +        xhr.abort();
-+        reject(new Error('Document exceeds the supported 15 MB limit.'));
++        reject(new Error('Document is too large to open in the app (64 MB limit).'));
 +      }
 +    };
 +    xhr.onerror = xhr.ontimeout = () => reject(new Error('Chapter document could not be loaded.'));
@@ -39681,6 +40117,209 @@ index abe269c..c6c657e 100644
  };
  
  export type SolvedDayItem = {
+diff --git a/mobile/test/answer-chunked-upload.test.cjs b/mobile/test/answer-chunked-upload.test.cjs
+new file mode 100644
+index 0000000..19fde3a
+--- /dev/null
++++ b/mobile/test/answer-chunked-upload.test.cjs
+@@ -0,0 +1,87 @@
++const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),ts=require('typescript');
++const code=ts.transpileModule(fs.readFileSync(path.join(__dirname,'../src/services/mentorTests.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
++const CHUNK=8*1024*1024;
++const uriOpts={uri:'file://synthetic-answer',size:20*1024*1024,mimeType:'application/pdf',filename:'synthetic.pdf'};
++
++function harness({size=uriOpts.size,initStatus=200,finalBody={result:'https://synthetic.invalid/drive/file'},finalStatus=200,changeAt=null,actor={studentId:'SYNTHETIC',password:'synthetic-not-live'}}={}){
++  let epoch=0;
++  const reads=[],chunks=[],fetches=[];
++  const modules={
++    '../storage/session':{getSavedSession:async()=>actor,getSessionGeneration:()=>epoch},
++    '../config':{config:{gatewayOrigin:'https://gateway.invalid'}},
++    'expo-file-system/legacy':{readAsStringAsync:async(uri,opts)=>{reads.push({uri,...opts});return 'c2xpc2U=';}},
++  };
++  const fetcher=async(url,init={})=>{
++    const u=String(url);
++    fetches.push({u,init});
++    if(u.includes('/api/upload/init')){
++      if(initStatus!==200)return{ok:false,json:async()=>({error:'Upload could not start.'})};
++      return{ok:true,json:async()=>({uploadId:'session-1',chunkSize:CHUNK,chunks:Math.ceil(size/CHUNK)})};
++    }
++    if(u.includes('/api/upload/chunk')){
++      const index=Number((init.headers||{})['X-Upload-Index']);
++      chunks.push({index,id:(init.headers||{})['X-Upload-Id'],body:JSON.parse(init.body)});
++      if(changeAt!==null&&index===changeAt){epoch++;actor={studentId:'OTHER',password:'other-synthetic'};}
++      const isFinal=index===Math.ceil(size/CHUNK)-1;
++      return{ok:isFinal?finalStatus<300:false,json:async()=>isFinal?finalBody:{done:false}};
++    }
++    if(u.includes('script.google.com')){
++      return{ok:true,json:async()=>({result:'https://synthetic.invalid/direct'})};
++    }
++    throw new Error('Unexpected fetch '+u);
++  };
++  const e={};
++  vm.runInNewContext(code,{exports:e,AbortController,setTimeout,clearTimeout,require:n=>{assert.ok(n in modules,'unexpected import '+n);return modules[n];},fetch:fetcher});
++  return{run:(opts)=>e.uploadAnswerSheet(opts||{...uriOpts,size}),reads,chunks,fetches,raw:()=>e};
++}
++
++test('chunked answer upload slices the file and skips both whole-file base64 and direct Apps Script',async()=>{
++  const h=harness();
++  assert.equal(await h.run(),'https://synthetic.invalid/drive/file');
++  assert.equal(h.reads.length,3);
++  assert.deepEqual(h.reads.map(r=>r.position),[0,CHUNK,CHUNK*2]);
++  assert.equal(h.reads.every(r=>r.encoding==='base64'),true);
++  assert.equal(h.chunks.length,3);
++  assert.equal(h.chunks.every(c=>c.id==='session-1'),true);
++  assert.equal(typeof h.chunks[0].body.data,'string');
++  assert.equal(h.fetches.some(f=>f.u.includes('script.google.com')),false,'relay runs gateway-side, not from the phone');
++  const init=JSON.parse(h.fetches[0].init.body);
++  assert.equal(init.flow,'answer');
++  assert.equal(init.size,20*1024*1024);
++  assert.equal(init.headers['X-Student-Id'],'SYNTHETIC');
++});
++
++test('34 MB relay ceiling rejects before any request',async()=>{
++  const h=harness({size:35*1024*1024});
++  await assert.rejects(h.run({uri:'file://big',size:35*1024*1024,mimeType:'application/pdf',filename:'big.pdf'}),/larger than 34 MB/);
++  assert.equal(h.fetches.length,0);
++  assert.equal(h.reads.length,0);
++});
++
++test('init failure surfaces as an actionable start error',async()=>{
++  const h=harness({initStatus:404});
++  await assert.rejects(h.run(),/could not start/i);
++  assert.equal(h.chunks.length,0);
++});
++
++test('relay rejection on the final chunk is reported, never confirmed',async()=>{
++  const h=harness({finalStatus:413,finalBody:{error:'Answer sheets up to 34 MB are supported (Google Drive relay limit) — compress the PDF and retry.'}});
++  await assert.rejects(h.run(),/relay limit/);
++});
++
++test('account switch mid-transfer discards the upload',async()=>{
++  const h=harness({changeAt:0});
++  await assert.rejects(h.run(),/Session changed/);
++  assert.equal(h.chunks.length,1,'aborts before the next slice');
++});
++
++test('legacy base64 single-shot contract is unchanged for callers without a URI',async()=>{
++  const h=harness();
++  const url=await h.raw().uploadAnswerSheet({base64:'c3ludGhldGlj',mimeType:'application/pdf',filename:'synthetic.pdf'});
++  assert.equal(url,'https://synthetic.invalid/direct');
++  assert.equal(h.fetches.filter(f=>f.u.includes('script.google.com')).length,1);
++  assert.equal(h.fetches.some(f=>f.u.includes('/api/upload/')),false);
++  const payload=JSON.parse(h.fetches.find(f=>f.u.includes('script.google.com')).init.body).payload;
++  assert.equal(payload.base64,'c3ludGhldGlj');
++  assert.equal(payload.filename,'synthetic.pdf');
++});
+diff --git a/mobile/test/proof-chunked-upload.test.cjs b/mobile/test/proof-chunked-upload.test.cjs
+new file mode 100644
+index 0000000..808d1a6
+--- /dev/null
++++ b/mobile/test/proof-chunked-upload.test.cjs
+@@ -0,0 +1,104 @@
++const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),ts=require('typescript');
++const source=ts.transpileModule(fs.readFileSync(path.join(__dirname,'../src/api/client.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
++const input={studentId:'UMP0001',password:'synthetic',fileName:'big-sheet.pdf',mimeType:'application/pdf',fileUri:'file://synthetic-big'};
++const CHUNK=8*1024*1024;
++function harness({size=20*1024*1024,maxBytes=4*1024*1024*1024,capabilityStatus=200,initStatus=200,finalBody={success:true,proofUrl:'/api/proof-file?fileId=synthetic_file'},finalStatus=200,changeAt=null,missingCapability=false}={}){
++  let session={studentId:'UMP0001',password:'synthetic'},epoch=0,clear=0,createCalls=0;
++  const reads=[],chunkBodies=[],initBodies=[];
++  class XHR{
++    constructor(){this.headers={};this.status=0;this.responseText='';}
++    open(method,url){this.method=method;this.url=String(url);}
++    setRequestHeader(k,v){this.headers[k]=v;}
++    send(body){
++      const respond=(status,payload)=>{this.status=status;this.responseText=JSON.stringify(payload);this.onload();};
++      if(this.method==='GET'&&/proof-capabilities$/.test(this.url)){
++        respond(capabilityStatus,missingCapability?{success:true}:{protocol:'private-v1',private:true,maxBytes});
++        return;
++      }
++      if(this.method==='POST'&&/api\/upload\/init$/.test(this.url)){
++        initBodies.push(JSON.parse(body));
++        if(initStatus!==200){respond(initStatus,{error:'Upload could not start.'});return;}
++        respond(200,{uploadId:'synthetic-session',chunkSize:CHUNK,chunks:Math.ceil(size/CHUNK)});
++        return;
++      }
++      if(this.method==='PUT'&&/api\/upload\/chunk$/.test(this.url)){
++        const index=Number(this.headers['X-Upload-Index']);
++        chunkBodies.push({index,id:this.headers['X-Upload-Id'],body:JSON.parse(body)});
++        if(changeAt!==null&&index===changeAt){epoch++;session={studentId:'UMP0002',password:'synthetic-b'};}
++        const isFinal=index===Math.ceil(size/CHUNK)-1;
++        respond(isFinal?finalStatus:200,isFinal?finalBody:{done:false,received:index+1,chunks:Math.ceil(size/CHUNK)});
++        return;
++      }
++      throw new Error('Unexpected request '+this.method+' '+this.url);
++    }
++    onerror(){}ontimeout(){}onabort(){}
++  }
++  const modules={
++    '../storage/session':{getSavedSession:async()=>session,getSessionGeneration:()=>epoch,clearSavedSession:()=>{session=null;epoch++;clear++;}},
++    '@react-native-async-storage/async-storage':{},
++    'expo-file-system/legacy':{
++      FileSystemUploadType:{BINARY_CONTENT:0},
++      getInfoAsync:async()=>({exists:true,isDirectory:false,size}),
++      readAsStringAsync:async(uri,opts)=>{reads.push({uri,...opts});return 'c2xpc2U=';},
++      createUploadTask(){createCalls++;throw new Error('chunked path must not use single-shot upload');},
++    },
++    '../services/workspaceInbox':{readWorkspaceInbox:async()=>null},
++    '../config':{config:{defaultApiMode:'live',proofUploadUrl:'https://synthetic.invalid/api/proof-upload',requestTimeoutMs:1000}},
++  };
++  const context={exports:{},URL,XMLHttpRequest:XHR,setTimeout,clearTimeout,require:n=>{assert.ok(n in modules,'unexpected import '+n);return modules[n];}};
++  vm.runInNewContext(source,context);
++  return{api:context.exports.api,reads,chunkBodies,initBodies,createCalls:()=>createCalls,clears:()=>clear};
++}
++
++test('large proof transfers as JSON {data} slices through /api/upload',async()=>{
++  const h=harness();
++  assert.equal((await h.api.uploadProof(input)).proofUrl,'/api/proof-file?fileId=synthetic_file');
++  assert.equal(h.createCalls(),0,'chunked path never falls back to single-shot PUT');
++  assert.equal(h.reads.length,3);
++  assert.deepEqual(h.reads.map(r=>r.position),[0,CHUNK,CHUNK*2]);
++  assert.deepEqual(h.reads.map(r=>r.length),[CHUNK,CHUNK,20*1024*1024-CHUNK*2]);
++  assert.equal(h.reads.every(r=>r.encoding==='base64'),true);
++  assert.equal(h.chunkBodies.length,3);
++  assert.equal(h.chunkBodies.every(c=>c.id==='synthetic-session'),true);
++  assert.equal(h.chunkBodies.map(c=>c.index).join(','),'0,1,2');
++  assert.equal(typeof h.chunkBodies[0].body.data,'string');
++  const init=h.initBodies[0];
++  assert.equal(init.flow,'proof');
++  assert.equal(init.size,20*1024*1024);
++  assert.equal(init.headers['X-Proof-Protocol'],'private-v1');
++  assert.equal(init.headers['X-Student-Id'],'UMP0001');
++});
++
++test('server-advertised ceiling bounds the file before any upload request',async()=>{
++  const h=harness({maxBytes:10*1024*1024});
++  await assert.rejects(h.api.uploadProof(input),/10 MB or smaller/);
++  assert.equal(h.initBodies.length,0);
++  assert.equal(h.chunkBodies.length,0);
++  assert.equal(h.createCalls(),0);
++});
++
++test('old gateway without chunked init never starts a transfer',async()=>{
++  const h=harness({initStatus:404});
++  await assert.rejects(h.api.uploadProof(input),/could not start/i);
++  assert.equal(h.chunkBodies.length,0);
++  assert.equal(h.createCalls(),0);
++});
++
++test('denied final chunk invalidates the session like the legacy path',async()=>{
++  const h=harness({finalStatus:403,finalBody:{error:'Session expired.'}});
++  await assert.rejects(h.api.uploadProof(input),/sign in again/i);
++  assert.equal(h.clears(),1);
++});
++
++test('account switch mid-transfer discards the result without clearing the new session',async()=>{
++  const h=harness({changeAt:1});
++  await assert.rejects(h.api.uploadProof(input),/session changed/i);
++  assert.equal(h.clears(),0);
++});
++
++test('capability negotiation still gates bytes for missing/old support',async()=>{
++  const h=harness({missingCapability:true});
++  await assert.rejects(h.api.uploadProof(input),/unavailable/i);
++  assert.equal(h.initBodies.length,0);
++  assert.equal(h.chunkBodies.length,0);
++});
 diff --git a/pdf-annotator.js b/pdf-annotator.js
 new file mode 100644
 index 0000000..cfe47cc
@@ -40565,7 +41204,7 @@ index 91c4b3d..ac93500 100644
  console.log(`\nAll ${passed} web workflow checks passed.`);
  if (process.exitCode) process.exit(process.exitCode);
 diff --git a/server.js b/server.js
-index dc4f6e9..a5105e8 100644
+index dc4f6e9..a399d37 100644
 --- a/server.js
 +++ b/server.js
 @@ -27,8 +27,9 @@ import fsp from "node:fs/promises";
@@ -40576,7 +41215,7 @@ index dc4f6e9..a5105e8 100644
 -import { handleAnswerUpload } from "./lib/answer-upload.js";
 +import { handleProofUpload, handlePrivateProofRead, handlePrivateProofCapabilities, processProofUpload, ABSOLUTE_PROOF_MAX } from "./lib/proof-upload.js";
 +import { handleAnswerUpload, processAnswerUpload } from "./lib/answer-upload.js";
-+import { initUpload, writeChunk, abortUpload, UPLOAD_CHUNK_SIZE } from "./lib/chunked-upload.js";
++import { initUpload, writeChunk, abortUpload, decodeChunkBody, UPLOAD_CHUNK_SIZE } from "./lib/chunked-upload.js";
  
  const __dirname = path.dirname(fileURLToPath(import.meta.url));
  
@@ -40598,7 +41237,7 @@ index dc4f6e9..a5105e8 100644
          const fid = `preview_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
          PREVIEW_FILES.set(fid, {
            bytes: rawBytes,
-@@ -631,6 +632,55 @@ const server = http.createServer(async (req, res) => {
+@@ -631,6 +632,60 @@ const server = http.createServer(async (req, res) => {
        return;
      }
  
@@ -40619,7 +41258,12 @@ index dc4f6e9..a5105e8 100644
 +      try {
 +        const uploadId = String(req.headers["x-upload-id"] || "");
 +        const index = Number(req.headers["x-upload-index"]);
-+        const bytes = await readBody(req, UPLOAD_CHUNK_SIZE + 1024);
++        const jsonChunks = String(req.headers["content-type"] || "").includes("application/json");
++        // JSON {data:base64} is 4/3 the raw size; raw octet-stream stays tight.
++        const bytes = decodeChunkBody(
++          req.headers["content-type"],
++          await readBody(req, jsonChunks ? Math.ceil(UPLOAD_CHUNK_SIZE / 3) * 4 + 1024 * 1024 : UPLOAD_CHUNK_SIZE + 1024),
++        );
 +        const result = writeChunk(uploadId, index, bytes);
 +        if (!result.done) {
 +          sendJson(res, 200, { done: false, received: result.received, chunks: result.chunks });
@@ -41430,15 +42074,15 @@ index b544169..911ebd7 100644
  test('rejects unsupported media types', async () => {
 diff --git a/test/chunked-upload.test.mjs b/test/chunked-upload.test.mjs
 new file mode 100644
-index 0000000..f2b3cb7
+index 0000000..72c9e41
 --- /dev/null
 +++ b/test/chunked-upload.test.mjs
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,96 @@
 +import assert from 'node:assert/strict';
 +import test from 'node:test';
 +import fs from 'node:fs';
 +import path from 'node:path';
-+import { initUpload, writeChunk, abortUpload, UPLOAD_CHUNK_SIZE, UPLOAD_MAX_BYTES, _resetForTests } from '../lib/chunked-upload.js';
++import { initUpload, writeChunk, abortUpload, decodeChunkBody, UPLOAD_CHUNK_SIZE, UPLOAD_MAX_BYTES, _resetForTests } from '../lib/chunked-upload.js';
 +
 +const plan = (size, flow = 'answer', headers = {}) =>
 +  initUpload({ flow, size, name: 'sheet.pdf', mime: 'application/pdf', headers });
@@ -41512,6 +42156,15 @@ index 0000000..f2b3cb7
 +  assert.throws(() => plan(0), (err) => err.status === 400);
 +  assert.throws(() => plan(UPLOAD_MAX_BYTES + 1), (err) => err.status === 413);
 +  assert.throws(() => initUpload({ flow: 'nope', size: 10 }), (err) => err.status === 400);
++});
++
++test('decodeChunkBody accepts raw bytes and JSON {data:base64} (React Native)', () => {
++  const payload = Buffer.from('%PDF-1.7 native slice');
++  assert.equal(Buffer.compare(decodeChunkBody('application/octet-stream', payload), payload), 0);
++  const viaJson = decodeChunkBody('application/json; charset=utf-8', Buffer.from(JSON.stringify({ data: payload.toString('base64') })));
++  assert.equal(Buffer.compare(viaJson, payload), 0);
++  assert.throws(() => decodeChunkBody('application/json', Buffer.from('not-json')), (err) => err.status === 400);
++  assert.throws(() => decodeChunkBody('application/json', Buffer.from(JSON.stringify({ nope: 1 }))), (err) => err.status === 400);
 +});
 +
 +test('abort is idempotent and cleans the temp dir', () => {
