@@ -36281,10 +36281,10 @@ index 34b4943..a0e8b82 100644
    const fileName = safeAnswerFileName(studentId, headers["x-file-name"]);
 diff --git a/lib/chunked-upload.js b/lib/chunked-upload.js
 new file mode 100644
-index 0000000..2a22a15
+index 0000000..b4af5d6
 --- /dev/null
 +++ b/lib/chunked-upload.js
-@@ -0,0 +1,180 @@
+@@ -0,0 +1,184 @@
 +/**
 + * Chunked upload sessions — lifts the 10/15 MB single-request ceilings on
 + * study proofs and live-quiz answer sheets (any size, bounded only by the
@@ -36312,7 +36312,11 @@ index 0000000..2a22a15
 +import path from 'node:path';
 +import crypto from 'node:crypto';
 +
-+export const UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024; // ~8 MB on the wire
++// ~4 MB on the wire: keeps the JSON {data:base64} chunk request near 5.6 MB
++// so front-end request-body limits (which rejected the old ~11 MB JSON chunk
++// for some students) never sit in the path. Init still returns the size
++// dynamically — clients never hardcode it.
++export const UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024;
 +export const UPLOAD_MAX_BYTES = 4 * 1024 * 1024 * 1024; // protocol ceiling
 +export const UPLOAD_TTL_MS = 10 * 60 * 1000; // 10 min
 +export const UPLOAD_MAX_SESSIONS = 64;
@@ -36466,19 +36470,194 @@ index 0000000..2a22a15
 +  for (const id of [...sessions.keys()]) drop(id);
 +}
 diff --git a/lib/private-proof.js b/lib/private-proof.js
-index ffc0063..27a82d2 100644
+index ffc0063..2a53e50 100644
 --- a/lib/private-proof.js
 +++ b/lib/private-proof.js
-@@ -1,6 +1,8 @@
+@@ -1,28 +1,37 @@
  /** New-file owner-only protocol. No ACL writes, legacy ownership inference, or Script fallback. */
  export const PRIVATE_PROOF_PROTOCOL = 'private-v1';
 -const MAX = 10 * 1024 * 1024;
 +// Protocol ceiling for direct Drive proofs — the chunked path accepts any
 +// size up to this (bounded by server disk / instance memory on retrieval).
 +const MAX = 4 * 1024 * 1024 * 1024;
++// Multipart bodies above ~8 MB get rejected in front of Drive for some
++// students (the confirm-failure landed as a bare generic message); Drive's
++// resumable session takes the metadata first and the media in its own
++// request, which is also the documented path for large files.
++const RESUMABLE_MIN_BYTES = 8 * 1024 * 1024;
  const TYPES = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']);
  const validId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{5,200}$/.test(value);
- const fail = () => { throw new Error('Private proof access could not be confirmed. Keep your draft.'); };
+-const fail = () => { throw new Error('Private proof access could not be confirmed. Keep your draft.'); };
++// Every failure carries WHY: the dual-leg error surfaces this message to the
++// student, and a bare generic sentence hid which Drive check refused.
++const fail = reason => { throw new Error(reason ? `Private proof access could not be confirmed (${reason}). Keep your draft.` : 'Private proof access could not be confirmed. Keep your draft.'); };
+ const options = token => ({ headers: { Authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(25000) });
+ async function metadata(id, token) {
+   const response = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}?supportsAllDrives=true&fields=id,mimeType,size,trashed,appProperties,driveId,capabilities(canAddChildren)`, options(token));
+-  if (!response.ok || response.redirected) fail();
++  if (!response.ok || response.redirected) fail(`metadata HTTP ${response.status}`);
+   const data = await response.json();
+-  if (!data || data.id !== id || data.trashed !== false || data.error || data.ok === false || data.success === false) fail();
++  if (!data || data.id !== id || data.trashed !== false || data.error || data.ok === false || data.success === false) fail('metadata body');
+   return data;
+ }
+ async function requirePrivateAcl(id, token, principal) {
+-  if (!principal) fail();
++  if (!principal) fail('acl principal missing');
+   const response = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}/permissions?supportsAllDrives=true&pageSize=100&fields=nextPageToken,permissions(type,role,emailAddress,deleted)`, options(token));
+-  if (!response.ok || response.redirected) fail();
++  if (!response.ok || response.redirected) fail(`acl list HTTP ${response.status}`);
+   const data = await response.json();
+   const members = Array.isArray(data.permissions) ? data.permissions.filter(p => p.deleted !== true) : [];
+-  if (data.error || data.ok === false || data.success === false || data.nextPageToken || !members.length) fail();
++  if (data.error || data.ok === false || data.success === false || data.nextPageToken || !members.length) fail('acl list body');
+   // Private audience: user-type grants only — never 'anyone', 'domain' or groups.
+-  if (!members.every(p => p.type === 'user' && typeof p.emailAddress === 'string')) fail();
++  if (!members.every(p => p.type === 'user' && typeof p.emailAddress === 'string')) fail('acl non-user grant');
+   // The drive principal itself must hold write-capable access to the item.
+-  if (!members.some(p => p.emailAddress.toLowerCase() === principal.toLowerCase() && ['owner','writer','organizer','fileOrganizer'].includes(p.role))) fail();
++  if (!members.some(p => p.emailAddress.toLowerCase() === principal.toLowerCase() && ['owner','writer','organizer','fileOrganizer'].includes(p.role))) fail('acl principal role');
+ }
+ /**
+  * The owner-side upload script still speaks the legacy dialect: every file it
+@@ -35,9 +44,9 @@ async function requirePrivateAcl(id, token, principal) {
+  * public-or-unreadable.
+  */
+ export async function stripPublicProofGrants(fileId, token) {
+-  if (!validId(fileId)) fail();
++  if (!validId(fileId)) fail('grant file id');
+   const list = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions?supportsAllDrives=true&pageSize=100&fields=permissions(id,type)`, options(token));
+-  if (!list.ok || list.redirected) fail();
++  if (!list.ok || list.redirected) fail(`grant list HTTP ${list.status}`);
+   const data = await list.json();
+   const members = Array.isArray(data.permissions) ? data.permissions : [];
+   const publicGrants = members.filter(p => p && typeof p.id === 'string' && (p.type === 'anyone' || p.type === 'domain'));
+@@ -45,7 +54,7 @@ export async function stripPublicProofGrants(fileId, token) {
+     const response = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/permissions/${encodeURIComponent(grant.id)}?supportsAllDrives=true`, { method:'DELETE', headers:{ Authorization:`Bearer ${token}` }, redirect:'error', signal:AbortSignal.timeout(25000) });
+     // 404 = grant already gone; anything else means we could not restore the
+     // private audience, so the upload must fail instead of shipping a broken URL.
+-    if (!response.ok && response.status !== 404) fail();
++    if (!response.ok && response.status !== 404) fail(`grant delete HTTP ${response.status}`);
+   }
+ }
+ /**
+@@ -53,54 +62,92 @@ export async function stripPublicProofGrants(fileId, token) {
+  * canonical retrieval path (never the raw Drive ID) can serve it later.
+  */
+ export async function bindPrivateProof(fileId, studentId, token) {
+-  if (!validId(fileId) || typeof studentId !== 'string' || !studentId.trim()) fail();
++  if (!validId(fileId) || typeof studentId !== 'string' || !studentId.trim()) fail('bind input');
+   const response = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?supportsAllDrives=true&fields=id,appProperties`, { method:'PATCH', headers:{ Authorization:`Bearer ${token}`, 'Content-Type':'application/json' }, body:JSON.stringify({ appProperties:{ umpOwner: studentId.trim().toUpperCase(), umpPurpose:'study-proof', umpSchema:PRIVATE_PROOF_PROTOCOL } }), redirect:'error', signal:AbortSignal.timeout(25000) });
+-  if (!response.ok || response.redirected) fail();
++  if (!response.ok || response.redirected) fail(`bind HTTP ${response.status}`);
+   const saved = await metadata(fileId, token);
+-  if (saved.appProperties?.umpOwner !== studentId.trim().toUpperCase() || saved.appProperties?.umpPurpose !== 'study-proof' || saved.appProperties?.umpSchema !== PRIVATE_PROOF_PROTOCOL) fail();
++  if (saved.appProperties?.umpOwner !== studentId.trim().toUpperCase() || saved.appProperties?.umpPurpose !== 'study-proof' || saved.appProperties?.umpSchema !== PRIVATE_PROOF_PROTOCOL) fail('bind properties');
+ }
+ export async function checkPrivateProofDestination({folderId,principal,token}) {
+-  if(!validId(folderId))fail();
++  if(!validId(folderId))fail('folder id');
+   const folder=await metadata(folderId,token);
+   // The folder must be a real folder the principal can add children to. Direct
+   // writes can still fail (service accounts carry no consumer storage quota);
+   // the upload route falls back to the owner-controlled script endpoint then.
+-  if(folder.mimeType!=='application/vnd.google-apps.folder' || folder.capabilities?.canAddChildren!==true)fail();
++  if(folder.mimeType!=='application/vnd.google-apps.folder' || folder.capabilities?.canAddChildren!==true)fail('folder type or add-children');
+   await requirePrivateAcl(folderId,token,principal);
+   return {protocol:PRIVATE_PROOF_PROTOCOL,private:true,maxBytes:MAX};
+ }
++/**
++ * Large proofs: create a resumable session (metadata first), then PUT the raw
++ * media to the session URL. Avoids one giant multipart body while keeping the
++ * same binding, size and ACL verification tail as the multipart path.
++ */
++async function createResumableProof({ studentId, fileName, mimeType, bytes, folderId, token }) {
++  const start = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id', {
++    method: 'POST',
++    headers: {
++      Authorization: `Bearer ${token}`,
++      'Content-Type': 'application/json; charset=UTF-8',
++      'X-Upload-Content-Type': mimeType,
++      'X-Upload-Content-Length': String(bytes.byteLength),
++    },
++    body: JSON.stringify({ name: fileName, parents: [folderId], appProperties: { umpOwner: studentId, umpPurpose: 'study-proof', umpSchema: PRIVATE_PROOF_PROTOCOL } }),
++    redirect: 'error',
++    signal: AbortSignal.timeout(60000),
++  });
++  const location = start.headers.get('Location') || '';
++  if (!start.ok || !location) fail(start.ok ? 'resumable session missing' : `resumable start HTTP ${start.status}`);
++  const put = await fetch(location, {
++    method: 'PUT',
++    headers: { 'Content-Type': mimeType },
++    body: bytes,
++    redirect: 'error',
++    signal: AbortSignal.timeout(300000),
++  });
++  const created = await put.json().catch(() => null);
++  if (!put.ok || !created || !validId(created.id)) fail(put.ok ? 'resumable put body' : `resumable put HTTP ${put.status}`);
++  return created.id;
++}
+ export async function uploadPrivateProof({ studentId, fileName, mimeType, bytes, folderId, principal, token }) {
+-  if (!validId(folderId) || !TYPES.has(mimeType) || !bytes.byteLength || bytes.byteLength > MAX) fail();
++  if (!validId(folderId) || !TYPES.has(mimeType) || !bytes.byteLength || bytes.byteLength > MAX) fail('upload input');
+   await checkPrivateProofDestination({folderId,principal,token});
+-  const boundary = `private_${crypto.randomUUID().replace(/-/g, '')}`;
+-  const binding = { umpOwner: studentId, umpPurpose: 'study-proof', umpSchema: PRIVATE_PROOF_PROTOCOL };
+-  const data = { name: fileName, parents: [folderId], appProperties: binding };
+-  const prefix = new TextEncoder().encode(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(data)}\r\n--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`);
+-  const suffix = new TextEncoder().encode(`\r\n--${boundary}--`);
+-  const body = new Uint8Array(prefix.length + bytes.byteLength + suffix.length);
+-  body.set(prefix); body.set(new Uint8Array(bytes.buffer || bytes, bytes.byteOffset || 0, bytes.byteLength), prefix.length); body.set(suffix, prefix.length + bytes.byteLength);
+-  const response = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id', { method:'POST', headers:{ Authorization:`Bearer ${token}`, 'Content-Type':`multipart/related; boundary=${boundary}` }, body, redirect:'error', signal:AbortSignal.timeout(120000) });
+-  const created = await response.json();
+-  if (!response.ok || response.redirected || !validId(created?.id) || created.error || created.ok === false || created.success === false) fail();
+-  const saved = await metadata(created.id, token);
+-  if (saved.appProperties?.umpOwner !== studentId || saved.appProperties?.umpPurpose !== 'study-proof' || saved.appProperties?.umpSchema !== PRIVATE_PROOF_PROTOCOL || saved.mimeType !== mimeType || Number(saved.size) !== bytes.byteLength) fail();
+-  await requirePrivateAcl(created.id, token, principal);
+-  return { success:true, fileId:created.id, proofUrl:`/api/proof-file?fileId=${encodeURIComponent(created.id)}` };
++  let fileId;
++  if (bytes.byteLength > RESUMABLE_MIN_BYTES) {
++    fileId = await createResumableProof({ studentId, fileName, mimeType, bytes, folderId, token });
++  } else {
++    const boundary = `private_${crypto.randomUUID().replace(/-/g, '')}`;
++    const binding = { umpOwner: studentId, umpPurpose: 'study-proof', umpSchema: PRIVATE_PROOF_PROTOCOL };
++    const data = { name: fileName, parents: [folderId], appProperties: binding };
++    const prefix = new TextEncoder().encode(`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(data)}\r\n--${boundary}\r\nContent-Type: ${mimeType}\r\n\r\n`);
++    const suffix = new TextEncoder().encode(`\r\n--${boundary}--`);
++    const body = new Uint8Array(prefix.length + bytes.byteLength + suffix.length);
++    body.set(prefix); body.set(new Uint8Array(bytes.buffer || bytes, bytes.byteOffset || 0, bytes.byteLength), prefix.length); body.set(suffix, prefix.length + bytes.byteLength);
++    const response = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id', { method:'POST', headers:{ Authorization:`Bearer ${token}`, 'Content-Type':`multipart/related; boundary=${boundary}` }, body, redirect:'error', signal:AbortSignal.timeout(120000) });
++    const created = await response.json().catch(() => null);
++    if (!response.ok || response.redirected || !validId(created?.id) || created.error || created.ok === false || created.success === false) fail(response.ok ? 'multipart create body' : `multipart HTTP ${response.status}`);
++    fileId = created.id;
++  }
++  const saved = await metadata(fileId, token);
++  if (saved.appProperties?.umpOwner !== studentId || saved.appProperties?.umpPurpose !== 'study-proof' || saved.appProperties?.umpSchema !== PRIVATE_PROOF_PROTOCOL || saved.mimeType !== mimeType) fail('saved properties');
++  if (Number(saved.size) !== bytes.byteLength) fail(`saved size ${saved.size} != sent ${bytes.byteLength}`);
++  await requirePrivateAcl(fileId, token, principal);
++  return { success:true, fileId, proofUrl:`/api/proof-file?fileId=${encodeURIComponent(fileId)}` };
+ }
+ export async function retrievePrivateProof({ fileId, studentId, principal, token }) {
+   if (!validId(fileId)) return { status:404, body:{error:'Private proof unavailable.'} };
+   const file = await metadata(fileId, token);
+   if (file.appProperties?.umpOwner !== studentId || file.appProperties?.umpPurpose !== 'study-proof' || file.appProperties?.umpSchema !== PRIVATE_PROOF_PROTOCOL) return { status:404, body:{error:'Private proof unavailable.'} };
+   const size = Number(file.size);
+-  if (!Number.isSafeInteger(size) || size < 1 || size > MAX || !TYPES.has(file.mimeType)) fail();
++  if (!Number.isSafeInteger(size) || size < 1 || size > MAX || !TYPES.has(file.mimeType)) fail('retrieval size/type');
+   await requirePrivateAcl(fileId, token, principal);
+   const response = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media&supportsAllDrives=true`, options(token));
+-  if (!response.ok || response.redirected || !response.body) fail();
++  if (!response.ok || response.redirected || !response.body) fail(`media HTTP ${response.status}`);
+   const reader = response.body.getReader(); const chunks = []; let total = 0;
+   try {
+-    for (;;) { const {done,value} = await reader.read(); if (done) break; total += value.byteLength; if (total > MAX || total > size) fail(); chunks.push(value); }
++    for (;;) { const {done,value} = await reader.read(); if (done) break; total += value.byteLength; if (total > MAX || total > size) fail('media overflow'); chunks.push(value); }
+   } finally { await reader.cancel().catch(() => {}); }
+-  if (total !== size) fail();
++  if (total !== size) fail('media short read');
+   const bytes = new Uint8Array(total); let offset=0; for (const chunk of chunks) { bytes.set(chunk,offset); offset+=chunk.byteLength; }
+   return { status:200, bytes, headers:{ 'Content-Type':file.mimeType, 'Content-Length':String(total), 'Cache-Control':'private, no-store', 'Pragma':'no-cache', 'X-Content-Type-Options':'nosniff', 'Content-Security-Policy':'sandbox', 'Content-Disposition':'inline; filename="proof.' + ({'application/pdf':'pdf','image/jpeg':'jpg','image/png':'png','image/webp':'webp'}[file.mimeType]) + '"' } };
+ }
 diff --git a/lib/proof-upload.js b/lib/proof-upload.js
 index 34da2f5..0c6a968 100644
 --- a/lib/proof-upload.js
@@ -36573,7 +36752,7 @@ index 34da2f5..0c6a968 100644
    }
  }
 diff --git a/mobile/src/api/client.ts b/mobile/src/api/client.ts
-index 039f95b..076ffb0 100644
+index 039f95b..278dea4 100644
 --- a/mobile/src/api/client.ts
 +++ b/mobile/src/api/client.ts
 @@ -13,6 +13,12 @@ const PRIVATE_ACTIONS = new Set(['getStats','getStudyLog','getSolvedQuestions','
@@ -36598,7 +36777,7 @@ index 039f95b..076ffb0 100644
  ): Promise<NativeJsonResponse<T>> {
    return new Promise((resolve, reject) => {
      const xhr = new XMLHttpRequest();
-@@ -234,67 +240,114 @@ class ApiClient {
+@@ -234,67 +240,157 @@ class ApiClient {
      const ready=await getSavedSession();
      if(epoch!==getSessionGeneration() || ready?.studentId!==actor.studentId || ready?.password!==actor.password) throw new Error('Student session changed. Keep your draft.');
      const support=capability.data as unknown as {protocol?:string;private?:boolean;maxBytes?:number};
@@ -36626,6 +36805,23 @@ index 039f95b..076ffb0 100644
 -        'X-Proof-Protocol': 'private-v1',
 -      },
 -    });
+-      const upload = uploadTask.uploadAsync();
+-    let timer: ReturnType<typeof setTimeout> | undefined;
+-    const timeout = new Promise<never>((_, reject) => {
+-      timer = setTimeout(() => {
+-        void uploadTask.cancelAsync();
+-        reject(new Error('Proof upload outcome is unknown. Keep your draft and check before retrying.'));
+-      }, 90_000);
+-    });
+-
+-    try {
+-      let response;
+-      try {
+-        response = await Promise.race([upload, timeout]);
+-      } catch (nativeErr) {
+-        const raw = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
+-        if (/doesn'?t exist|does not exist|ENOENT|uploadTaskStartAsync/i.test(raw)) {
+-          throw new Error('The proof photo was cleared by your phone before upload. Attach it again, then submit once more.');
 +    const size = Number(('size' in localFile && localFile.size) || 0);
 +    // Old gateways advertise the historical10 MB single-shot ceiling; the
 +    // chunked gateway advertises the protocol ceiling (4 GB). Either way the
@@ -36651,32 +36847,87 @@ index 039f95b..076ffb0 100644
 +      // Any-size transfer: init, then JSON {data:base64} PUT chunks. The
 +      // gateway assembles positionally and dispatches the same private proof
 +      // handler on the final chunk, answering with its legacy-shaped result.
-+      const init = await postJsonNative<{ uploadId?: string; chunkSize?: number; chunks?: number }>(
++      // fetch + AbortController mirrors uploadAnswerSheet: React Native's XHR
++      // reported chunk-sized request bodies as a bare "Unable to connect"
++      // network error while the same bytes over fetch sail through (the web
++      // path has uploaded multi-chunk proofs this way all along). Errors name
++      // the exact request that failed.
++      const send = async (
++        method: 'POST' | 'PUT',
++        url: string,
++        body: unknown,
++        timeoutMs: number,
++        headers: Record<string, string>,
++        networkError: string,
++        timeoutError: string,
++      ): Promise<{ status: number; data: Record<string, unknown> | null }> => {
++        const controller = new AbortController();
++        const timer = setTimeout(() => controller.abort(), timeoutMs);
++        try {
++          const response = await fetch(url, {
++            method,
++            headers: { 'Content-Type': 'application/json', ...headers },
++            body: JSON.stringify(body),
++            signal: controller.signal,
++          });
++          let data: Record<string, unknown> | null = null;
++          try { data = await response.json() as Record<string, unknown>; } catch { data = null; }
++          return { status: response.status, data };
++        } catch {
++          throw new Error(controller.signal.aborted ? timeoutError : networkError);
++        } finally {
++          clearTimeout(timer);
+         }
+-        throw nativeErr;
++      };
++
++      const init = await send(
++        'POST',
 +        `${gateway}/api/upload/init`,
 +        { flow: 'proof', size, name: input.fileName, mime: input.mimeType, headers: proofHeaders },
-+        config.requestTimeoutMs, false, {}, 'POST');
-+      const plan = init.data as unknown as { uploadId?: string; chunkSize?: number; chunks?: number; error?: string };
++        config.requestTimeoutMs,
++        {},
++        'Upload could not start. Check your connection and try again.',
++        'The upload could not start in time. Please try again.',
++      );
++      const plan = init.data as { uploadId?: string; chunkSize?: number; chunks?: number; error?: string } | null;
 +      if (init.status !== 200 || !plan?.uploadId || !plan.chunkSize || !plan.chunks) {
 +        throw new Error(plan?.error || 'Upload could not start. Check your connection and try again.');
-+      }
+       }
+-      if (!response) throw new Error('Proof upload was cancelled. Please select the file again.');
+-      const active = await getSavedSession();
+-      if (epoch !== getSessionGeneration() || active?.studentId !== actor.studentId || active?.password !== actor.password) throw new Error('Student session changed. Keep your draft.');
+-      if (response.status === 401 || response.status === 403) {
+-        await clearSavedSession();
+-        throw new Error('Student session unavailable. Keep your draft and sign in again.');
 +      for (let index = 0; index < plan.chunks; index += 1) {
 +        const live = await getSavedSession();
 +        if (epoch !== getSessionGeneration() || live?.studentId !== actor.studentId || live?.password !== actor.password) throw new Error('Student session changed. Keep your draft.');
 +        const position = index * plan.chunkSize;
 +        const length = Math.min(plan.chunkSize, size - position);
 +        const slice = await FileSystem.readAsStringAsync(input.fileUri, { encoding: 'base64', position, length });
-+        const chunk = await postJsonNative<{ done?: boolean; error?: string }>(
++        const chunk = await send(
++          'PUT',
 +          `${gateway}/api/upload/chunk`,
 +          { data: slice },
-+          PROOF_CHUNK_TIMEOUT_MS, false,
-+          { 'X-Upload-Id': plan.uploadId, 'X-Upload-Index': String(index) }, 'PUT');
-+        if ((chunk.data as { done?: boolean })?.done !== false) {
++          PROOF_CHUNK_TIMEOUT_MS,
++          { 'X-Upload-Id': plan.uploadId, 'X-Upload-Index': String(index) },
++          `Chunk ${index + 1} of ${plan.chunks} could not be sent. Check your connection and try again.`,
++          'The server is taking too long to respond. Please try again.',
++        );
++        const chunkData = chunk.data as { done?: boolean } | null;
++        if (chunkData?.done !== false) {
 +          status = chunk.status;
-+          result = chunk.data as unknown as typeof result;
++          result = chunk.data as typeof result;
 +          break;
 +        }
 +        if (index === plan.chunks - 1) throw new Error('Upload ended unexpectedly. Check your connection, then try again.');
-+      }
+       }
+-      let result: { success?: boolean; ok?: boolean; proofUrl?: string; error?: string } = {};
+-      try { result = JSON.parse(response.body || '{}') as typeof result; }
+-      catch { throw new Error('Proof upload outcome is unknown. Keep your draft and check before retrying.'); }
+-      if (response.status < 200 || response.status >= 300 || result.success !== true || result.ok === false || result.error || typeof result.proofUrl !== 'string' || !result.proofUrl.trim()) {
+-        throw new Error(result.error || `Proof upload failed (${response.status}).`);
 +      if (!status) throw new Error('Upload ended unexpectedly. Check your connection, then try again.');
 +    } else {
 +      // Small files keep the proven native single-shot stream (no temp copies,
@@ -36687,17 +36938,7 @@ index 039f95b..076ffb0 100644
 +        mimeType: input.mimeType,
 +        headers: proofHeaders,
 +      });
-       const upload = uploadTask.uploadAsync();
--    let timer: ReturnType<typeof setTimeout> | undefined;
--    const timeout = new Promise<never>((_, reject) => {
--      timer = setTimeout(() => {
--        void uploadTask.cancelAsync();
--        reject(new Error('Proof upload outcome is unknown. Keep your draft and check before retrying.'));
--      }, 90_000);
--    });
--
--    try {
--      let response;
++      const upload = uploadTask.uploadAsync();
 +      let timer: ReturnType<typeof setTimeout> | undefined;
 +      const timeout = new Promise<never>((_, reject) => {
 +        timer = setTimeout(() => {
@@ -36705,12 +36946,7 @@ index 039f95b..076ffb0 100644
 +          reject(new Error('Proof upload outcome is unknown. Keep your draft and check before retrying.'));
 +        }, 90_000);
 +      });
-       try {
--        response = await Promise.race([upload, timeout]);
--      } catch (nativeErr) {
--        const raw = nativeErr instanceof Error ? nativeErr.message : String(nativeErr);
--        if (/doesn'?t exist|does not exist|ENOENT|uploadTaskStartAsync/i.test(raw)) {
--          throw new Error('The proof photo was cleared by your phone before upload. Attach it again, then submit once more.');
++      try {
 +        let response;
 +        try {
 +          response = await Promise.race([upload, timeout]);
@@ -36720,15 +36956,7 @@ index 039f95b..076ffb0 100644
 +            throw new Error('The proof photo was cleared by your phone before upload. Attach it again, then submit once more.');
 +          }
 +          throw nativeErr;
-         }
--        throw nativeErr;
--      }
--      if (!response) throw new Error('Proof upload was cancelled. Please select the file again.');
--      const active = await getSavedSession();
--      if (epoch !== getSessionGeneration() || active?.studentId !== actor.studentId || active?.password !== actor.password) throw new Error('Student session changed. Keep your draft.');
--      if (response.status === 401 || response.status === 403) {
--        await clearSavedSession();
--        throw new Error('Student session unavailable. Keep your draft and sign in again.');
++        }
 +        if (!response) throw new Error('Proof upload was cancelled. Please select the file again.');
 +        status = response.status;
 +        try { result = JSON.parse(response.body || '{}') as typeof result; }
@@ -36736,12 +36964,6 @@ index 039f95b..076ffb0 100644
 +      } finally {
 +        if (timer) clearTimeout(timer);
        }
--      let result: { success?: boolean; ok?: boolean; proofUrl?: string; error?: string } = {};
--      try { result = JSON.parse(response.body || '{}') as typeof result; }
--      catch { throw new Error('Proof upload outcome is unknown. Keep your draft and check before retrying.'); }
--      if (response.status < 200 || response.status >= 300 || result.success !== true || result.ok === false || result.error || typeof result.proofUrl !== 'string' || !result.proofUrl.trim()) {
--        throw new Error(result.error || `Proof upload failed (${response.status}).`);
--      }
 -      const proof=new URL(result.proofUrl,config.proofUploadUrl);
 -      if(proof.origin!==new URL(config.proofUploadUrl).origin || proof.pathname!=='/api/proof-file' || proof.username || proof.password || proof.hash || [...proof.searchParams.keys()].some(k=>k!=='fileId') || proof.searchParams.getAll('fileId').length!==1) throw new Error('Private proof was not acknowledged. Keep your draft.');
 -      return { proofUrl: proof.pathname+proof.search };
@@ -40263,10 +40485,10 @@ index 0000000..22501cc
 +});
 diff --git a/mobile/test/proof-chunked-upload.test.cjs b/mobile/test/proof-chunked-upload.test.cjs
 new file mode 100644
-index 0000000..ec74450
+index 0000000..d47376a
 --- /dev/null
 +++ b/mobile/test/proof-chunked-upload.test.cjs
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,117 @@
 +const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),ts=require('typescript');
 +const source=ts.transpileModule(fs.readFileSync(path.join(__dirname,'../src/api/client.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
 +const input={studentId:'UMP0001',password:'synthetic',fileName:'big-sheet.pdf',mimeType:'application/pdf',fileUri:'file://synthetic-big'};
@@ -40284,24 +40506,33 @@ index 0000000..ec74450
 +        respond(capabilityStatus,missingCapability?{success:true}:{protocol:'private-v1',private:true,maxBytes});
 +        return;
 +      }
-+      if(this.method==='POST'&&this.url==='https://synthetic.invalid/api/upload/init'){
-+        initBodies.push(JSON.parse(body));
-+        if(initStatus!==200){respond(initStatus,{error:'Upload could not start.'});return;}
-+        respond(200,{uploadId:'synthetic-session',chunkSize:CHUNK,chunks:Math.ceil(size/CHUNK)});
-+        return;
-+      }
-+      if(this.method==='PUT'&&this.url==='https://synthetic.invalid/api/upload/chunk'){
-+        const index=Number(this.headers['X-Upload-Index']);
-+        chunkBodies.push({index,id:this.headers['X-Upload-Id'],body:JSON.parse(body)});
-+        if(changeAt!==null&&index===changeAt){epoch++;session={studentId:'UMP0002',password:'synthetic-b'};}
-+        const isFinal=index===Math.ceil(size/CHUNK)-1;
-+        respond(isFinal?finalStatus:200,isFinal?finalBody:{done:false,received:index+1,chunks:Math.ceil(size/CHUNK)});
-+        return;
-+      }
-+      throw new Error('Unexpected request '+this.method+' '+this.url);
++      throw new Error('Unexpected XHR '+this.method+' '+this.url);
 +    }
 +    onerror(){}ontimeout(){}onabort(){}
 +  }
++  // Proof init/chunk travel over fetch now (the transport the answer sheet
++  // and the web app already prove); XHR only serves the capability probe.
++  // The fetch router matches EXACT urls, so a prefix regression (the historic
++  // /api/api double) throws instead of silently routing.
++  const fetchCalls=[];
++  const fetchRouter=async(url,init={})=>{
++    const u=String(url);
++    fetchCalls.push({url:u,init});
++    if(init.method==='POST'&&u==='https://synthetic.invalid/api/upload/init'){
++      initBodies.push(JSON.parse(String(init.body)));
++      if(initStatus!==200)return{status:initStatus,json:async()=>({error:'Upload could not start.'})};
++      return{status:200,json:async()=>({uploadId:'synthetic-session',chunkSize:CHUNK,chunks:Math.ceil(size/CHUNK)})};
++    }
++    if(init.method==='PUT'&&u==='https://synthetic.invalid/api/upload/chunk'){
++      const headers=Object.fromEntries(Object.entries(init.headers||{}).map(([k,v])=>[k.toLowerCase(),String(v)]));
++      const index=Number(headers['x-upload-index']);
++      chunkBodies.push({index,id:headers['x-upload-id'],body:JSON.parse(String(init.body))});
++      if(changeAt!==null&&index===changeAt){epoch++;session={studentId:'UMP0002',password:'synthetic-b'};}
++      const isFinal=index===Math.ceil(size/CHUNK)-1;
++      return isFinal?{status:finalStatus,json:async()=>finalBody}:{status:200,json:async()=>({done:false,received:index+1,chunks:Math.ceil(size/CHUNK)})};
++    }
++    throw new Error('Unexpected fetch '+(init.method||'GET')+' '+u);
++  };
 +  const modules={
 +    '../storage/session':{getSavedSession:async()=>session,getSessionGeneration:()=>epoch,clearSavedSession:()=>{session=null;epoch++;clear++;}},
 +    '@react-native-async-storage/async-storage':{},
@@ -40314,9 +40545,9 @@ index 0000000..ec74450
 +    '../services/workspaceInbox':{readWorkspaceInbox:async()=>null},
 +    '../config':{config:{defaultApiMode:'live',proofUploadUrl:'https://synthetic.invalid/api/proof-upload',requestTimeoutMs:1000}},
 +  };
-+  const context={exports:{},URL,XMLHttpRequest:XHR,setTimeout,clearTimeout,require:n=>{assert.ok(n in modules,'unexpected import '+n);return modules[n];}};
++  const context={exports:{},URL,XMLHttpRequest:XHR,fetch:fetchRouter,AbortController,setTimeout,clearTimeout,require:n=>{assert.ok(n in modules,'unexpected import '+n);return modules[n];}};
 +  vm.runInNewContext(source,context);
-+  return{api:context.exports.api,reads,chunkBodies,initBodies,createCalls:()=>createCalls,clears:()=>clear};
++  return{api:context.exports.api,reads,chunkBodies,initBodies,createCalls:()=>createCalls,clears:()=>clear,fetchCalls};
 +}
 +
 +test('large proof transfers as JSON {data} slices through /api/upload',async()=>{
@@ -40328,6 +40559,10 @@ index 0000000..ec74450
 +  assert.deepEqual(h.reads.map(r=>r.length),[CHUNK,CHUNK,20*1024*1024-CHUNK*2]);
 +  assert.equal(h.reads.every(r=>r.encoding==='base64'),true);
 +  assert.equal(h.chunkBodies.length,3);
++  assert.equal(h.fetchCalls[0].url,'https://synthetic.invalid/api/upload/init');
++  assert.equal(h.fetchCalls[1].url,'https://synthetic.invalid/api/upload/chunk');
++  assert.equal(h.fetchCalls.every(c=>c.url.startsWith('https://synthetic.invalid/api/upload/')),true,'proof chunked requests stay on the single-/api gateway prefix');
++  assert.equal(h.fetchCalls.some(c=>c.url.includes('/api/api/')),false,'the historic double-/api prefix never reappears');
 +  assert.equal(h.chunkBodies.every(c=>c.id==='synthetic-session'),true);
 +  assert.equal(h.chunkBodies.map(c=>c.index).join(','),'0,1,2');
 +  assert.equal(typeof h.chunkBodies[0].body.data,'string');
@@ -42339,6 +42574,34 @@ index ce3d0dd..3667119 100644
  test('missing actor never reads/sends a selected proof',async()=>{const h=harness();h.setActor(null);await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,0);});
  test('web private viewer fetches with owner headers, never query credentials',async()=>{const h=harness();const blob=await h.api.getPrivateProof('/api/proof-file?fileId=synthetic_file');assert.equal(await blob.text(),'png!');assert.equal(h.calls[0].init.headers['X-Student-Id'],'UMP0001');assert.equal(h.calls[0].init.redirect,'error');assert.equal(h.calls[0].url.includes('synthetic'),true);assert.equal(h.calls[0].url.includes('password'),false);});
  for(const value of ['https://evil.invalid/api/proof-file?fileId=synthetic','/api/proof-file?fileId=a&fileId=b','/api/proof-file?fileId=a&url=https://evil.invalid','javascript:alert(1)'])test('private viewer never sends credentials to an untrusted or malformed reference',async()=>{const h=harness();await assert.rejects(h.api.getPrivateProof(value));assert.equal(h.calls.length,0);});
+diff --git a/test/private-proof.test.mjs b/test/private-proof.test.mjs
+index 1fad620..576dffc 100644
+--- a/test/private-proof.test.mjs
++++ b/test/private-proof.test.mjs
+@@ -56,6 +56,23 @@ test('Worker unauthenticated or cross-actor retrieval does not reach Drive',asyn
+ 
+ test('readonly-folder: no student bytes uploaded and no private capability advertised',async t=>{const calls=mock(t,'readonly-folder');await assert.rejects(upload);await assert.rejects(()=>handlePrivateProofCapabilities({method:'GET',headers,mentorApiUrl:env.MENTOR_ORIGIN,env}));assert.equal(calls.some(x=>x.url.includes('/upload/')),false);});
+ test('consumer-folder with a private ACL keeps the private flow (owner-account Drive is the real world)',async t=>{const calls=mock(t,'consumer-folder');const u=await upload();assert.equal(u.success,true);const cap=await handlePrivateProofCapabilities({method:'GET',headers,mentorApiUrl:env.MENTOR_ORIGIN,env});assert.equal(cap.status,200);assert.equal(cap.body.private,true);});
++test('proofs above the multipart threshold ride a resumable Drive session with the same verification tail',async t=>{
++ const calls=[];const original=globalThis.fetch;t.after(()=>{globalThis.fetch=original;});
++ const big=new Uint8Array(8*1024*1024+1);big[0]=7;
++ globalThis.fetch=async(url,init={})=>{url=String(url);calls.push({url,init});
++  if(url.includes('/upload/drive/v3/files?uploadType=resumable')){assert.equal(init.method,'POST');assert.equal(init.redirect,'error');const start=JSON.parse(init.body);assert.equal(start.appProperties.umpOwner,OWNER);assert.equal(start.appProperties.umpSchema,'private-v1');assert.equal(start.parents[0],FOLDER);assert.equal(init.headers['X-Upload-Content-Length'],String(big.byteLength));return new Response(null,{status:200,headers:{Location:'https://www.googleapis.com/upload/drive/v3/files/session/synthetic'}});}
++  if(url==='https://www.googleapis.com/upload/drive/v3/files/session/synthetic'){assert.equal(init.method,'PUT');assert.equal(init.headers['Content-Type'],'image/png');assert.equal(init.body.byteLength,big.byteLength);return Response.json({id:FILE});}
++  if(url.includes(`/files/${FOLDER}?`))return Response.json({id:FOLDER,mimeType:'application/vnd.google-apps.folder',capabilities:{canAddChildren:true},trashed:false});
++  if(url.includes('/permissions'))return Response.json({permissions:[{type:'user',role:'owner',emailAddress:PRINCIPAL}]});
++  if(url.includes(`/files/${FILE}?`))return Response.json({id:FILE,mimeType:'image/png',size:String(big.byteLength),trashed:false,appProperties:{umpOwner:OWNER,umpPurpose:'study-proof',umpSchema:'private-v1'}});
++  throw Error('Unexpected synthetic request: '+url);
++ };
++ const result=await uploadPrivateProof({studentId:OWNER,fileName:'synthetic.png',mimeType:'image/png',bytes:big,folderId:FOLDER,principal:PRINCIPAL,token:'synthetic'});
++ assert.equal(result.success,true);assert.equal(result.fileId,FILE);assert.equal(result.proofUrl,`/api/proof-file?fileId=${FILE}`);
++ assert.ok(calls.some(c=>c.url.includes('uploadType=resumable')),'resumable session opened');
++ assert.ok(calls.some(c=>c.url.includes('/session/synthetic')),'media PUT to the session URL');
++ assert.equal(calls.some(c=>c.url.includes('uploadType=multipart')),false,'no giant multipart body for large proofs');
++});
+ test('Node upload falls back to the owner script when direct Drive write is quota-blocked, binds the proof and answers canonically',async t=>{
+  const calls=[];const original=globalThis.fetch;t.after(()=>{globalThis.fetch=original;});
+  globalThis.fetch=async(url,init={})=>{url=String(url);calls.push({url,init});
 diff --git a/test/solved-sheets-separate.test.mjs b/test/solved-sheets-separate.test.mjs
 index 5860d9b..4a1a8ff 100644
 --- a/test/solved-sheets-separate.test.mjs
