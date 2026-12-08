@@ -1,4 +1,5 @@
 name: deploy-cloud-run
+# retrigger (comment-only): UMP9999 access re-enable — verify-deploy UMP9999 gate
 
 # One deploy path, same as scripts/deploy.sh: contract guard → backend tests →
 # build gate → Cloud Build image → Cloud Run → verify the live URL.
