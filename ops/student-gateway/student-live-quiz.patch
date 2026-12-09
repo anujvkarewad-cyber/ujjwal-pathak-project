@@ -36680,7 +36680,7 @@ index 34da2f54662b23edd0450c8772a9085a7aec6945..36d801252468c927d7e1e474d2568b28
 +// The Apps Script owner fallback receives a single base64 JSON request; keep
 +// its advertised ceiling aligned with uploadStudyProof_ rather than promising
 +// chunked Drive capacity it cannot accept.
-+export const APPS_SCRIPT_PROOF_MAX = 10 * 1024 * 1024;
++export const APPS_SCRIPT_PROOF_MAX = 30 * 1024 * 1024;
  
  export const ALLOWED_PROOF_TYPES = new Set([
    "application/pdf",
@@ -42662,7 +42662,7 @@ index 1fad620e20706b49baeb2a5df59c44ea8506bcd8..9fa4c5fbcc193f4f5e419ced208a1ea0
    throw Error('Unexpected synthetic request');};
   const res=await handlePrivateProofCapabilities({method:'GET',headers,mentorApiUrl:env.MENTOR_ORIGIN,env:{...env,APPS_SCRIPT_URL:'https://script.invalid',PROOF_UPLOAD_KEY:'k'}});
 - assert.equal(res.status,200);assert.equal(res.body.protocol,'private-v1');assert.equal(res.body.private,true);
-+ assert.equal(res.status,200);assert.equal(res.body.protocol,'private-v1');assert.equal(res.body.private,true);assert.equal(res.body.maxBytes,10*1024*1024);
++ assert.equal(res.status,200);assert.equal(res.body.protocol,'private-v1');assert.equal(res.body.private,true);assert.equal(res.body.maxBytes,30*1024*1024);
  });
  test('Node capability fails closed when the destination is broken AND no script endpoint exists',async t=>{
   const original=globalThis.fetch;t.after(()=>{globalThis.fetch=original;});
