@@ -31895,10 +31895,10 @@ literal 0
 HcmV?d00001
 
 diff --git a/api.js b/api.js
-index 30cae9d..9349936 100644
+index 30cae9d..235f70c 100644
 --- a/api.js
 +++ b/api.js
-@@ -178,22 +178,70 @@ async function readPrivateWorkspace(section, expectedStudentId) {
+@@ -178,24 +178,107 @@ async function readPrivateWorkspace(section, expectedStudentId) {
    } catch { return null; }
  }
  
@@ -31917,21 +31917,55 @@ index 30cae9d..9349936 100644
 +  const init = await initRes.json().catch(() => ({}));
 +  if (!initRes.ok || !init.uploadId) throw new Error(init.error || 'Upload could not start.');
 +  const chunkSize = init.chunkSize, chunks = init.chunks, uploadId = init.uploadId;
++
++  // fetch() does not expose request-upload progress in browsers. XHR does, so
++  // each raw chunk reports real bytes as they leave the device instead of
++  // jumping only when the server acknowledges the whole chunk.
++  const putChunk = (url, part, chunkHeaders) => new Promise((resolve, reject) => {
++    const xhr = new XMLHttpRequest();
++    xhr.open('PUT', url, true);
++    xhr.responseType = 'text';
++    Object.entries(chunkHeaders).forEach(([key, value]) => xhr.setRequestHeader(key, value));
++    xhr.upload.onprogress = (event) => {
++      if (event && event.lengthComputable && event.total > 0) {
++        resolveProgress(event.loaded, event.total);
++      }
++    };
++    xhr.onload = () => {
++      let data = {};
++      try { data = JSON.parse(xhr.responseText || '{}'); } catch { /* non-JSON error body */ }
++      resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, data });
++    };
++    xhr.onerror = () => reject(new Error('Network error while uploading. Check your connection and try again.'));
++    xhr.ontimeout = () => reject(new Error('Upload timed out. Check your connection and try again.'));
++    xhr.onabort = () => reject(new Error('Upload was cancelled. Please try again.'));
++    try { xhr.send(part); } catch { reject(new Error('Upload could not start. Check your connection and try again.')); }
++  });
++
++  let resolveProgress = () => {};
 +  try {
 +    if (onProgress) onProgress(0, total);
 +    for (let index = 0; index < chunks; index += 1) {
 +      const start = index * chunkSize;
 +      const end = Math.min(start + chunkSize, total);
 +      const part = file ? file.slice(start, end) : bytes.subarray(start, end);
-+      const res = await fetch('/api/upload/chunk', {
-+        method: 'PUT',
-+        headers: { 'Content-Type': 'application/octet-stream', 'X-Upload-Id': uploadId, 'X-Upload-Index': String(index) },
-+        body: part,
++      // Never show 100% before the server confirms the final chunk. The UI
++      // may reach 99% while the last bytes are in flight, then 100% on ack.
++      resolveProgress = (loaded, chunkTotal) => {
++        const sent = Math.min(Number(chunkTotal) || (end - start), Math.max(0, Number(loaded) || 0));
++        if (onProgress) onProgress(Math.min(end, start + sent, total - 1), total);
++      };
++      const res = await putChunk('/api/upload/chunk', part, {
++        'Content-Type': 'application/octet-stream',
++        'X-Upload-Id': uploadId,
++        'X-Upload-Index': String(index),
 +      });
-+      const data = await res.json().catch(() => ({}));
-+      if (!res.ok) throw new Error(data.error || ('Chunk ' + (index + 1) + ' of ' + chunks + ' failed.'));
-+      if (onProgress) onProgress(end, total);
-+      if (data.done !== false) return { ok: res.ok, status: res.status, data }; // final chunk → flow handler's response
++      resolveProgress = () => {};
++      if (!res.ok) throw new Error(res.data.error || ('Chunk ' + (index + 1) + ' of ' + chunks + ' failed.'));
++      // The transport can confirm receipt of these bytes, but only the flow
++      // handler can confirm the upload result. Keep the last percent in flight.
++      if (onProgress && index < chunks - 1) onProgress(end, total);
++      if (res.data.done !== false) return { ok: res.ok, status: res.status, data: res.data }; // final chunk → flow handler's response
 +    }
 +    throw new Error('Upload ended unexpectedly. Try again.');
 +  } catch (err) {
@@ -31974,8 +32008,11 @@ index 30cae9d..9349936 100644
 +  if(!outcome?.ok || data?.success!==true || data?.ok===false || data?.error || typeof data.proofUrl!=='string' || !data.proofUrl.trim()) throw new Error('Proof upload was not acknowledged. Keep this draft; do not submit it again until checked.');
    const url=new URL(data.proofUrl,window.location.origin);
    if(url.username || url.password || url.origin!==window.location.origin || url.pathname!=='/api/proof-file' || url.hash || [...url.searchParams.keys()].some(k=>k!=='fileId') || url.searchParams.getAll('fileId').length!==1) throw new Error('Invalid proof acknowledgement.');
++  if (onProgress) onProgress(bytes.length, bytes.length);
    return url.origin===window.location.origin ? url.pathname+url.search : url.href;
-@@ -208,13 +256,62 @@ async function readPrivateStudyProof(value) {
+ }
+ async function readPrivateStudyProof(value) {
+@@ -208,13 +291,62 @@ async function readPrivateStudyProof(value) {
    const mimeType=(response.headers.get('Content-Type')||'').split(';')[0];
    if(!['image/jpeg','image/png','image/webp','application/pdf'].includes(mimeType) || !response.body) throw new Error('Invalid proof response.');
    const reader=response.body.getReader(), chunks=[];let size=0;
@@ -32039,7 +32076,7 @@ index 30cae9d..9349936 100644
  
  window.UMP_API = {
  
-@@ -249,9 +346,9 @@ window.UMP_API = {
+@@ -249,9 +381,9 @@ window.UMP_API = {
      return callAPI("getStudyLog", { studentId });
    },
  
@@ -32051,7 +32088,7 @@ index 30cae9d..9349936 100644
      const {proofFile,...fields}=entry;
      return callAPI("addStudyLog",{studentId,...fields,proofUrl});
    },
-@@ -260,10 +357,10 @@ window.UMP_API = {
+@@ -260,10 +392,10 @@ window.UMP_API = {
      return callAPI("getSolvedQuestions", { studentId });
    },
  
@@ -32064,7 +32101,7 @@ index 30cae9d..9349936 100644
          const { sheetFile, ...rest } = entry;
          return callAPI("addSolvedQuestions", { studentId, ...rest, proofUrl: sheetUrl });
        }
-@@ -273,7 +370,7 @@ window.UMP_API = {
+@@ -273,7 +405,7 @@ window.UMP_API = {
      for (const item of entry.solvedQuestions) {
        if (!item) continue;
        if (item.sheetFile) {
@@ -32073,7 +32110,7 @@ index 30cae9d..9349936 100644
          const { sheetFile, ...restItem } = item;
          uploadedItems.push({ ...restItem, proofUrl: sheetUrl });
        } else {
-@@ -294,10 +391,29 @@ window.UMP_API = {
+@@ -294,10 +426,29 @@ window.UMP_API = {
  
    getPrivateProof(value) { return readPrivateStudyProof(value); },
  
@@ -32163,13 +32200,13 @@ index 62db30b..9368449 100644
          return res.status(200).json({ result: body.result });
        } catch {
 diff --git a/app.js b/app.js
-index 253e2da..0d4048c 100644
+index 253e2da..049489a 100644
 --- a/app.js
 +++ b/app.js
 @@ -1,5 +1,5 @@
 -const APP_VERSION = "2.9.2";
 -const LIVE_QUIZ_ENABLED = false;
-+const APP_VERSION = "2.9.16";
++const APP_VERSION = "2.9.17";
 +const LIVE_QUIZ_ENABLED = true;
  
  (function () {
@@ -36213,7 +36250,7 @@ index 0000000..c29f720
 +  return out;
 +}
 diff --git a/index.html b/index.html
-index a548f52..86e6b1b 100644
+index a548f52..21fbe75 100644
 --- a/index.html
 +++ b/index.html
 @@ -23,8 +23,8 @@
@@ -36222,8 +36259,8 @@ index a548f52..86e6b1b 100644
  
 -<link rel="stylesheet" href="style.css?v=2.9.2">
 -<link rel="stylesheet" href="midnight.css?v=2.9.2">
-+<link rel="stylesheet" href="style.css?v=2.9.16">
-+<link rel="stylesheet" href="midnight.css?v=2.9.16">
++<link rel="stylesheet" href="style.css?v=2.9.17">
++<link rel="stylesheet" href="midnight.css?v=2.9.17">
  
  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
  </head>
@@ -36364,10 +36401,10 @@ index a548f52..86e6b1b 100644
 -<script src="firebase-init.js?v=2.9.2"></script>
 -<script src="learning-data.js?v=2.9.2"></script>
 -<script src="mentor-host.js?v=2.9.2"></script>
-+<script src="api.js?v=2.9.16"></script>
-+<script src="firebase-init.js?v=2.9.16"></script>
-+<script src="learning-data.js?v=2.9.16"></script>
-+<script src="mentor-host.js?v=2.9.16"></script>
++<script src="api.js?v=2.9.17"></script>
++<script src="firebase-init.js?v=2.9.17"></script>
++<script src="learning-data.js?v=2.9.17"></script>
++<script src="mentor-host.js?v=2.9.17"></script>
  <script>
    // Provider origins are not exposed to browsers. This guard uses only the
    // same-origin Cloudflare gateway if the resolver failed to load.
@@ -36386,20 +36423,20 @@ index a548f52..86e6b1b 100644
 -<script src="app-extras.js?v=2.9.2"></script>
 -    <script src="smart-targets-web.js?v=2.9.2"></script>
 -    <script src="app.js?v=2.9.2"></script>
-+<script src="live-bank-loader.js?v=2.9.16"></script>
-+<script src="mcq-cloud-sync.js?v=2.9.16"></script>
-+<script src="mcq-progress-share.js?v=2.9.16"></script>
-+<script src="practice-client.js?v=2.9.16"></script>
-+<script src="receipt-audio-vault.js?v=2.9.16"></script>
-+  <script src="receipt-voice.js?v=2.9.16"></script>
-+<script src="learning-tools.js?v=2.9.16"></script>
-+<script src="web-tests.js?v=2.9.16"></script>
-+<script src="app-extras.js?v=2.9.16"></script>
-+    <script src="smart-targets-web.js?v=2.9.16"></script>
-+    <script src="live-quiz-web.js?v=2.9.16"></script>
-+    <script src="pdf-annotator.js?v=2.9.16"></script>
-+  <script src="app.js?v=2.9.16"></script>
-+  <script type="module" src="companion.js?v=2.9.16"></script>
++<script src="live-bank-loader.js?v=2.9.17"></script>
++<script src="mcq-cloud-sync.js?v=2.9.17"></script>
++<script src="mcq-progress-share.js?v=2.9.17"></script>
++<script src="practice-client.js?v=2.9.17"></script>
++<script src="receipt-audio-vault.js?v=2.9.17"></script>
++  <script src="receipt-voice.js?v=2.9.17"></script>
++<script src="learning-tools.js?v=2.9.17"></script>
++<script src="web-tests.js?v=2.9.17"></script>
++<script src="app-extras.js?v=2.9.17"></script>
++    <script src="smart-targets-web.js?v=2.9.17"></script>
++    <script src="live-quiz-web.js?v=2.9.17"></script>
++    <script src="pdf-annotator.js?v=2.9.17"></script>
++  <script src="app.js?v=2.9.17"></script>
++  <script type="module" src="companion.js?v=2.9.17"></script>
  <script>
  
  if ("serviceWorker" in navigator) {
@@ -38255,10 +38292,16 @@ index 0000000..f2b5f33
 +  };
 +})();
 diff --git a/mobile/src/api/client.ts b/mobile/src/api/client.ts
-index 039f95b..23598df 100644
+index 039f95b..666d5aa 100644
 --- a/mobile/src/api/client.ts
 +++ b/mobile/src/api/client.ts
-@@ -7,12 +7,19 @@ import type { AddSolvedQuestionsPayload, Announcement, ApiSuccess, AppRelease, A
+@@ -2,17 +2,25 @@ import { getSavedSession, clearSavedSession, getSessionGeneration } from '../sto
+ import AsyncStorage from '@react-native-async-storage/async-storage';
+ import * as FileSystem from 'expo-file-system/legacy';
+ import { readWorkspaceInbox } from '../services/workspaceInbox';
++import { uploadNativeChunk } from '../services/nativeChunkUpload';
+ import { config } from '../config';
+ import type { AddSolvedQuestionsPayload, Announcement, ApiSuccess, AppRelease, AttendanceStatus, LeaderboardEntry, MentorFeedback, MentorNote, SolvedQuestionsSummary, Stats, Student, StudyLog, StudyLogPayload, StudyNote, WeeklyReport } from '../types';
  type ApiEnvelope<T> = { result?: T; error?: string };
  type NativeJsonResponse<T> = { status: number; data: ApiEnvelope<T> };
  export type ApiMode = 'mock' | 'live-readonly' | 'live';
@@ -38278,7 +38321,7 @@ index 039f95b..23598df 100644
  /**
   * React Native's fetch implementation can cancel otherwise healthy Android
   * requests before response.json() runs (the affected devices report
-@@ -28,7 +35,7 @@ function postJsonNative<T>(
+@@ -28,7 +36,7 @@ function postJsonNative<T>(
    timeoutMs: number,
    studyLogWrite = false,
    actorHeaders: Record<string,string> = {},
@@ -38287,7 +38330,7 @@ index 039f95b..23598df 100644
  ): Promise<NativeJsonResponse<T>> {
    return new Promise((resolve, reject) => {
      const xhr = new XMLHttpRequest();
-@@ -220,7 +227,7 @@ class ApiClient {
+@@ -220,7 +228,7 @@ class ApiClient {
      return this.call<ApiSuccess>('deleteStudyLog', { studentId, ...entry });
    }
  
@@ -38296,7 +38339,7 @@ index 039f95b..23598df 100644
      this.blockBackendWrite('Proof upload');
      if (!config.proofUploadUrl) throw new Error('Proof upload is not configured for this build.');
      const epoch = getSessionGeneration();
-@@ -234,67 +241,170 @@ class ApiClient {
+@@ -234,67 +242,181 @@ class ApiClient {
      const ready=await getSavedSession();
      if(epoch!==getSessionGeneration() || ready?.studentId!==actor.studentId || ready?.password!==actor.password) throw new Error('Student session changed. Keep your draft.');
      const support=capability.data as unknown as {protocol?:string;private?:boolean;maxBytes?:number};
@@ -38429,16 +38472,27 @@ index 039f95b..23598df 100644
 +        const position = index * plan.chunkSize;
 +        const length = Math.min(plan.chunkSize, size - position);
 +        const slice = await FileSystem.readAsStringAsync(input.fileUri, { encoding: 'base64', position, length });
-+        const chunk = await send(
-+          'PUT',
-+          `${gateway}/api/upload/chunk`,
-+          { data: slice },
-+          PROOF_CHUNK_TIMEOUT_MS,
-+          { 'X-Upload-Id': plan.uploadId, 'X-Upload-Index': String(index) },
-+          `Chunk ${index + 1} of ${plan.chunks} could not be sent. Check your connection and try again.`,
-+          'The server is taking too long to respond. Please try again.',
-+        );
-+        if (chunk.status >= 200 && chunk.status < 300) reportProgress(position + length, size);
++        let chunk: { status: number; data: Record<string, unknown> | null };
++        try {
++          const uploaded = await uploadNativeChunk({
++            url: `${gateway}/api/upload/chunk`,
++            base64: slice,
++            length,
++            headers: { 'X-Upload-Id': plan.uploadId, 'X-Upload-Index': String(index) },
++            timeoutMs: PROOF_CHUNK_TIMEOUT_MS,
++            timeoutMessage: 'The server is taking too long to respond. Please try again.',
++            onProgress: (sent) => {
++              // Keep 100% reserved for the server-confirmed final response.
++              reportProgress(Math.min(position + sent, size - 1), size);
++            },
++          });
++          let data: Record<string, unknown> | null = null;
++          try { data = JSON.parse(uploaded.body || '{}') as Record<string, unknown>; } catch { data = null; }
++          chunk = { status: uploaded.status, data };
++        } catch (error) {
++          const message = error instanceof Error ? error.message : '';
++          throw new Error(message || `Chunk ${index + 1} of ${plan.chunks} could not be sent. Check your connection and try again.`);
++        }
 +        const chunkData = chunk.data as { done?: boolean } | null;
 +        if (chunkData?.done !== false) {
 +          status = chunk.status;
@@ -38455,7 +38509,7 @@ index 039f95b..23598df 100644
 +      if (!status) throw new Error('Upload ended unexpectedly. Check your connection, then try again.');
 +    } else {
 +      // Small files keep the proven native single-shot stream (no temp copies,
-+      // no extra round trips) — bounded by the gateway's30 MB request cap.
++      // no extra round trips) — bounded by the gateway's 30 MB request cap.
 +      const uploadTask = FileSystem.createUploadTask(config.proofUploadUrl, input.fileUri, {
 +        httpMethod: 'PUT',
 +        uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
@@ -38465,7 +38519,7 @@ index 039f95b..23598df 100644
 +        const expected = Number(progress.totalBytesExpectedToSend);
 +        const sent = Number(progress.totalBytesSent);
 +        reportProgress(
-+          Math.min(size, Math.max(0, Number.isFinite(sent) ? sent : 0)),
++          Math.min(size - 1, Math.max(0, Number.isFinite(sent) ? sent : 0)),
 +          Number.isFinite(expected) && expected > 0 ? expected : size,
 +        );
 +      });
@@ -38490,7 +38544,6 @@ index 039f95b..23598df 100644
 +        }
 +        if (!response) throw new Error('Proof upload was cancelled. Please select the file again.');
 +        status = response.status;
-+        if (status >= 200 && status < 300) reportProgress(size, size);
 +        try { result = JSON.parse(response.body || '{}') as typeof result; }
 +        catch { throw new Error('Proof upload outcome is unknown. Keep your draft and check before retrying.'); }
 +      } finally {
@@ -38514,6 +38567,7 @@ index 039f95b..23598df 100644
 +    }
 +    const proof=new URL(result.proofUrl,config.proofUploadUrl);
 +    if(proof.origin!==new URL(config.proofUploadUrl).origin || proof.pathname!=='/api/proof-file' || proof.username || proof.password || proof.hash || [...proof.searchParams.keys()].some(k=>k!=='fileId') || proof.searchParams.getAll('fileId').length!==1) throw new Error('Private proof was not acknowledged. Keep your draft.');
++    reportProgress(size, size);
 +    return { proofUrl: proof.pathname+proof.search };
    }
  
@@ -42330,17 +42384,18 @@ index 0000000..cbe103e
 +
 +registerLiveQuizGlobalBridge();
 diff --git a/mobile/src/services/mentorTests.ts b/mobile/src/services/mentorTests.ts
-index 4ae34e8..86939c5 100644
+index 4ae34e8..7aa2874 100644
 --- a/mobile/src/services/mentorTests.ts
 +++ b/mobile/src/services/mentorTests.ts
-@@ -1,4 +1,6 @@
+@@ -1,4 +1,7 @@
  import { getSavedSession, getSessionGeneration } from '../storage/session';
 +import * as LegacyFileSystem from 'expo-file-system/legacy';
++import { uploadNativeChunk } from './nativeChunkUpload';
 +import { config } from '../config';
  
  /**
   * Native Mentor Tests flow (v1.15.0).
-@@ -12,8 +14,12 @@ const PYTHON_BACKEND = 'https://ujjwal-pathak-app-566076646952.asia-south1.run.a
+@@ -12,8 +15,12 @@ const PYTHON_BACKEND = 'https://ujjwal-pathak-app-566076646952.asia-south1.run.a
  const APPS_SCRIPT_URL =
    'https://script.google.com/macros/s/AKfycbzyfWa8agayMB0XLjkbfhfj2MdIRElAiY2Wnd7-eQKd1zlMl099ky6Cif06TWydzr8D/exec';
  
@@ -42354,7 +42409,7 @@ index 4ae34e8..86939c5 100644
  
  export type MentorTest = {
    id: string;
-@@ -192,9 +198,12 @@ export async function submitMcqAnswers(opts: {
+@@ -192,9 +199,12 @@ export async function submitMcqAnswers(opts: {
  
  /** Direct Apps Script base64 upload (same payload shape as the web app). Returns the Drive share URL. */
  export async function uploadAnswerSheet(opts: {
@@ -42368,7 +42423,7 @@ index 4ae34e8..86939c5 100644
  }): Promise<string> {
    const generation = getSessionGeneration();
    const actor = await creds();
-@@ -203,6 +212,100 @@ export async function uploadAnswerSheet(opts: {
+@@ -203,6 +213,104 @@ export async function uploadAnswerSheet(opts: {
      return generation === getSessionGeneration() && current?.studentId === actor.studentId && current?.password === actor.password;
    };
    if (!await stillOwner()) throw new Error('Session changed. Keep the original file.');
@@ -42385,9 +42440,9 @@ index 4ae34e8..86939c5 100644
 +  reportProgress(0, size);
 +
 +  // Chunked path: the phone never materialises the whole file as one base64
-+  // string. Slices (8 MiB) ride JSON {data:base64} PUTs to the gateway, which
-+  // assembles them and relays to Apps Script on the final chunk — the same
-+  // relay the web app uses, with Google's payload wall enforced there.
++  // string. Slices (8 MiB) upload as raw binary through Expo's native task,
++  // which reports real byte progress; the gateway assembles them and relays
++  // to Apps Script on the final chunk with Google's payload wall enforced.
 +  if (opts.uri) {
 +    if (!config.gatewayOrigin) throw new Error('Upload is not configured for this build.');
 +    const flowHeaders = {
@@ -42422,30 +42477,33 @@ index 4ae34e8..86939c5 100644
 +      const position = index * plan.chunkSize;
 +      const length = Math.min(plan.chunkSize, size - position);
 +      const data = await LegacyFileSystem.readAsStringAsync(opts.uri, { encoding: 'base64', position, length });
-+      const controller = new AbortController();
-+      const timer = setTimeout(() => controller.abort(), ANSWER_CHUNK_TIMEOUT_MS);
-+      let res: Response;
++      let uploaded: { status: number; body: string };
 +      try {
-+        res = await fetch(`${config.gatewayOrigin}/api/upload/chunk`, {
-+          method: 'PUT',
++        uploaded = await uploadNativeChunk({
++          url: `${config.gatewayOrigin}/api/upload/chunk`,
++          base64: data,
++          length,
 +          headers: {
-+            'Content-Type': 'application/json',
 +            'X-Upload-Id': String(plan.uploadId),
 +            'X-Upload-Index': String(index),
 +          },
-+          body: JSON.stringify({ data }),
-+          signal: controller.signal,
++          timeoutMs: ANSWER_CHUNK_TIMEOUT_MS,
++          timeoutMessage: 'Upload timed out after 2 minutes. Check your connection, keep the original file, then try again — Wi-Fi is more reliable for multi-MB PDFs.',
++          onProgress: (sent) => {
++            // The final 100% is emitted only after the gateway confirms the
++            // completed answer upload, not while the last chunk is in flight.
++            reportProgress(Math.min(position + sent, size - 1), size);
++          },
 +        });
 +      } catch (e) {
-+        if (controller.signal.aborted) {
-+          throw new Error('Upload timed out after 2 minutes. Check your connection, keep the original file, then try again — Wi-Fi is more reliable for multi-MB PDFs.');
-+        }
-+        throw e;
-+      } finally {
-+        clearTimeout(timer);
++        if (e instanceof Error && /timed out/i.test(e.message)) throw e;
++        throw new Error('Chunk could not be sent. Check your connection, keep the original file, then try again.');
 +      }
-+      const body = await res.json().catch(() => null) as Record<string, unknown> | null;
-+      if (res.ok) reportProgress(position + length, size);
++      const res = { ok: uploaded.status >= 200 && uploaded.status < 300, status: uploaded.status };
++      const body = (() => {
++        try { return JSON.parse(uploaded.body || '{}') as Record<string, unknown>; }
++        catch { return null; }
++      })() as Record<string, unknown> | null;
 +      if (body && (body as { done?: boolean }).done !== false) {
 +        final = { ok: res.ok, body: body || {} };
 +        break;
@@ -42462,6 +42520,7 @@ index 4ae34e8..86939c5 100644
 +      || typeof url !== 'string' || !url.trim()) {
 +      throw new Error(String(data.error || 'Upload could not be confirmed. Keep the original file and check before retrying.'));
 +    }
++    reportProgress(size, size);
 +    return url;
 +  }
 +
@@ -42469,7 +42528,7 @@ index 4ae34e8..86939c5 100644
    // This preserves the existing Script wire contract, NOT proof of Script-side
    // authentication/private ACLs. Those require the authoritative source.
    // Apps Script converts the base64 payload server-side and can be slow on
-@@ -213,7 +316,7 @@ export async function uploadAnswerSheet(opts: {
+@@ -213,7 +321,7 @@ export async function uploadAnswerSheet(opts: {
    let res: Response;
    try {
      res = await fetch(APPS_SCRIPT_URL, {
@@ -42478,14 +42537,88 @@ index 4ae34e8..86939c5 100644
        signal: controller.signal,
      });
    } catch (e) {
-@@ -225,6 +328,7 @@ export async function uploadAnswerSheet(opts: {
-     clearTimeout(timer);
+@@ -231,6 +339,7 @@ export async function uploadAnswerSheet(opts: {
+   if (!res.ok || !data || data.error || data.ok === false || data.success === false || result?.error || result?.ok === false || result?.success === false || typeof url !== 'string' || !url.trim()) {
+     throw new Error('Upload could not be confirmed. Keep the original file and check before retrying.');
    }
-   const data = await res.json().catch(() => null);
-+  if (res.ok) reportProgress(size, size);
-   if (!await stillOwner()) throw new Error('Session changed. Keep the original file.');
-   const result = data?.result;
-   const url = typeof result === 'string' ? result : result?.url;
++  reportProgress(size, size);
+   return url;
+ 
+ }
+diff --git a/mobile/src/services/nativeChunkUpload.ts b/mobile/src/services/nativeChunkUpload.ts
+new file mode 100644
+index 0000000..2d26848
+--- /dev/null
++++ b/mobile/src/services/nativeChunkUpload.ts
+@@ -0,0 +1,68 @@
++import * as FileSystem from 'expo-file-system/legacy';
++
++export type NativeChunkUploadResult = {
++  status: number;
++  body: string;
++};
++
++/**
++ * Upload one raw /api/upload/chunk body through Expo's native streaming task.
++ *
++ * The gateway accepts raw octet-stream chunks, so the phone does not need to
++ * wrap each slice in JSON/base64. A short-lived cache file lets the native
++ * upload task report real totalBytesSent progress instead of jumping from one
++ * acknowledged chunk to the next.
++ */
++export async function uploadNativeChunk(opts: {
++  url: string;
++  base64: string;
++  length: number;
++  headers: Record<string, string>;
++  timeoutMs: number;
++  timeoutMessage: string;
++  onProgress?: (sentBytes: number, totalBytes: number) => void;
++}): Promise<NativeChunkUploadResult> {
++  const cacheDir = FileSystem.cacheDirectory;
++  if (!cacheDir) throw new Error('Upload cache is unavailable. Keep the original file and try again.');
++  if (!Number.isFinite(opts.length) || opts.length <= 0) throw new Error('Upload chunk is empty.');
++
++  const tempUri = `${cacheDir}ump-chunk-${Date.now()}-${Math.random().toString(36).slice(2)}.part`;
++  await FileSystem.writeAsStringAsync(tempUri, opts.base64, {
++    encoding: FileSystem.EncodingType.Base64,
++  });
++
++  let timer: ReturnType<typeof setTimeout> | undefined;
++  try {
++    const task = FileSystem.createUploadTask(
++      opts.url,
++      tempUri,
++      {
++        httpMethod: 'PUT',
++        uploadType: FileSystem.FileSystemUploadType.BINARY_CONTENT,
++        mimeType: 'application/octet-stream',
++        headers: { 'Content-Type': 'application/octet-stream', ...opts.headers },
++      },
++      (progress) => {
++        const expected = Number(progress.totalBytesExpectedToSend);
++        const sent = Number(progress.totalBytesSent);
++        opts.onProgress?.(
++          Math.min(opts.length, Math.max(0, Number.isFinite(sent) ? sent : 0)),
++          Number.isFinite(expected) && expected > 0 ? expected : opts.length,
++        );
++      },
++    );
++
++    const timeout = new Promise<never>((_, reject) => {
++      timer = setTimeout(() => {
++        void task.cancelAsync();
++        reject(new Error(opts.timeoutMessage));
++      }, opts.timeoutMs);
++    });
++    const response = await Promise.race([task.uploadAsync(), timeout]);
++    if (!response) throw new Error('Upload was cancelled. Keep the original file and try again.');
++    return { status: response.status, body: String(response.body || '') };
++  } finally {
++    if (timer) clearTimeout(timer);
++    await FileSystem.deleteAsync(tempUri, { idempotent: true }).catch(() => undefined);
++  }
++}
 diff --git a/mobile/src/services/pdfViewerBundle.ts b/mobile/src/services/pdfViewerBundle.ts
 index 4a9fcfc..f00c5a5 100644
 --- a/mobile/src/services/pdfViewerBundle.ts
@@ -42726,10 +42859,10 @@ index abe269c..c6c657e 100644
  export type SolvedDayItem = {
 diff --git a/mobile/test/answer-chunked-upload.test.cjs b/mobile/test/answer-chunked-upload.test.cjs
 new file mode 100644
-index 0000000..67df4b0
+index 0000000..1d100b3
 --- /dev/null
 +++ b/mobile/test/answer-chunked-upload.test.cjs
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,103 @@
 +const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),ts=require('typescript');
 +const code=ts.transpileModule(fs.readFileSync(path.join(__dirname,'../src/services/mentorTests.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
 +const CHUNK=8*1024*1024;
@@ -42742,6 +42875,16 @@ index 0000000..67df4b0
 +    '../storage/session':{getSavedSession:async()=>actor,getSessionGeneration:()=>epoch},
 +    '../config':{config:{gatewayOrigin:'https://gateway.invalid'}},
 +    'expo-file-system/legacy':{readAsStringAsync:async(uri,opts)=>{reads.push({uri,...opts});return 'c2xpc2U=';}},
++    './nativeChunkUpload':{uploadNativeChunk:async(opts)=>{
++      const index=Number(opts.headers['X-Upload-Index']);
++      chunks.push({index,id:opts.headers['X-Upload-Id'],base64:opts.base64,length:opts.length});
++      opts.onProgress?.(Math.floor(opts.length/4),opts.length);
++      opts.onProgress?.(Math.floor(opts.length/2),opts.length);
++      opts.onProgress?.(opts.length,opts.length);
++      if(changeAt!==null&&index===changeAt){epoch++;actor={studentId:'OTHER',password:'other-synthetic'};}
++      const isFinal=index===Math.ceil(size/CHUNK)-1;
++      return{status:isFinal?finalStatus:200,body:JSON.stringify(isFinal?finalBody:{done:false})};
++    }},
 +  };
 +  const fetcher=async(url,init={})=>{
 +    const u=String(url);
@@ -42749,13 +42892,6 @@ index 0000000..67df4b0
 +    if(u==='https://gateway.invalid/api/upload/init'){
 +      if(initStatus!==200)return{ok:false,json:async()=>({error:'Upload could not start.'})};
 +      return{ok:true,json:async()=>({uploadId:'session-1',chunkSize:CHUNK,chunks:Math.ceil(size/CHUNK)})};
-+    }
-+    if(u==='https://gateway.invalid/api/upload/chunk'){
-+      const index=Number((init.headers||{})['X-Upload-Index']);
-+      chunks.push({index,id:(init.headers||{})['X-Upload-Id'],body:JSON.parse(init.body)});
-+      if(changeAt!==null&&index===changeAt){epoch++;actor={studentId:'OTHER',password:'other-synthetic'};}
-+      const isFinal=index===Math.ceil(size/CHUNK)-1;
-+      return{ok:isFinal?finalStatus<300:true,json:async()=>isFinal?finalBody:{done:false}};
 +    }
 +    if(u.includes('script.google.com')){
 +      return{ok:true,json:async()=>({result:'https://synthetic.invalid/direct'})};
@@ -42775,7 +42911,8 @@ index 0000000..67df4b0
 +  assert.equal(h.reads.every(r=>r.encoding==='base64'),true);
 +  assert.equal(h.chunks.length,3);
 +  assert.equal(h.chunks.every(c=>c.id==='session-1'),true);
-+  assert.equal(typeof h.chunks[0].body.data,'string');
++  assert.equal(typeof h.chunks[0].base64,'string');
++  assert.equal(h.fetches.some(f=>f.u==='https://gateway.invalid/api/upload/chunk'),false,'native task sends chunks, not fetch');
 +  assert.equal(h.fetches.some(f=>f.u.includes('script.google.com')),false,'relay runs gateway-side, not from the phone');
 +  const init=JSON.parse(h.fetches[0].init.body);
 +  assert.equal(init.flow,'answer');
@@ -42783,10 +42920,14 @@ index 0000000..67df4b0
 +  assert.equal(init.headers['X-Student-Id'],'SYNTHETIC');
 +});
 +
-+test('chunked answer upload reports uploaded bytes and total bytes',async()=>{
++test('chunked answer upload reports continuous in-flight bytes and confirms at 100%',async()=>{
 +  const h=harness();const progress=[];
 +  await h.run({...uriOpts,onProgress:(loaded,total)=>progress.push([loaded,total])});
-+  assert.deepEqual(progress,[[0,20*1024*1024],[8*1024*1024,20*1024*1024],[16*1024*1024,20*1024*1024],[20*1024*1024,20*1024*1024]]);
++  assert.equal(progress[0][0],0);
++  assert.ok(progress.some(([loaded])=>loaded>0&&loaded<8*1024*1024));
++  assert.equal(progress.at(-1)[0],20*1024*1024);
++  assert.equal(progress.at(-1)[1],20*1024*1024);
++  assert.equal(progress.filter(([loaded])=>loaded===20*1024*1024).length,1,'100% waits for the final server response');
 +});
 +
 +test('34 MB relay ceiling rejects before any request',async()=>{
@@ -42804,7 +42945,9 @@ index 0000000..67df4b0
 +
 +test('relay rejection on the final chunk is reported, never confirmed',async()=>{
 +  const h=harness({finalStatus:413,finalBody:{error:'Answer sheets up to 34 MB are supported (Google Drive relay limit) — compress the PDF and retry.'}});
-+  await assert.rejects(h.run(),/relay limit/);
++  const progress=[];
++  await assert.rejects(h.run({...uriOpts,onProgress:(loaded,total)=>progress.push([loaded,total])}),/relay limit/);
++  assert.equal(progress.some(([loaded])=>loaded===uriOpts.size),false,'a rejected final response never reaches 100%');
 +});
 +
 +test('account switch mid-transfer discards the upload',async()=>{
@@ -42974,6 +43117,97 @@ index 0000000..24d4908
 +  await assert.rejects(h.api.fetchLiveQuizPaper('LQ-1'), /Login required/);
 +  assert.equal(h.calls.length, 0);
 +});
+diff --git a/mobile/test/native-chunk-upload.test.cjs b/mobile/test/native-chunk-upload.test.cjs
+new file mode 100644
+index 0000000..6bff88a
+--- /dev/null
++++ b/mobile/test/native-chunk-upload.test.cjs
+@@ -0,0 +1,85 @@
++const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),ts=require('typescript');
++const source=ts.transpileModule(fs.readFileSync(path.join(__dirname,'../src/services/nativeChunkUpload.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
++
++function harness({status=200,body='{"done":false}',reject=null,pending=false,cache='file://cache/'}={}){
++  const writes=[],deletes=[],tasks=[],progress=[];
++  const modules={
++    'expo-file-system/legacy':{
++      cacheDirectory:cache,
++      EncodingType:{Base64:'base64'},
++      FileSystemUploadType:{BINARY_CONTENT:0},
++      writeAsStringAsync:async(uri,data,options)=>{writes.push({uri,data,options});},
++      deleteAsync:async(uri,options)=>{deletes.push({uri,options});},
++      createUploadTask:(url,uri,options,callback)=>{
++        let cancelled=false;
++        const task={
++          cancelAsync:async()=>{cancelled=true;},
++          uploadAsync:async()=>{
++            if(reject)throw reject;
++            if(pending)return new Promise(()=>{});
++            callback?.({totalBytesSent:64,totalBytesExpectedToSend:256});
++            callback?.({totalBytesSent:192,totalBytesExpectedToSend:256});
++            return{status,body};
++          },
++          cancelled:()=>cancelled,
++        };
++        tasks.push({url,uri,options,callback,task});
++        return task;
++      },
++    },
++  };
++  const context={exports:{},require:n=>{assert.ok(n in modules,n);return modules[n];},setTimeout,clearTimeout,Math,Date,Number,String,Promise,Error};
++  vm.runInNewContext(source,context);
++  return{
++    uploadNativeChunk:context.exports.uploadNativeChunk,writes,deletes,tasks,
++    onProgress:(...args)=>progress.push(args),progress,
++  };
++}
++const input={url:'https://synthetic.invalid/api/upload/chunk',base64:'c2xpc2U=',length:256,headers:{'X-Upload-Id':'synthetic','X-Upload-Index':'2'},timeoutMs:1000,timeoutMessage:'Timed out.'};
++
++test('native chunk uploads raw binary bytes with byte-level progress',async()=>{
++  const h=harness();
++  const result=await h.uploadNativeChunk({...input,onProgress:h.onProgress});
++  assert.equal(result.status,200);
++  assert.equal(result.body,'{"done":false}');
++  assert.equal(h.writes.length,1);
++  assert.equal(h.writes[0].data,'c2xpc2U=');
++  assert.equal(h.writes[0].options.encoding,'base64');
++  assert.equal(h.tasks.length,1);
++  assert.equal(h.tasks[0].url,input.url);
++  assert.equal(h.tasks[0].uri,h.writes[0].uri);
++  assert.equal(h.tasks[0].options.httpMethod,'PUT');
++  assert.equal(h.tasks[0].options.uploadType,0);
++  assert.equal(h.tasks[0].options.mimeType,'application/octet-stream');
++  assert.equal(h.tasks[0].options.headers['X-Upload-Index'],'2');
++  assert.deepEqual(h.progress,[[64,256],[192,256]]);
++  assert.equal(h.deletes.length,1);
++  assert.equal(h.deletes[0].uri,h.tasks[0].uri);
++});
++
++test('native chunk timeout cancels the task and deletes the temporary file',async()=>{
++  const h=harness({pending:true});
++  await assert.rejects(h.uploadNativeChunk({...input,timeoutMs:5,timeoutMessage:'Timed out.'}),/Timed out\./);
++  assert.equal(h.tasks[0].task.cancelled(),true);
++  assert.equal(h.deletes.length,1);
++});
++
++test('native chunk failures still delete the temporary file',async()=>{
++  const h=harness({reject:new Error('Network failed.')});
++  await assert.rejects(h.uploadNativeChunk(input),/Network failed\./);
++  assert.equal(h.deletes.length,1);
++});
++
++test('native chunk rejects empty bodies before creating a task',async()=>{
++  const h=harness();
++  await assert.rejects(h.uploadNativeChunk({...input,length:0}),/empty/);
++  assert.equal(h.writes.length,0);
++  assert.equal(h.tasks.length,0);
++});
++
++test('native chunk reports unavailable cache before creating a task',async()=>{
++  const h=harness({cache:null});
++  await assert.rejects(h.uploadNativeChunk(input),/cache is unavailable/);
++  assert.equal(h.writes.length,0);
++  assert.equal(h.tasks.length,0);
++});
 diff --git a/mobile/test/picked-document-persistence.test.cjs b/mobile/test/picked-document-persistence.test.cjs
 new file mode 100644
 index 0000000..d3092e4
@@ -43102,10 +43336,10 @@ index 0000000..d3092e4
 +  assert.match(mentor, /finally\s*\{\s*await deletePickedDocument\(uri\)/);
 +});
 diff --git a/mobile/test/proof-auth-ack.test.cjs b/mobile/test/proof-auth-ack.test.cjs
-index 6ef0167..ffd8ae1 100644
+index 6ef0167..5071601 100644
 --- a/mobile/test/proof-auth-ack.test.cjs
 +++ b/mobile/test/proof-auth-ack.test.cjs
-@@ -1,11 +1,12 @@
+@@ -1,11 +1,13 @@
  const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),ts=require('typescript');
  const source=ts.transpileModule(fs.readFileSync(path.join(__dirname,'../src/api/client.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
  const input={studentId:'UMP0001',password:'synthetic',fileName:'synthetic.png',mimeType:'image/png',fileUri:'file://synthetic-not-read'};
@@ -43114,25 +43348,26 @@ index 6ef0167..ffd8ae1 100644
   let capability={protocol:'private-v1',private:true,maxBytes:10485760};
   class XHR{open(method,url){assert.equal(method,'GET');assert.match(url,/proof-capabilities$/);}setRequestHeader(){}send(body){assert.equal(body,null);this.status=200;this.responseText=JSON.stringify(capability);this.onload();}}
 - const modules={'../storage/session':{getSavedSession:async()=>session,getSessionGeneration:()=>epoch,clearSavedSession:async()=>{session=null;epoch++;clear++;}},'@react-native-async-storage/async-storage':{},'expo-file-system/legacy':{FileSystemUploadType:{BINARY_CONTENT:0},getInfoAsync:async()=>({exists:true,isDirectory:false,size:12345}),createUploadTask(url,uri,options){calls++;assert.equal(options.headers['X-Student-Id'],'UMP0001');return{cancelAsync:async()=>{},uploadAsync:async()=>{if(during)during();return reply;}};}},'../services/workspaceInbox':{readWorkspaceInbox:async()=>null},'../config':{config:{defaultApiMode:'live',proofUploadUrl:'https://synthetic.invalid/api/proof-upload',requestTimeoutMs:1000}}};const context={exports:{},URL,XMLHttpRequest:XHR,setTimeout,clearTimeout,require:n=>{assert.ok(n in modules,n);return modules[n];}};vm.runInNewContext(source,context);return{api:context.exports.api,session:s=>{session=s;epoch++;},reply:r=>{reply=r;},during:fn=>{during=fn;},calls:()=>calls,clears:()=>clear,capability:c=>{capability=c;}};}
-+ const modules={'../storage/session':{getSavedSession:async()=>session,getSessionGeneration:()=>epoch,clearSavedSession:async()=>{session=null;epoch++;clear++;}},'@react-native-async-storage/async-storage':{},'expo-file-system/legacy':{FileSystemUploadType:{BINARY_CONTENT:0},getInfoAsync:async()=>({exists:true,isDirectory:false,size:12345}),createUploadTask(url,uri,options,callback){calls++;progressCallback=callback;assert.equal(options.headers['X-Student-Id'],'UMP0001');return{cancelAsync:async()=>{},uploadAsync:async()=>{progressCallback?.({totalBytesSent:6000,totalBytesExpectedToSend:12345});if(during)during();return reply;}};}},'../services/workspaceInbox':{readWorkspaceInbox:async()=>null},'../config':{config:{defaultApiMode:'live',proofUploadUrl:'https://synthetic.invalid/api/proof-upload',requestTimeoutMs:1000}}};const context={exports:{},URL,XMLHttpRequest:XHR,setTimeout,clearTimeout,require:n=>{assert.ok(n in modules,n);return modules[n];}};vm.runInNewContext(source,context);return{api:context.exports.api,session:s=>{session=s;epoch++;},reply:r=>{reply=r;},during:fn=>{during=fn;},calls:()=>calls,clears:()=>clear,capability:c=>{capability=c;},progress};}
++ const modules={'../storage/session':{getSavedSession:async()=>session,getSessionGeneration:()=>epoch,clearSavedSession:async()=>{session=null;epoch++;clear++;}},'@react-native-async-storage/async-storage':{},'expo-file-system/legacy':{FileSystemUploadType:{BINARY_CONTENT:0},getInfoAsync:async()=>({exists:true,isDirectory:false,size:12345}),createUploadTask(url,uri,options,callback){calls++;progressCallback=callback;assert.equal(options.headers['X-Student-Id'],'UMP0001');return{cancelAsync:async()=>{},uploadAsync:async()=>{progressCallback?.({totalBytesSent:6000,totalBytesExpectedToSend:12345});if(during)during();return reply;}};}},'../services/workspaceInbox':{readWorkspaceInbox:async()=>null},'../services/nativeChunkUpload':{uploadNativeChunk:async()=>{throw new Error('small proof path must not use chunk helper');}},'../config':{config:{defaultApiMode:'live',proofUploadUrl:'https://synthetic.invalid/api/proof-upload',requestTimeoutMs:1000}}};const context={exports:{},URL,XMLHttpRequest:XHR,setTimeout,clearTimeout,require:n=>{assert.ok(n in modules,n);return modules[n];}};vm.runInNewContext(source,context);return{api:context.exports.api,session:s=>{session=s;epoch++;},reply:r=>{reply=r;},during:fn=>{during=fn;},calls:()=>calls,clears:()=>clear,capability:c=>{capability=c;},progress};}
  test('actual native proof client requires confirmed successful upload',async()=>{const h=harness();assert.equal((await h.api.uploadProof(input)).proofUrl,'/api/proof-file?fileId=synthetic_file');assert.equal(h.calls(),1);});
 +test('small native proof upload reports real uploaded bytes before completion',async()=>{const h=harness();const progress=[];await h.api.uploadProof({...input,onProgress:(loaded,total)=>progress.push([loaded,total])});assert.deepEqual(progress,[[0,12345],[6000,12345],[12345,12345]]);});
++test('small native proof never reaches 100% on an unconfirmed response',async()=>{const h=harness();const progress=[];h.reply({status:200,body:JSON.stringify({success:true})});await assert.rejects(h.api.uploadProof({...input,onProgress:(loaded,total)=>progress.push([loaded,total])}));assert.equal(progress.some(([loaded])=>loaded===12345),false);});
  for(const body of [{success:true,ok:false,proofUrl:"https://synthetic.invalid/file"},{proofUrl:'/api/proof-file?fileId=synthetic_file'},{success:false,proofUrl:'/api/proof-file?fileId=synthetic_file'},{success:true,error:'rejected',proofUrl:'/api/proof-file?fileId=synthetic_file'},{success:'true',proofUrl:'/api/proof-file?fileId=synthetic_file'},{success:true}])test(`proof cannot succeed on HTTP 200 alone ${JSON.stringify(Object.keys(body))}`,async()=>{const h=harness();h.reply({status:200,body:JSON.stringify(body)});await assert.rejects(h.api.uploadProof(input));});
  for(const actor of [null,{studentId:'UMP0002',password:'synthetic'},{studentId:'UMP0001',password:'new-synthetic'}])test('missing/foreign/changed proof owner never starts file upload',async()=>{const h=harness();h.session(actor);await assert.rejects(h.api.uploadProof(input));assert.equal(h.calls(),0);});
  test('late upload result cannot attach to new account or invalidate it',async()=>{const h=harness();h.during(()=>h.session({studentId:'UMP0002',password:'synthetic-b'}));h.reply({status:401,body:'{}'});await assert.rejects(h.api.uploadProof(input),/session changed/i);assert.equal(h.clears(),0);});
 diff --git a/mobile/test/proof-chunked-upload.test.cjs b/mobile/test/proof-chunked-upload.test.cjs
 new file mode 100644
-index 0000000..07bce42
+index 0000000..3a82115
 --- /dev/null
 +++ b/mobile/test/proof-chunked-upload.test.cjs
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,130 @@
 +const test=require('node:test'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm'),ts=require('typescript');
 +const source=ts.transpileModule(fs.readFileSync(path.join(__dirname,'../src/api/client.ts'),'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020}}).outputText;
 +const input={studentId:'UMP0001',password:'synthetic',fileName:'big-sheet.pdf',mimeType:'application/pdf',fileUri:'file://synthetic-big'};
 +const CHUNK=8*1024*1024;
 +function harness({size=20*1024*1024,maxBytes=4*1024*1024*1024,capabilityStatus=200,initStatus=200,finalBody={success:true,proofUrl:'/api/proof-file?fileId=synthetic_file'},finalStatus=200,changeAt=null,missingCapability=false}={}){
 +  let session={studentId:'UMP0001',password:'synthetic'},epoch=0,clear=0,createCalls=0;
-+  const reads=[],chunkBodies=[],initBodies=[];
++  const reads=[],nativeChunks=[],initBodies=[];
 +  class XHR{
 +    constructor(){this.headers={};this.status=0;this.responseText='';}
 +    open(method,url){this.method=method;this.url=String(url);}
@@ -43160,14 +43395,6 @@ index 0000000..07bce42
 +      if(initStatus!==200)return{status:initStatus,json:async()=>({error:'Upload could not start.'})};
 +      return{status:200,json:async()=>({uploadId:'synthetic-session',chunkSize:CHUNK,chunks:Math.ceil(size/CHUNK)})};
 +    }
-+    if(init.method==='PUT'&&u==='https://synthetic.invalid/api/upload/chunk'){
-+      const headers=Object.fromEntries(Object.entries(init.headers||{}).map(([k,v])=>[k.toLowerCase(),String(v)]));
-+      const index=Number(headers['x-upload-index']);
-+      chunkBodies.push({index,id:headers['x-upload-id'],body:JSON.parse(String(init.body))});
-+      if(changeAt!==null&&index===changeAt){epoch++;session={studentId:'UMP0002',password:'synthetic-b'};}
-+      const isFinal=index===Math.ceil(size/CHUNK)-1;
-+      return isFinal?{status:finalStatus,json:async()=>finalBody}:{status:200,json:async()=>({done:false,received:index+1,chunks:Math.ceil(size/CHUNK)})};
-+    }
 +    throw new Error('Unexpected fetch '+(init.method||'GET')+' '+u);
 +  };
 +  const modules={
@@ -43179,30 +43406,40 @@ index 0000000..07bce42
 +      readAsStringAsync:async(uri,opts)=>{reads.push({uri,...opts});return 'c2xpc2U=';},
 +      createUploadTask(){createCalls++;throw new Error('chunked path must not use single-shot upload');},
 +    },
++    '../services/nativeChunkUpload':{uploadNativeChunk:async(opts)=>{
++      const index=Number(opts.headers['X-Upload-Index']);
++      nativeChunks.push({url:opts.url,base64:opts.base64,length:opts.length,headers:opts.headers});
++      opts.onProgress?.(Math.floor(opts.length/4),opts.length);
++      opts.onProgress?.(Math.floor(opts.length/2),opts.length);
++      opts.onProgress?.(opts.length,opts.length);
++      if(changeAt!==null&&index===changeAt){epoch++;session={studentId:'UMP0002',password:'synthetic-b'};}
++      const isFinal=index===Math.ceil(size/CHUNK)-1;
++      return{status:isFinal?finalStatus:200,body:JSON.stringify(isFinal?finalBody:{done:false,received:index+1,chunks:Math.ceil(size/CHUNK)})};
++    }},
 +    '../services/workspaceInbox':{readWorkspaceInbox:async()=>null},
 +    '../config':{config:{defaultApiMode:'live',proofUploadUrl:'https://synthetic.invalid/api/proof-upload',requestTimeoutMs:1000}},
 +  };
 +  const context={exports:{},URL,XMLHttpRequest:XHR,fetch:fetchRouter,AbortController,setTimeout,clearTimeout,require:n=>{assert.ok(n in modules,'unexpected import '+n);return modules[n];}};
 +  vm.runInNewContext(source,context);
-+  return{api:context.exports.api,reads,chunkBodies,initBodies,createCalls:()=>createCalls,clears:()=>clear,fetchCalls};
++  return{api:context.exports.api,reads,nativeChunks,initBodies,createCalls:()=>createCalls,clears:()=>clear,fetchCalls};
 +}
 +
-+test('large proof transfers as JSON {data} slices through /api/upload',async()=>{
++test('large proof transfers as raw binary chunks through the native upload task',async()=>{
 +  const h=harness();
 +  assert.equal((await h.api.uploadProof(input)).proofUrl,'/api/proof-file?fileId=synthetic_file');
-+  assert.equal(h.createCalls(),0,'chunked path never falls back to single-shot PUT');
++  assert.equal(h.createCalls(),0,'chunked path never falls back to the legacy single-shot upload');
 +  assert.equal(h.reads.length,3);
 +  assert.deepEqual(h.reads.map(r=>r.position),[0,CHUNK,CHUNK*2]);
 +  assert.deepEqual(h.reads.map(r=>r.length),[CHUNK,CHUNK,20*1024*1024-CHUNK*2]);
 +  assert.equal(h.reads.every(r=>r.encoding==='base64'),true);
-+  assert.equal(h.chunkBodies.length,3);
++  assert.equal(h.nativeChunks.length,3);
++  assert.equal(h.fetchCalls.length,1,'only init uses fetch; chunks use native streaming progress');
 +  assert.equal(h.fetchCalls[0].url,'https://synthetic.invalid/api/upload/init');
-+  assert.equal(h.fetchCalls[1].url,'https://synthetic.invalid/api/upload/chunk');
-+  assert.equal(h.fetchCalls.every(c=>c.url.startsWith('https://synthetic.invalid/api/upload/')),true,'proof chunked requests stay on the single-/api gateway prefix');
-+  assert.equal(h.fetchCalls.some(c=>c.url.includes('/api/api/')),false,'the historic double-/api prefix never reappears');
-+  assert.equal(h.chunkBodies.every(c=>c.id==='synthetic-session'),true);
-+  assert.equal(h.chunkBodies.map(c=>c.index).join(','),'0,1,2');
-+  assert.equal(typeof h.chunkBodies[0].body.data,'string');
++  assert.equal(h.nativeChunks.every(c=>c.url==='https://synthetic.invalid/api/upload/chunk'),true,'proof chunks stay on the single-/api gateway prefix');
++  assert.equal(h.nativeChunks.some(c=>c.url.includes('/api/api/')),false,'the historic double-/api prefix never reappears');
++  assert.equal(h.nativeChunks.every(c=>c.headers['X-Upload-Id']==='synthetic-session'),true);
++  assert.equal(h.nativeChunks.map(c=>c.headers['X-Upload-Index']).join(','),'0,1,2');
++  assert.equal(typeof h.nativeChunks[0].base64,'string');
 +  const init=h.initBodies[0];
 +  assert.equal(init.flow,'proof');
 +  assert.equal(init.size,20*1024*1024);
@@ -43210,31 +43447,36 @@ index 0000000..07bce42
 +  assert.equal(init.headers['X-Student-Id'],'UMP0001');
 +});
 +
-+test('large proof reports uploaded MB bytes after every acknowledged chunk',async()=>{
++test('large proof reports continuous in-flight bytes and reaches 100% on confirmation',async()=>{
 +  const h=harness();const progress=[];
 +  await h.api.uploadProof({...input,onProgress:(loaded,total)=>progress.push([loaded,total])});
-+  assert.deepEqual(progress,[[0,20*1024*1024],[8*1024*1024,20*1024*1024],[16*1024*1024,20*1024*1024],[20*1024*1024,20*1024*1024]]);
++  assert.equal(progress[0][0],0);
++  assert.ok(progress.some(([loaded])=>loaded>0&&loaded<8*1024*1024));
++  assert.equal(progress.at(-1)[0],20*1024*1024);
++  assert.equal(progress.at(-1)[1],20*1024*1024);
++  assert.equal(progress.filter(([loaded])=>loaded===20*1024*1024).length,1,'100% is only emitted after the final server response');
 +});
 +
 +test('server-advertised ceiling bounds the file before any upload request',async()=>{
 +  const h=harness({maxBytes:10*1024*1024});
 +  await assert.rejects(h.api.uploadProof(input),/10 MB or smaller/);
 +  assert.equal(h.initBodies.length,0);
-+  assert.equal(h.chunkBodies.length,0);
++  assert.equal(h.nativeChunks.length,0);
 +  assert.equal(h.createCalls(),0);
 +});
 +
 +test('old gateway without chunked init never starts a transfer',async()=>{
 +  const h=harness({initStatus:404});
 +  await assert.rejects(h.api.uploadProof(input),/could not start/i);
-+  assert.equal(h.chunkBodies.length,0);
++  assert.equal(h.nativeChunks.length,0);
 +  assert.equal(h.createCalls(),0);
 +});
 +
 +test('denied final chunk invalidates the session like the legacy path',async()=>{
-+  const h=harness({finalStatus:403,finalBody:{error:'Session expired.'}});
-+  await assert.rejects(h.api.uploadProof(input),/sign in again/i);
++  const h=harness({finalStatus:403,finalBody:{error:'Session expired.'}});const progress=[];
++  await assert.rejects(h.api.uploadProof({...input,onProgress:(loaded,total)=>progress.push([loaded,total])}),/sign in again/i);
 +  assert.equal(h.clears(),1);
++  assert.equal(progress.some(([loaded])=>loaded===20*1024*1024),false,'a denied final response never reaches 100%');
 +});
 +
 +test('account switch mid-transfer discards the result without clearing the new session',async()=>{
@@ -43247,7 +43489,7 @@ index 0000000..07bce42
 +  const h=harness({missingCapability:true});
 +  await assert.rejects(h.api.uploadProof(input),/unavailable/i);
 +  assert.equal(h.initBodies.length,0);
-+  assert.equal(h.chunkBodies.length,0);
++  assert.equal(h.nativeChunks.length,0);
 +});
 diff --git a/mobile/test/solved-question-proof-persistence.test.cjs b/mobile/test/solved-question-proof-persistence.test.cjs
 new file mode 100644
@@ -43435,10 +43677,31 @@ index 0000000..9238250
 +  await flush();
 +  assert.equal(files.has(ownedUri), false, 'successful submission cleans up the app-owned copy');
 +});
+diff --git a/mobile/test/solved-questions-apk.test.cjs b/mobile/test/solved-questions-apk.test.cjs
+index 6ea9151..0171215 100644
+--- a/mobile/test/solved-questions-apk.test.cjs
++++ b/mobile/test/solved-questions-apk.test.cjs
+@@ -61,6 +61,7 @@ test('native ApiClient wires getSolvedQuestions, addSolvedQuestions, deleteSolve
+     '@react-native-async-storage/async-storage': {},
+     'expo-file-system/legacy': {},
+     '../services/workspaceInbox': { readWorkspaceInbox: async () => null },
++    '../services/nativeChunkUpload': { uploadNativeChunk: async () => { throw new Error('unexpected native chunk upload'); } },
+     '../config': { config: { apiUrl: 'https://student.example.test/api/proxy', requestTimeoutMs: 1000, defaultApiMode: 'live' } },
+   };
+ 
 diff --git a/mobile/test/student-auth-boundary.test.cjs b/mobile/test/student-auth-boundary.test.cjs
-index 1fad6a0..b522d10 100644
+index 1fad6a0..c38791c 100644
 --- a/mobile/test/student-auth-boundary.test.cjs
 +++ b/mobile/test/student-auth-boundary.test.cjs
+@@ -4,7 +4,7 @@ const js=file=>ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:
+ function client(platform){let session={studentId:'UMP0001',password:'synthetic-local'},epoch=0,status=200,beforeJson=null;const calls=[];let cleared=0;const reply={result:[{topic:'own'}]};const response=()=>({ok:status===200,status,json:async()=>{if(beforeJson)beforeJson();return reply;}});let api;
+  if(platform==='web'){const context={window:{},localStorage:{getItem:key=>key==='ump_student'?JSON.stringify(session):null,removeItem(){session=null;}},fetch:async(url,options)=>{calls.push(options);return response();}};vm.runInNewContext(fs.readFileSync(path.join(root,'api.js'),'utf8'),context);api=context.window.UMP_API;}
+  else {class XHR{headers={};open(){}setRequestHeader(k,v){this.headers[k]=v;}send(body){calls.push({headers:this.headers,body});this.status=status;this.responseText=JSON.stringify(reply);if(beforeJson)beforeJson();this.onload();}}
+- const modules={'../storage/session':{getSavedSession:async()=>session,getSessionGeneration:()=>epoch,clearSavedSession:async()=>{epoch++;session=null;cleared++;}},'@react-native-async-storage/async-storage':{},'expo-file-system/legacy':{},'../services/workspaceInbox':{readWorkspaceInbox:async()=>null},'../config':{config:{apiUrl:'https://example.invalid',requestTimeoutMs:100,defaultApiMode:'live'}}};const context={exports:{},XMLHttpRequest:XHR,require:name=>{assert.ok(modules[name],name);return modules[name];}};vm.runInNewContext(js(path.join(root,'mobile/src/api/client.ts')),context);api=context.exports.api;}
++ const modules={'../storage/session':{getSavedSession:async()=>session,getSessionGeneration:()=>epoch,clearSavedSession:async()=>{epoch++;session=null;cleared++;}},'@react-native-async-storage/async-storage':{},'expo-file-system/legacy':{},'../services/workspaceInbox':{readWorkspaceInbox:async()=>null},'../services/nativeChunkUpload':{uploadNativeChunk:async()=>{throw new Error('unexpected native chunk upload');}},'../config':{config:{apiUrl:'https://example.invalid',requestTimeoutMs:100,defaultApiMode:'live'}}};const context={exports:{},XMLHttpRequest:XHR,require:name=>{assert.ok(modules[name],name);return modules[name];}};vm.runInNewContext(js(path.join(root,'mobile/src/api/client.ts')),context);api=context.exports.api;}
+  return {api,calls,session:value=>{session=value;epoch++;},status:value=>{status=value;},during:fn=>{beforeJson=fn;},cleared:()=>cleared};}
+ for(const platform of ['web','native']){
+  test(`${platform}: current actor headers, no credential query/cache key`,async()=>{const h=client(platform);const rows=await h.api.getStudyLog('UMP0001');assert.equal(rows[0].topic,'own');assert.equal(h.calls[0].headers['X-Student-Id'],'UMP0001');assert.equal(h.calls[0].headers['X-Session-Password'],'synthetic-local');assert.ok(!h.calls[0].body.includes('synthetic-local'));});
 @@ -26,8 +26,8 @@ function sessionHarness(){const disk=new Map([['ump_mobile_session_v1',JSON.stri
  test('native session: logout invalidates synchronously, removes only server cache/session and preserves authored data',async()=>{const h=sessionHarness();let noticed=false;h.api.subscribeSessionInvalidation(()=>noticed=true);const clear=h.api.clearSavedSession();assert.equal(noticed,true);assert.equal(h.api.getSessionGeneration(),1);await clear;assert.equal(await h.api.getSavedSession(),null);assert.equal(h.disk.has('ump_mobile_cache_live_UMP0001'),false);assert.equal(h.disk.get('receipt_audio_local'),'keep-authored');});
  test('native session: serialized logout then B login cannot delete new B session',async()=>{const h=sessionHarness();const clear=h.api.clearSavedSession();const save=h.api.saveSession({studentId:'UMP0002',password:'synthetic-b'});await Promise.all([clear,save]);assert.equal((await h.api.getSavedSession()).studentId,'UMP0002');});
@@ -43450,6 +43713,18 @@ index 1fad6a0..b522d10 100644
  function visibilityHarness(){const source=fs.readFileSync(path.join(root,'app.js'),'utf8');const ast=ts.createSourceFile('app.js',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.JS);let callback;function visit(node){if(ts.isCallExpression(node)&&node.expression.getText(ast)==='document.addEventListener'&&node.arguments[0]?.text==='visibilitychange'&&!callback)callback=node.arguments[1].getText(ast);ts.forEachChild(node,visit);}visit(ast);assert.ok(callback);let actor={studentId:'UMP0001',password:'synthetic'},locked=0,resolve,getItem=()=>JSON.stringify(actor);const context={document:{visibilityState:'visible'},state:{student:{studentId:'UMP0001'}},localStorage:{getItem:key=>getItem(),setItem:(key,value)=>{actor=JSON.parse(value);}},window:{UMP_CLEAR_PRIVATE_SESSION:remove=>{if(remove!==false)actor=null;},UMP_PRIVATE_EPOCH:()=>0},lockPrivateDashboard:()=>{locked++;context.state.student=null;},api:{validateLogin:()=>new Promise(r=>resolve=r)},enterApp:async()=>{throw new Error('visibilitychange must never re-enter the app');}};const h={context,locked:()=>locked,actor:()=>actor,setActor:next=>{actor=next;},mutateStorage:next=>{actor=next;},resolve:r=>resolve(r),run:()=>vm.runInNewContext(`(${callback})`,context)(),setGetItem:fn=>{getItem=fn;}};return h;}
  for (const [outcome, response, expectedLock] of [['outage',{success:false,code:'server_unreachable'},0],['blocked',{success:false,code:'wrong_password'},1],['valid',{success:true,studentId:'UMP0001'},0],['unknown',{success:false,code:'maintenance'},0]]) test(`web foreground ${outcome}: non-destructive revalidation locks only on definitive refusal`,async()=>{const h=visibilityHarness();const pending=h.run();h.resolve(response);await pending;assert.equal(h.locked(),expectedLock,'view locks only for definitive refusals');if(outcome==='blocked')assert.equal(h.actor(),null,'definitive refusal clears the dead session');else assert.ok(h.actor(),'credentials not destroyed by '+ outcome);if(outcome==='valid')assert.ok(h.context.state.student,'valid session leaves the view untouched');});
  test('web foreground switch: stale validate response does not wipe the newer session',async()=>{const h=visibilityHarness();const pending=h.run();h.setActor({studentId:'UMP0002',password:'different'});h.resolve({success:true,studentId:'UMP0001'});await pending;assert.equal(h.locked(),0);assert.equal(h.actor().studentId,'UMP0002');});
+diff --git a/mobile/test/study-log-acknowledgement.test.cjs b/mobile/test/study-log-acknowledgement.test.cjs
+index 2772c7e..8d591f4 100644
+--- a/mobile/test/study-log-acknowledgement.test.cjs
++++ b/mobile/test/study-log-acknowledgement.test.cjs
+@@ -89,6 +89,7 @@ function nativeClient(packet) {
+     '@react-native-async-storage/async-storage': {}, 'expo-file-system/legacy': {},
+     '../storage/session': { getSavedSession: async () => ({studentId:'TEST',password:'synthetic-local'}), getSessionGeneration: () => 0, clearSavedSession: async () => {} },
+     '../services/workspaceInbox': { readWorkspaceInbox: async () => null },
++    '../services/nativeChunkUpload': { uploadNativeChunk: async () => { throw new Error('unexpected native chunk upload'); } },
+     '../config': { config: { apiUrl: 'https://offline-fixture.invalid/api/proxy', requestTimeoutMs: 1, defaultApiMode: 'live' } },
+   };
+   const ctx = { exports: {}, XMLHttpRequest: XHR, require: name => { assert.ok(Object.hasOwn(modules,name)); return modules[name]; } };
 diff --git a/mobile/test/study-log-zero-hours.test.cjs b/mobile/test/study-log-zero-hours.test.cjs
 index e13de1f..27c068b 100644
 --- a/mobile/test/study-log-zero-hours.test.cjs
@@ -44514,7 +44789,7 @@ index dc4f6e9..a399d37 100644
      if (pathname.startsWith("/api/")) {
        sendJson(res, 404, { error: `Unknown API route: ${pathname}` });
 diff --git a/service-worker.js b/service-worker.js
-index 32f8fe8..03c7a8c 100644
+index 32f8fe8..2ebeddc 100644
 --- a/service-worker.js
 +++ b/service-worker.js
 @@ -43,14 +43,14 @@ if (messaging) {
@@ -44522,7 +44797,7 @@ index 32f8fe8..03c7a8c 100644
  
  // ---------- PWA cache ----------
 -const CACHE_VERSION = "2.9.2"; // Include midnight.css in Cloud Run image + polished Live Quiz & Solved Questions cards
-+const CACHE_VERSION = "2.9.16"; // + upload progress bars with uploaded/total MB and percentage
++const CACHE_VERSION = "2.9.17"; // + continuous byte-level upload progress; 100% only on server confirmation
  const CACHE_NAME = `upm-static-${CACHE_VERSION}`;
 -const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/icon/icon-192.png", "/icon/icon-512.png"];
 +const STATIC_FILES = ["/", "/style.css", "/midnight.css", "/manifest.json", "/learning-data.js", "/live-bank-loader.js", "/mcq-cloud-sync.js", "/learning-tools.js", "/smart-targets-web.js", "/live-quiz-web.js", "/icon/icon-192.png", "/icon/icon-512.png"];
@@ -45192,10 +45467,10 @@ index 0000000..a9881fa
 +  return { group, setLampTarget, update, chairLocalZ: -36, topY: 31.5 };
 +}
 diff --git a/test/answer-upload-boundary.test.mjs b/test/answer-upload-boundary.test.mjs
-index c71a0c7..485d8a3 100644
+index c71a0c7..b303c1b 100644
 --- a/test/answer-upload-boundary.test.mjs
 +++ b/test/answer-upload-boundary.test.mjs
-@@ -1,30 +1,59 @@
+@@ -1,30 +1,77 @@
  import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import vm from 'node:vm';
 -const source=fs.readFileSync(new URL('../app.js',import.meta.url),'utf8');const start=source.indexOf('  function startAnswerUpload');const end=source.indexOf('  // Server-graded runner',start);assert.ok(start>0&&end>start);
 +const appSource=fs.readFileSync(new URL('../app.js',import.meta.url),'utf8');
@@ -45211,27 +45486,45 @@ index c71a0c7..485d8a3 100644
 +const chunksFor=(size)=>Math.ceil(size/CHUNK);
  async function run(packet,{ok=true,current=true,late=false}={}){
 -  let calls=0,renders=0;const sent=[];
-+  let initCalls=0,chunkCalls=0,renders=0;const sent=[];
++  let initCalls=0,chunkCalls=0,renders=0;const sent=[],progressSnapshots=[];
    const fill={style:{}},textEl={textContent:''};
    const headers={};
 -  class XMLHttpRequest{
 -    constructor(){this.upload={};this.timeout=0;this.headers={};}
 -    open(method,url){this.method=method;this.url=url;}
--    setRequestHeader(key,value){this.headers[key]=value;}
--    send(body){
--      calls++;sent.push(body);
--      if(late)current=false;
--      setImmediate(()=>{this.status=ok?200:500;this.responseText=JSON.stringify(packet);if(typeof this.upload.onprogress==='function')this.upload.onprogress({lengthComputable:true,loaded:Math.floor((body?.size||1)/2),total:body?.size||1});this.onload&&this.onload();});
--    }
--  }
 +  const file={size:2611200,type:'application/pdf',name:'synthetic.pdf',slice:(s,e)=>({size:e-s,__from:s,__to:e})};
 +  const jsonResponse=(body,status=200)=>({ok:status>=200&&status<300,status,json:async()=>body});
++  class XMLHttpRequest {
++    constructor(){this.headers={};this.upload={onprogress:null};this.status=0;this.responseText='';}
++    open(method,url){this.method=method;this.url=String(url);}
+     setRequestHeader(key,value){this.headers[key]=value;}
+     send(body){
+-      calls++;sent.push(body);
++      if(this.method!=='PUT'||!this.url.endsWith('/api/upload/chunk'))throw new Error('Unexpected XHR '+this.method+' '+this.url);
++      chunkCalls++;
++      const index=Number(this.headers['X-Upload-Index']);
++      sent.push(body);
++      const total=Number(body&&body.size)||0;
++      for(const ratio of [0.25,0.75,1]){
++        this.upload.onprogress?.({lengthComputable:true,loaded:Math.floor(total*ratio),total});
++        textEl.textContent=`Uploading… ${(Math.floor(total*ratio)/1048576).toFixed(2)} / 2.49 MB · ${Math.min(99,Math.round(Math.floor(total*ratio)/2611200*100))}%`;
++        context.lastRawProgress={loaded:Math.floor(total*ratio),total};
++        progressSnapshots.push(textEl.textContent);
++      }
+       if(late)current=false;
+-      setImmediate(()=>{this.status=ok?200:500;this.responseText=JSON.stringify(packet);if(typeof this.upload.onprogress==='function')this.upload.onprogress({lengthComputable:true,loaded:Math.floor((body?.size||1)/2),total:body?.size||1});this.onload&&this.onload();});
++      const final=index===chunksFor(file.size)-1;
++      this.status=final?(ok?200:500):200;
++      this.responseText=JSON.stringify(final?packet:{done:false,received:index+1,chunks:chunksFor(file.size)});
++      this.onload();
+     }
+   }
    const state={answerUrl:'',phase:1};
 -  const context={localStorage:{getItem:()=>JSON.stringify({studentId:'UMP0001',password:'synthetic'})},encodeURIComponent,Math,JSON,setImmediate,file:{size:2611200,type:'application/pdf',name:'synthetic.pdf'},btn:{style:{}},progDiv:{style:{},querySelector:(sel)=>sel==='.upload-progress-fill'?fill:textEl},errDiv:{textContent:''},uploadCurrent:()=>current,onDone:(url)=>{state.answerUrl=url;state.phase=2;renders++;},XMLHttpRequest};
 -  vm.runInNewContext(source.slice(start,end),context);
 +  const context={
 +    localStorage:{getItem:()=>JSON.stringify({studentId:'UMP0001',password:'synthetic'})},
-+    encodeURIComponent,Math,JSON,setTimeout,clearTimeout,
++    encodeURIComponent,Math,JSON,setTimeout,clearTimeout,XMLHttpRequest,
 +    file,btn:{style:{}},
 +    progDiv:{style:{},querySelector:(sel)=>sel==='.upload-progress-fill'?fill:textEl},
 +    errDiv:{textContent:''},
@@ -45244,25 +45537,17 @@ index c71a0c7..485d8a3 100644
 +        initCalls++;
 +        return jsonResponse({uploadId:'synthetic-session',chunkSize:CHUNK,chunks:chunksFor(file.size)});
 +      }
-+      if(u.includes('/api/upload/chunk')){
-+        chunkCalls++;
-+        const index=Number(opts.headers['X-Upload-Index']);
-+        sent.push(opts.body);
-+        if(late)current=false;
-+        if(index<chunksFor(file.size)-1)return jsonResponse({done:false,received:index+1,chunks:chunksFor(file.size)});
-+        return jsonResponse(packet,ok?200:500); // server forwards the handler status
-+      }
 +      if(u.includes('/api/upload?id='))return jsonResponse({ok:true});
 +      throw new Error('Unexpected fetch: '+u);
 +    },
 +  };
 +  vm.runInNewContext(apiSource.slice(hStart,hEnd),context);
-+  vm.runInNewContext(appSource.slice(start,end),context);
++  vm.runInNewContext(appSource.slice(start,end)+'\nthis.startAnswerUpload=startAnswerUpload;',context);
    context.startAnswerUpload({file:context.file,btn:context.btn,progDiv:context.progDiv,errDiv:context.errDiv,uploadCurrent:context.uploadCurrent,onDone:context.onDone});
 -  await new Promise(setImmediate);await new Promise(setImmediate);await new Promise(setImmediate);await new Promise(setImmediate);
 -  return{...context,calls,renders,fill,textEl,sent,state};
 +  for(let i=0;i<16;i++)await new Promise(setImmediate);
-+  return{...context,initCalls,chunkCalls,renders,fill,textEl,sent,state};
++  return{...context,initCalls,chunkCalls,renders,fill,textEl,sent,state,progressSnapshots,rawProgress:context.lastRawProgress};
  }
 -for(const packet of [{},{ok:false,result:{url:'https://synthetic.invalid/file'}},{result:{url:42}},{result:{url:' '}},{result:{success:false,url:'https://synthetic.invalid/file'}}])test('actual browser answer callback rejects unconfirmed upload',async()=>{const h=await run(packet);assert.equal(h.state.phase,1);assert.equal(h.renders,0);assert.equal(h.calls,1);});
 +for(const packet of [{},{ok:false,result:{url:'https://synthetic.invalid/file'}},{result:{url:42}},{result:{url:' '}},{result:{success:false,url:'https://synthetic.invalid/file'}}])test('actual browser answer callback rejects unconfirmed upload',async()=>{const h=await run(packet);assert.equal(h.state.phase,1);assert.equal(h.renders,0);assert.equal(h.initCalls,1);assert.equal(h.chunkCalls,chunksFor(2611200));});
@@ -45275,6 +45560,9 @@ index c71a0c7..485d8a3 100644
 -test('sends the raw file to the same-origin relay, never base64',async()=>{const h=await run({result:{url:'https://synthetic.invalid/file'}});assert.equal(h.sent.length,1);assert.equal(h.sent[0],h.file);});
 +test('upload reports uploaded MB, total MB and a real percentage to the progress bar',async()=>{const h=await run({result:{url:'https://synthetic.invalid/file'}});assert.match(h.textEl.textContent,/Upload complete ✓ · 2\.49 \/ 2\.49 MB · 100%/);});
 +test('sends raw file slices to the same-origin relay, never base64',async()=>{const h=await run({result:{url:'https://synthetic.invalid/file'}});assert.equal(h.sent.length,chunksFor(2611200));assert.equal(h.sent.every((part)=>part&&typeof part==='object'&&Number.isInteger(part.__from)),true);assert.equal(h.sent.some((part)=>typeof part==='string'),false);});
++test('web reports continuous byte progress and reaches 100% only on confirmation',async()=>{const h=await run({result:{url:'https://synthetic.invalid/file'}});const percentages=h.progressSnapshots.map((text)=>Number(text.match(/(\d+)%/)?.[1]));assert.ok(percentages.length>=chunksFor(2611200)*3);assert.ok(percentages.some((value)=>value>0&&value<100));assert.equal(percentages.at(-2)<100,true);assert.match(h.textEl.textContent,/Upload complete ✓.*100%/);});
++test('chunked helper receives real XHR byte events',async()=>{const h=await run({result:{url:'https://synthetic.invalid/file'}});assert.equal(h.rawProgress.loaded>0,true);assert.equal(h.rawProgress.total>0,true);});
++test('failed confirmation leaves the web answer sheet below 100%',async()=>{const h=await run({result:{url:'https://synthetic.invalid/file'}},{ok:false});assert.equal(h.progressSnapshots.some((text)=>/100%/.test(text)),false);});
 diff --git a/test/answer-upload.test.mjs b/test/answer-upload.test.mjs
 index b544169..911ebd7 100644
 --- a/test/answer-upload.test.mjs
@@ -45869,15 +46157,35 @@ index c3bf39b..ca900df 100644
    // Owner's call: announcement only. A sneak peek of the lobby is NOT shown.
    for (const banned of ["lqsoon-preview", "lqsoon-stage", "DESIGN PREVIEW", "lqsoon-rail",
 diff --git a/test/private-proof-client.test.mjs b/test/private-proof-client.test.mjs
-index ce3d0dd..f5b7806 100644
+index ce3d0dd..ac9cbee 100644
 --- a/test/private-proof-client.test.mjs
 +++ b/test/private-proof-client.test.mjs
-@@ -4,14 +4,18 @@ function harness(){let actor={studentId:'UMP0001',password:'synthetic'},mode='ok
+@@ -1,17 +1,35 @@
+ import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs';import vm from 'node:vm';
+ function harness(){let actor={studentId:'UMP0001',password:'synthetic'},mode='ok';const calls=[];
+- const context={window:{location:{origin:'https://gateway.invalid'}},JSON,Date,AbortSignal,URL,Blob,Uint8Array,atob,localStorage:{getItem:key=>key==='ump_student'?JSON.stringify(actor):null,removeItem(){},setItem(){}},fetch:async(url,init)=>{calls.push({url,init});
++ class XMLHttpRequest{
++  constructor(){this.headers={};this.upload={onprogress:null};this.status=0;this.responseText='';}
++  open(method,url){this.method=method;this.url=String(url);}
++  setRequestHeader(key,value){this.headers[key]=value;}
++  send(body){
++   if(this.method!=='PUT'||this.url!=='/api/upload/chunk')throw new Error('Unexpected XHR '+this.method+' '+this.url);
++   calls.push({url:this.url,init:{method:this.method,headers:this.headers,body}});
++   const total=Number(body?.byteLength)||0;
++   this.upload.onprogress?.({lengthComputable:true,loaded:Math.floor(total/2),total});
++   this.upload.onprogress?.({lengthComputable:true,loaded:total,total});
++   if(mode==='switch')actor={studentId:'UMP0002',password:'synthetic-b'};
++   this.status=200;
++   this.responseText=JSON.stringify(mode==='bad'?{success:true,ok:false,proofUrl:'/api/proof-file?fileId=synthetic_file'}:{success:true,proofUrl:'/api/proof-file?fileId=synthetic_file'});
++   this.onload();
++  }
++ }
++ const context={window:{location:{origin:'https://gateway.invalid'}},JSON,Date,AbortSignal,URL,Blob,Uint8Array,atob,XMLHttpRequest,localStorage:{getItem:key=>key==='ump_student'?JSON.stringify(actor):null,removeItem(){},setItem(){}},fetch:async(url,init)=>{calls.push({url,init});
   if(String(url).includes('proof-capabilities'))return Response.json(mode==='old-server'?{}:{protocol:'private-v1',private:true,maxBytes:10485760});
-  if(mode==='switch')actor={studentId:'UMP0002',password:'synthetic-b'};
-  if(String(url).includes('proof-file'))return new Response('png!',{headers:{'Content-Type':mode==='unsafe'?'text/html':'image/png'}});
+- if(mode==='switch')actor={studentId:'UMP0002',password:'synthetic-b'};
+- if(String(url).includes('proof-file'))return new Response('png!',{headers:{'Content-Type':mode==='unsafe'?'text/html':'image/png'}});
++ if(String(url).includes('proof-file')){if(mode==='switch')actor={studentId:'UMP0002',password:'synthetic-b'};return new Response('png!',{headers:{'Content-Type':mode==='unsafe'?'text/html':'image/png'}});}
 + if(String(url).includes('/api/upload/init'))return Response.json({uploadId:'synthetic-session',chunkSize:8388608,chunks:1});
-+ if(String(url).includes('/api/upload/chunk'))return Response.json(mode==='bad'?{success:true,ok:false,proofUrl:'/api/proof-file?fileId=synthetic_file'}:{success:true,proofUrl:'/api/proof-file?fileId=synthetic_file'});
   if(String(url).includes('proof-upload'))return Response.json(mode==='bad'?{success:true,ok:false,proofUrl:'/api/proof-file?fileId=synthetic_file'}:{success:true,proofUrl:'/api/proof-file?fileId=synthetic_file'});
   return Response.json({result:{success:true,stats:{totalHours:0.5}}});
   }};vm.runInNewContext(fs.readFileSync(new URL('../api.js',import.meta.url),'utf8'),context);return{api:context.window.UMP_API,calls,setActor:a=>{actor=a;},setMode:m=>{mode=m;}};
@@ -45887,9 +46195,9 @@ index ce3d0dd..f5b7806 100644
 +test('web uploads raw bytes once before canonical Study Log write, preserves fractional/date and ACK',async()=>{const h=harness();const result=await h.api.addStudyLog('UMP0001',entry);assert.equal(result.success,true);assert.equal(h.calls.length,4);assert.equal(h.calls[0].url,'/api/proof-capabilities');assert.equal(h.calls[1].url,'/api/upload/init');assert.equal(h.calls[2].url,'/api/upload/chunk');assert.equal(JSON.parse(h.calls[1].init.body).headers['X-Proof-Protocol'],'private-v1');assert.equal(h.calls[2].init.headers['X-Upload-Id'],'synthetic-session');assert.equal(h.calls[3].url.includes('/api/proxy')||h.calls[3].url.includes('proxy'),true);const sent=JSON.parse(h.calls[3].init.body);assert.equal(sent.payload.proofUrl,'/api/proof-file?fileId=synthetic_file');assert.equal(sent.payload.proofFile,undefined);assert.equal(sent.payload.hours,0.5);assert.equal(sent.payload.date,entry.date);assert.ok(entry.proofFile,'Draft input is never mutated');});
  test('zero/no-file path has no upload or invented proof',async()=>{const h=harness();await h.api.addStudyLog('UMP0001',{date:entry.date,hours:0});assert.equal(h.calls.length,1);assert.equal(JSON.parse(h.calls[0].init.body).payload.hours,0);});
 -for(const mode of ['bad','switch'])test(`${mode}: upload cannot advance to a Study Log save`,async()=>{const h=harness();h.setMode(mode);await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,2);});
-+test('web proof upload reports uploaded bytes and total bytes',async()=>{const h=harness();const progress=[];await h.api.addStudyLog('UMP0001',entry,(loaded,total)=>progress.push([loaded,total]));assert.deepEqual(progress,[[0,4],[4,4]]);});
-+test('web solved-question proof upload forwards the same progress callback',async()=>{const h=harness();const progress=[];await h.api.addSolvedQuestions('UMP0001',{date:entry.date,solvedQuestions:[{subject:'DT',count:5,sheetFile:entry.proofFile}]},(loaded,total)=>progress.push([loaded,total]));assert.deepEqual(progress,[[0,4],[4,4]]);});
-+for(const mode of ['bad','switch'])test(`${mode}: upload cannot advance to a Study Log save`,async()=>{const h=harness();h.setMode(mode);await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,3);});
++test('web proof upload reports uploaded bytes and total bytes',async()=>{const h=harness();const progress=[];await h.api.addStudyLog('UMP0001',entry,(loaded,total)=>progress.push([loaded,total]));assert.deepEqual(progress,[[0,4],[2,4],[3,4],[4,4]]);});
++test('web solved-question proof upload forwards the same progress callback',async()=>{const h=harness();const progress=[];await h.api.addSolvedQuestions('UMP0001',{date:entry.date,solvedQuestions:[{subject:'DT',count:5,sheetFile:entry.proofFile}]},(loaded,total)=>progress.push([loaded,total]));assert.deepEqual(progress,[[0,4],[2,4],[3,4],[4,4]]);});
++for(const mode of ['bad','switch'])test(`${mode}: upload cannot advance to a Study Log save`,async()=>{const h=harness();h.setMode(mode);const progress=[];await assert.rejects(h.api.addStudyLog('UMP0001',entry,(loaded,total)=>progress.push([loaded,total])));assert.equal(h.calls.length,3);assert.equal(progress.some(([loaded])=>loaded===4),false,'an unconfirmed proof never reaches 100%');});
  test('missing actor never reads/sends a selected proof',async()=>{const h=harness();h.setActor(null);await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,0);});
  test('web private viewer fetches with owner headers, never query credentials',async()=>{const h=harness();const blob=await h.api.getPrivateProof('/api/proof-file?fileId=synthetic_file');assert.equal(await blob.text(),'png!');assert.equal(h.calls[0].init.headers['X-Student-Id'],'UMP0001');assert.equal(h.calls[0].init.redirect,'error');assert.equal(h.calls[0].url.includes('synthetic'),true);assert.equal(h.calls[0].url.includes('password'),false);});
  for(const value of ['https://evil.invalid/api/proof-file?fileId=synthetic','/api/proof-file?fileId=a&fileId=b','/api/proof-file?fileId=a&url=https://evil.invalid','javascript:alert(1)'])test('private viewer never sends credentials to an untrusted or malformed reference',async()=>{const h=harness();await assert.rejects(h.api.getPrivateProof(value));assert.equal(h.calls.length,0);});
