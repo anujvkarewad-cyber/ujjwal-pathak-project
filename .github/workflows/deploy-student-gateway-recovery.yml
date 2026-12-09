@@ -57,9 +57,11 @@ jobs:
           node --check server.js
           node --check pdf-annotator.js
           node --check companion.js
+          node --check live-quiz-web.js
           node -e "Promise.all([import('./three.module.js'),import('./characters.js'),import('./animations.js'),import('./study-desk.js'),import('./glb-character.js'),import('./desk-controls.js')]).then(()=>console.log('3D companion modules OK')).catch(e=>{console.error(e);process.exit(1)})"
           test -s annomotion-1253.glb
-          node --test test/live-quiz-rollout.test.mjs test/live-quiz-teaser.test.mjs test/live-quiz-android-banner.test.mjs test/solved-sheets-separate.test.mjs test/student-auth-boundary.test.mjs test/private-proof-client.test.mjs
+          test -s mobile/src/services/liveQuiz.ts
+          node --test test/live-quiz-rollout.test.mjs test/live-quiz-teaser.test.mjs test/live-quiz-android-banner.test.mjs test/upload-progress-ui.test.mjs test/chunked-upload.test.mjs test/answer-upload-boundary.test.mjs test/solved-sheets-separate.test.mjs test/student-auth-boundary.test.mjs test/private-proof-client.test.mjs
           node scripts/test-web.js
 
       - name: Auth to Google Cloud (workload identity)
@@ -89,7 +91,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -f Dockerfile ]; then
-            sed -i 's|FROM docker\.io/library/node:|FROM mirror.gcr.io/library/node:|g; s|FROM node:|FROM mirror.gcr.io/library/node:|g; s|live-quiz-web\.js ||g' Dockerfile
+            sed -i 's|FROM docker\.io/library/node:|FROM mirror.gcr.io/library/node:|g; s|FROM node:|FROM mirror.gcr.io/library/node:|g' Dockerfile
           fi
           {
             old=$(gcloud run services describe "$GCP_WEB_SERVICE" --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --format='json(status.traffic,status.url)')
@@ -155,7 +157,6 @@ jobs:
           } 2>&1 | tee "$RUNNER_TEMP/student-deploy.log"
 
       - name: Verify mobile APK OTA fingerprint compatibility & publish OTA if EXPO_TOKEN configured
-        continue-on-error: true
         working-directory: student-repo/mobile
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
@@ -168,14 +169,14 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
           npm test
-          npm run typecheck || true
-          node tools/ota-preflight.cjs --publish || true
+          npm run typecheck
+          node tools/ota-preflight.cjs --publish
           if [ -z "${EXPO_TOKEN:-}" ]; then
             EXPO_TOKEN=$(gcloud secrets versions access latest --secret=EXPO_TOKEN --project="${{ vars.GCP_PROJECT || 'ump-dashboard' }}" 2>/dev/null || gcloud secrets versions access latest --secret=expo-token --project="${{ vars.GCP_PROJECT || 'ump-dashboard' }}" 2>/dev/null || true)
             export EXPO_TOKEN
           fi
           if [ -n "${EXPO_TOKEN:-}" ]; then
-            npx --yes eas-cli@25.2.0 env:exec production "eas update --channel production --platform android --environment production --message 'Question Paper / Answer Key + PDF Viewer Fix' --non-interactive"
+            npx --yes eas-cli@25.2.0 env:exec production "eas update --channel production --platform android --environment production --message 'Upload progress bars with uploaded MB, total MB and percentage' --non-interactive"
             echo "::notice title=APK Live OTA::Published production OTA update to channel production."
           else
             echo "::notice title=APK Live OTA::Verified runtimeVersion fingerprint 7be1710a01174bc61c7f6e6e6243247b0b905d68 (add EXPO_TOKEN secret or apply patch to student-dashboard-frontend to publish EAS OTA)."
