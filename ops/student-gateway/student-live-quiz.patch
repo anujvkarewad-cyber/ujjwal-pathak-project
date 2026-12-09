@@ -1,5 +1,5 @@
 diff --git a/Dockerfile b/Dockerfile
-index cd56dd1..163eec6 100644
+index cd56dd1db045d9ccaa3ada0e4a635ac0da5161ac..163eec60baa8d9d627e43af31a7c4f9bf0acba63 100644
 --- a/Dockerfile
 +++ b/Dockerfile
 @@ -19,7 +19,8 @@ COPY lib ./lib
@@ -14,7 +14,7 @@ index cd56dd1..163eec6 100644
  COPY assets ./assets
 diff --git a/animations.js b/animations.js
 new file mode 100644
-index 0000000..b39c484
+index 0000000000000000000000000000000000000000..b39c4848fd3eacc0470c8cc5971e95847c89c53a
 --- /dev/null
 +++ b/animations.js
 @@ -0,0 +1,305 @@
@@ -31895,7 +31895,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/api.js b/api.js
-index 30cae9d..038f00c 100644
+index 30cae9d862561af1aff1ba14039287d489de2203..038f00c1f517d0120360dae8b6a4e59fd3deeaeb 100644
 --- a/api.js
 +++ b/api.js
 @@ -178,6 +178,42 @@ async function readPrivateWorkspace(section, expectedStudentId) {
@@ -32067,7 +32067,7 @@ index 30cae9d..038f00c 100644
      return callAPI("getLeaderboard");
    },
 diff --git a/api/proxy.js b/api/proxy.js
-index 62db30b..9368449 100644
+index 62db30be02dce296d9930d9a437a588d7301f63a..936844923b3567d444360751b432dfce0085d4cd 100644
 --- a/api/proxy.js
 +++ b/api/proxy.js
 @@ -593,14 +593,51 @@ const updateAction = req.body?.action || req.query?.action;
@@ -32126,7 +32126,7 @@ index 62db30b..9368449 100644
          return res.status(200).json({ result: body.result });
        } catch {
 diff --git a/app.js b/app.js
-index 253e2da..9777ff5 100644
+index 253e2da601353a5406ebee024b1dd0443845e70b..9777ff53fded853277911b6a38a4089b78b2c456 100644
 --- a/app.js
 +++ b/app.js
 @@ -1,5 +1,5 @@
@@ -33283,7 +33283,7 @@ index 253e2da..9777ff5 100644
            const r = flatRows[Number(btn.dataset.sqDel)];
 diff --git a/characters.js b/characters.js
 new file mode 100644
-index 0000000..f952974
+index 0000000000000000000000000000000000000000..f9529744b62a6964c534ffbb71566e94d1fa0f87
 --- /dev/null
 +++ b/characters.js
 @@ -0,0 +1,1089 @@
@@ -34378,7 +34378,7 @@ index 0000000..f952974
 +export const GENDERS = ['girl', 'boy'];
 diff --git a/companion.js b/companion.js
 new file mode 100644
-index 0000000..c342726
+index 0000000000000000000000000000000000000000..c342726f2bf97d7787507dbc58995898ab750f8f
 --- /dev/null
 +++ b/companion.js
 @@ -0,0 +1,711 @@
@@ -35095,7 +35095,7 @@ index 0000000..c342726
 +})();
 diff --git a/desk-controls.js b/desk-controls.js
 new file mode 100644
-index 0000000..97f18b6
+index 0000000000000000000000000000000000000000..97f18b6a8863f3fccd055a1f2c2efdee54b07722
 --- /dev/null
 +++ b/desk-controls.js
 @@ -0,0 +1,132 @@
@@ -35233,7 +35233,7 @@ index 0000000..97f18b6
 +}
 diff --git a/glb-character.js b/glb-character.js
 new file mode 100644
-index 0000000..c29f720
+index 0000000000000000000000000000000000000000..c29f7206d916369bdd233480b38d32e505fa9caf
 --- /dev/null
 +++ b/glb-character.js
 @@ -0,0 +1,785 @@
@@ -36023,7 +36023,7 @@ index 0000000..c29f720
 +  return out;
 +}
 diff --git a/index.html b/index.html
-index a548f52..25f16e2 100644
+index a548f52518e1989a17e8dddfb8d8826516046b76..25f16e2fc097de022d91fd2a92055cd586a63373 100644
 --- a/index.html
 +++ b/index.html
 @@ -23,8 +23,8 @@
@@ -36219,7 +36219,7 @@ index a548f52..25f16e2 100644
  
  
 diff --git a/lib/answer-upload.js b/lib/answer-upload.js
-index 34b4943..a0e8b82 100644
+index 34b4943caf062fc5e4228dfc35fa50ae8eeaaaf5..a0e8b824347454cf1378e82801cfc8af0d51bf13 100644
 --- a/lib/answer-upload.js
 +++ b/lib/answer-upload.js
 @@ -11,7 +11,13 @@
@@ -36281,7 +36281,7 @@ index 34b4943..a0e8b82 100644
    const fileName = safeAnswerFileName(studentId, headers["x-file-name"]);
 diff --git a/lib/chunked-upload.js b/lib/chunked-upload.js
 new file mode 100644
-index 0000000..b4af5d6
+index 0000000000000000000000000000000000000000..b4af5d69621d08543dea705062062def62a7d898
 --- /dev/null
 +++ b/lib/chunked-upload.js
 @@ -0,0 +1,184 @@
@@ -36470,7 +36470,7 @@ index 0000000..b4af5d6
 +  for (const id of [...sessions.keys()]) drop(id);
 +}
 diff --git a/lib/private-proof.js b/lib/private-proof.js
-index ffc0063..69f2076 100644
+index ffc0063fa23879d37a35f66d84f15434603ace9a..69f20761e26cf580f5baf90e207cc83d2b30c63e 100644
 --- a/lib/private-proof.js
 +++ b/lib/private-proof.js
 @@ -1,28 +1,37 @@
@@ -36663,10 +36663,10 @@ index ffc0063..69f2076 100644
    return { status:200, bytes, headers:{ 'Content-Type':file.mimeType, 'Content-Length':String(total), 'Cache-Control':'private, no-store', 'Pragma':'no-cache', 'X-Content-Type-Options':'nosniff', 'Content-Security-Policy':'sandbox', 'Content-Disposition':'inline; filename="proof.' + ({'application/pdf':'pdf','image/jpeg':'jpg','image/png':'png','image/webp':'webp'}[file.mimeType]) + '"' } };
  }
 diff --git a/lib/proof-upload.js b/lib/proof-upload.js
-index 34da2f5..0c6a968 100644
+index 34da2f54662b23edd0450c8772a9085a7aec6945..36d801252468c927d7e1e474d2568b28d7520d90 100644
 --- a/lib/proof-upload.js
 +++ b/lib/proof-upload.js
-@@ -14,7 +14,12 @@ import { uploadPrivateProof, retrievePrivateProof, checkPrivateProofDestination,
+@@ -14,7 +14,16 @@ import { uploadPrivateProof, retrievePrivateProof, checkPrivateProofDestination,
   * Legacy Script configuration remains recognizable but never authorizes uploads.
   */
  
@@ -36677,10 +36677,34 @@ index 34da2f5..0c6a968 100644
 +// Protocol ceiling reported through /api/proof-capabilities; the chunked
 +// path accepts anything below this (bounded by server disk only).
 +export const ABSOLUTE_PROOF_MAX = 4 * 1024 * 1024 * 1024;
++// The Apps Script owner fallback receives a single base64 JSON request; keep
++// its advertised ceiling aligned with uploadStudyProof_ rather than promising
++// chunked Drive capacity it cannot accept.
++export const APPS_SCRIPT_PROOF_MAX = 10 * 1024 * 1024;
  
  export const ALLOWED_PROOF_TYPES = new Set([
    "application/pdf",
-@@ -184,7 +189,25 @@ export async function handleProofUpload({ method, headers, readBody, mentorApiUr
+@@ -161,7 +170,18 @@ async function uploadViaAppsScript(cfg, { studentId, fileName, mimeType, bytes }
+   try { data = JSON.parse(raw); } catch {}
+   const result = (data && data.result) || data || {};
+   if (!response.ok || result.success !== true || typeof result.fileId !== 'string' || !/^[A-Za-z0-9_-]{5,200}$/.test(result.fileId)) {
+-    throw new Error(`Apps Script proof upload failed (${response.status})`);
++    // Apps Script commonly responds with HTTP 200 even when its action returns
++    // {success:false} or {error:"Unknown action"}. Preserve that safe, short
++    // diagnostic instead of making all configuration failures look alike.
++    const rawReason = [result.message, result.error, data?.message, data?.error]
++      .find(value => typeof value === 'string' && value.trim()) ||
++      (typeof result.error === 'object' ? result.error.message : '') ||
++      (typeof data?.error === 'object' ? data.error.message : '');
++    const reason = String(rawReason || 'invalid or unrecognized response')
++      .replace(/[\u0000-\u001f\u007f]/g, ' ')
++      .replace(/\s+/g, ' ')
++      .slice(0, 240);
++    throw new Error(`Apps Script proof upload failed (${response.status}): ${reason}`);
+   }
+   // The upstream link is only echoed to legacy clients that already expect it;
+   // modern clients always receive the canonical /api/proof-file URL instead.
+@@ -184,7 +204,25 @@ export async function handleProofUpload({ method, headers, readBody, mentorApiUr
  
    const declared = Number(headers["content-length"] || 0);
    if (declared > MAX_PROOF_BYTES) {
@@ -36707,7 +36731,7 @@ index 34da2f5..0c6a968 100644
    }
  
    const mimeType = String(headers["content-type"] || "").split(";")[0].toLowerCase();
-@@ -207,9 +230,9 @@ export async function handleProofUpload({ method, headers, readBody, mentorApiUr
+@@ -207,9 +245,9 @@ export async function handleProofUpload({ method, headers, readBody, mentorApiUr
    }
    if (!authorised) return { status: 401, body: { error: "Session expired. Sign in again." } };
  
@@ -36720,7 +36744,7 @@ index 34da2f5..0c6a968 100644
    }
  
    const uploadInput = { studentId, fileName:safeFileName(studentId, headers["x-file-name"]), mimeType, bytes };
-@@ -225,13 +248,19 @@ export async function handleProofUpload({ method, headers, readBody, mentorApiUr
+@@ -225,13 +263,19 @@ export async function handleProofUpload({ method, headers, readBody, mentorApiUr
      return {status:200,body};
    } catch (directErr) {
      if (!cfg.appsScriptConfigured) throw directErr;
@@ -36747,16 +36771,16 @@ index 34da2f5..0c6a968 100644
    }
  }
  
-@@ -260,6 +289,6 @@ export async function handlePrivateProofCapabilities({method,headers,mentorApiUr
+@@ -260,6 +304,6 @@ export async function handlePrivateProofCapabilities({method,headers,mentorApiUr
      // Direct Drive writes can lack consumer-quota support; the hardened owner
      // script endpoint keeps the private path available without downgrading.
      if(!cfg.appsScriptConfigured)throw err;
 -    return{status:200,body:{protocol:PRIVATE_PROOF_PROTOCOL,private:true,maxBytes:MAX_PROOF_BYTES}};
-+    return{status:200,body:{protocol:PRIVATE_PROOF_PROTOCOL,private:true,maxBytes:ABSOLUTE_PROOF_MAX}};
++    return{status:200,body:{protocol:PRIVATE_PROOF_PROTOCOL,private:true,maxBytes:APPS_SCRIPT_PROOF_MAX}};
    }
  }
 diff --git a/mobile/src/api/client.ts b/mobile/src/api/client.ts
-index 039f95b..278dea4 100644
+index 039f95b593b7a14dd5334961a21faca0488a5b98..278dea4ff1e2643c1c56ad207cba41fe71f1bec2 100644
 --- a/mobile/src/api/client.ts
 +++ b/mobile/src/api/client.ts
 @@ -13,6 +13,12 @@ const PRIVATE_ACTIONS = new Set(['getStats','getStudyLog','getSolvedQuestions','
@@ -36992,7 +37016,7 @@ index 039f95b..278dea4 100644
    async addStudyLog(studentId: string, entry: StudyLogPayload): Promise<ApiSuccess> {
 diff --git a/mobile/src/components/ExemptionPrompt.tsx b/mobile/src/components/ExemptionPrompt.tsx
 new file mode 100644
-index 0000000..2e280b9
+index 0000000000000000000000000000000000000000..2e280b93a56db97c3c9f395a17e8a1dd35d08b81
 --- /dev/null
 +++ b/mobile/src/components/ExemptionPrompt.tsx
 @@ -0,0 +1,180 @@
@@ -37177,7 +37201,7 @@ index 0000000..2e280b9
 +
 +export default ExemptionPrompt;
 diff --git a/mobile/src/components/LeaveAbsentCard.tsx b/mobile/src/components/LeaveAbsentCard.tsx
-index 5442ca3..564c33c 100644
+index 5442ca3e370284c316884e69e513b1d7e1c6f0c0..564c33c61c540066ba4cb768538a6d225334aa9d 100644
 --- a/mobile/src/components/LeaveAbsentCard.tsx
 +++ b/mobile/src/components/LeaveAbsentCard.tsx
 @@ -1,5 +1,5 @@
@@ -37475,7 +37499,7 @@ index 5442ca3..564c33c 100644
      flexDirection: 'row',
      alignItems: 'center',
 diff --git a/mobile/src/components/SmartTargetsPanel.tsx b/mobile/src/components/SmartTargetsPanel.tsx
-index 02200b4..71b0a18 100644
+index 02200b4b587acc52d0c23489286005fb582fbfa0..71b0a181cceb961f43f307c104625260ce3287ed 100644
 --- a/mobile/src/components/SmartTargetsPanel.tsx
 +++ b/mobile/src/components/SmartTargetsPanel.tsx
 @@ -115,13 +115,13 @@ function PlanProgress({ progress: p, busy, run, study }: { progress: SmartProgre
@@ -37553,7 +37577,7 @@ index 02200b4..71b0a18 100644
      </>}
  
 diff --git a/mobile/src/navigation/AppNavigator.tsx b/mobile/src/navigation/AppNavigator.tsx
-index 4cef6ad..83920bb 100644
+index 4cef6ad55cbb93a71d5f126e7aa86fdf80b64165..83920bb719a3a0ba1bbdb048cc243105acd41c04 100644
 --- a/mobile/src/navigation/AppNavigator.tsx
 +++ b/mobile/src/navigation/AppNavigator.tsx
 @@ -38,7 +38,13 @@ import { TestResultScreen } from '../screens/TestResultScreen';
@@ -37590,7 +37614,7 @@ index 4cef6ad..83920bb 100644
    );
  };
 diff --git a/mobile/src/navigation/types.ts b/mobile/src/navigation/types.ts
-index bf76f27..e1ea29c 100644
+index bf76f2786834692a3647a72a538719623c5c77e0..e1ea29c84c5b78703887e0692ee386eea3d6b3eb 100644
 --- a/mobile/src/navigation/types.ts
 +++ b/mobile/src/navigation/types.ts
 @@ -50,8 +50,13 @@ export type RootStackParamList = {
@@ -37608,7 +37632,7 @@ index bf76f27..e1ea29c 100644
      serverNow?: number;
    };
 diff --git a/mobile/src/screens/AddStudyLogScreen.tsx b/mobile/src/screens/AddStudyLogScreen.tsx
-index aacdfc5..43a65e3 100644
+index aacdfc532f359e51a85a9eb9fbb4b909c35a596b..43a65e37e7cffc0fb5a67c09bf1ee87f09a2e924 100644
 --- a/mobile/src/screens/AddStudyLogScreen.tsx
 +++ b/mobile/src/screens/AddStudyLogScreen.tsx
 @@ -29,9 +29,9 @@ const ownDrafts = new Map<string, LocalDraft>();
@@ -37646,7 +37670,7 @@ index aacdfc5..43a65e3 100644
                    <Ionicons name="chevron-forward" size={19} color={colors.muted} />
                  </Pressable>
 diff --git a/mobile/src/screens/DailyTargetScreen.tsx b/mobile/src/screens/DailyTargetScreen.tsx
-index 469df52..45c1d1b 100644
+index 469df52c344157bbd281244c7fb9dc307a286afc..45c1d1b7d67d2b1f0cac5ee72a0cd1e2ede6fbab 100644
 --- a/mobile/src/screens/DailyTargetScreen.tsx
 +++ b/mobile/src/screens/DailyTargetScreen.tsx
 @@ -78,39 +78,35 @@ export const DailyTargetScreen = () => {
@@ -37716,7 +37740,7 @@ index 469df52..45c1d1b 100644
          }
          setPlanDays([]);
 diff --git a/mobile/src/screens/DashboardScreen.tsx b/mobile/src/screens/DashboardScreen.tsx
-index bb7f7e4..9c60693 100644
+index bb7f7e4218b422be8683f974cd1fc567511a4490..9c606938f20128199d1321a75b00c9deadd546b8 100644
 --- a/mobile/src/screens/DashboardScreen.tsx
 +++ b/mobile/src/screens/DashboardScreen.tsx
 @@ -23,6 +23,7 @@ import { useDailyMcq } from '../context/DailyMcqContext';
@@ -37917,7 +37941,7 @@ index bb7f7e4..9c60693 100644
              </View>
            </View>
 diff --git a/mobile/src/screens/MentorTestScreen.tsx b/mobile/src/screens/MentorTestScreen.tsx
-index bb7e097..d3ca0fa 100644
+index bb7e09733dfedafac16706c43d1f984e31d8d57c..d3ca0fa792190eab9e2c12ba10b3da4edf5cb591 100644
 --- a/mobile/src/screens/MentorTestScreen.tsx
 +++ b/mobile/src/screens/MentorTestScreen.tsx
 @@ -214,13 +214,14 @@ export const MentorTestScreen = () => {
@@ -37939,7 +37963,7 @@ index bb7e097..d3ca0fa 100644
      } catch (e) {
        setUploadError(e instanceof Error ? `Upload failed: ${e.message}` : 'Upload failed. Try again.');
 diff --git a/mobile/src/screens/NotesScreen.tsx b/mobile/src/screens/NotesScreen.tsx
-index 7eb0bc3..d213107 100644
+index 7eb0bc3933a575bc59abdbf3f51de27d21c15e36..d213107b6fe8e27f01faf2dc539d5b5161563d05 100644
 --- a/mobile/src/screens/NotesScreen.tsx
 +++ b/mobile/src/screens/NotesScreen.tsx
 @@ -8,6 +8,7 @@ import { useAuth } from '../context/AuthContext';
@@ -37979,7 +38003,7 @@ index 7eb0bc3..d213107 100644
          const subject = note.subject?.trim() || 'Other';
          result[subject] = (result[subject] || 0) + 1;
 diff --git a/mobile/src/screens/ProfileScreen.tsx b/mobile/src/screens/ProfileScreen.tsx
-index 16ca59d..b06439e 100644
+index 16ca59d299609d6b00bd09412d9784c33540155f..b06439e2b49a2eeb62f7833f8b39143463681917 100644
 --- a/mobile/src/screens/ProfileScreen.tsx
 +++ b/mobile/src/screens/ProfileScreen.tsx
 @@ -6,6 +6,7 @@ import { saveWhatsAppNumber } from '../api/reformApi';
@@ -38016,7 +38040,7 @@ index 16ca59d..b06439e 100644
  
          <Text style={styles.sectionTitle}>WhatsApp</Text>
 diff --git a/mobile/src/screens/SolvedQuestionsScreen.tsx b/mobile/src/screens/SolvedQuestionsScreen.tsx
-index b4cbf99..1bbb0da 100644
+index b4cbf9989f16041a86741051544ae370ab330e7b..1bbb0da2e81a6e8e220b1bcfc4797e197c848a02 100644
 --- a/mobile/src/screens/SolvedQuestionsScreen.tsx
 +++ b/mobile/src/screens/SolvedQuestionsScreen.tsx
 @@ -20,11 +20,17 @@ import {
@@ -38362,7 +38386,7 @@ index b4cbf99..1bbb0da 100644
    proofPicker: {
      flexDirection: 'row',
 diff --git a/mobile/src/screens/livequiz/LiveQuizLobbyScreen.tsx b/mobile/src/screens/livequiz/LiveQuizLobbyScreen.tsx
-index 22debb1..02db21b 100644
+index 22debb194bc0c54af482e46f919588d95ab3760f..02db21bd30b0455ad539eb12e8053047932059a8 100644
 --- a/mobile/src/screens/livequiz/LiveQuizLobbyScreen.tsx
 +++ b/mobile/src/screens/livequiz/LiveQuizLobbyScreen.tsx
 @@ -1,24 +1,25 @@
@@ -38947,7 +38971,7 @@ index 22debb1..02db21b 100644
 +  quizRowBadgeText: { color: colors.primaryDark, fontSize: 10, fontWeight: '800' },
  });
 diff --git a/mobile/src/screens/livequiz/LiveQuizPlayerScreen.tsx b/mobile/src/screens/livequiz/LiveQuizPlayerScreen.tsx
-index 837ede8..54c9ee7 100644
+index 837ede8b414a726cca04c0f6a0c22407f03e8054..54c9ee737bd72cee3ac3f2646f73e69275dc2c50 100644
 --- a/mobile/src/screens/livequiz/LiveQuizPlayerScreen.tsx
 +++ b/mobile/src/screens/livequiz/LiveQuizPlayerScreen.tsx
 @@ -2,15 +2,15 @@
@@ -39494,7 +39518,7 @@ index 837ede8..54c9ee7 100644
 +  submitCount: { color: colors.muted, fontSize: 12, fontWeight: '700' },
  });
 diff --git a/mobile/src/screens/livequiz/LiveQuizResultScreen.tsx b/mobile/src/screens/livequiz/LiveQuizResultScreen.tsx
-index d5e2de4..07d75a6 100644
+index d5e2de48f3ef976e1f7119e876e733cbb98b22c2..07d75a6b7ac8f5ac2a3175ae1b8a8bedb78d4e5d 100644
 --- a/mobile/src/screens/livequiz/LiveQuizResultScreen.tsx
 +++ b/mobile/src/screens/livequiz/LiveQuizResultScreen.tsx
 @@ -5,9 +5,8 @@
@@ -39705,7 +39729,7 @@ index d5e2de4..07d75a6 100644
    ctaText: { color: colors.surface, fontSize: 15, fontWeight: '800' },
  });
 diff --git a/mobile/src/screens/livequiz/LiveQuizReviewScreen.tsx b/mobile/src/screens/livequiz/LiveQuizReviewScreen.tsx
-index 931ad87..d896b3c 100644
+index 931ad87b5e23ea42ecaf3818038e3248b194af9a..d896b3ce64ff2f129fffca5ab82fa545ed12ea23 100644
 --- a/mobile/src/screens/livequiz/LiveQuizReviewScreen.tsx
 +++ b/mobile/src/screens/livequiz/LiveQuizReviewScreen.tsx
 @@ -1,20 +1,12 @@
@@ -39989,7 +40013,7 @@ index 931ad87..d896b3c 100644
    filterTextOn: { color: colors.primaryDark, fontWeight: '800' },
 diff --git a/mobile/src/services/exemptions.ts b/mobile/src/services/exemptions.ts
 new file mode 100644
-index 0000000..b5a2698
+index 0000000000000000000000000000000000000000..b5a2698259057ccee5b31672234e9de173301873
 --- /dev/null
 +++ b/mobile/src/services/exemptions.ts
 @@ -0,0 +1,130 @@
@@ -40124,7 +40148,7 @@ index 0000000..b5a2698
 +  return next;
 +}
 diff --git a/mobile/src/services/mentorTests.ts b/mobile/src/services/mentorTests.ts
-index 4ae34e8..d17368c 100644
+index 4ae34e85b14bc09106e0d704aaf8e0f90c126de3..d17368cb1c4091a0e98738b7c93d3caf63249201 100644
 --- a/mobile/src/services/mentorTests.ts
 +++ b/mobile/src/services/mentorTests.ts
 @@ -1,4 +1,6 @@
@@ -40265,7 +40289,7 @@ index 4ae34e8..d17368c 100644
      });
    } catch (e) {
 diff --git a/mobile/src/services/pdfViewerBundle.ts b/mobile/src/services/pdfViewerBundle.ts
-index 4a9fcfc..f00c5a5 100644
+index 4a9fcfc9ac29ea4ffeef73e53d625c1b425990e4..f00c5a51c4af291de69b612acef25a45dabd8edb 100644
 --- a/mobile/src/services/pdfViewerBundle.ts
 +++ b/mobile/src/services/pdfViewerBundle.ts
 @@ -42,7 +42,7 @@ window.__render=function(){
@@ -40278,7 +40302,7 @@ index 4a9fcfc..f00c5a5 100644
    }).then(function(){if(window.ReactNativeWebView){window.ReactNativeWebView.postMessage('rendered');}})
    .catch(function(e){document.getElementById('err').textContent='Render failed: '+e;if(window.ReactNativeWebView){window.ReactNativeWebView.postMessage('error:'+e);}});
 diff --git a/mobile/src/services/privateProof.ts b/mobile/src/services/privateProof.ts
-index 5c2ae77..4466e01 100644
+index 5c2ae770636d3af0cceae9725c2268ea14de3cae..4466e0181875b58449ce11a2b1e3fdc15230d77f 100644
 --- a/mobile/src/services/privateProof.ts
 +++ b/mobile/src/services/privateProof.ts
 @@ -34,3 +34,80 @@ export async function loadPrivateProof(value: string): Promise<PrivateProof> {
@@ -40363,7 +40387,7 @@ index 5c2ae77..4466e01 100644
 +  return { base64: btoa(binary), mimeType: response.mimeType, generation };
 +}
 diff --git a/mobile/src/types.ts b/mobile/src/types.ts
-index abe269c..c6c657e 100644
+index abe269ca0526c943d1b17b3c6c758b31fe0ee7b1..c6c657e4647173d9268fc217a7a0c8f18b489715 100644
 --- a/mobile/src/types.ts
 +++ b/mobile/src/types.ts
 @@ -168,12 +168,27 @@ export type SolvedAssignedChapter = {
@@ -40396,7 +40420,7 @@ index abe269c..c6c657e 100644
  export type SolvedDayItem = {
 diff --git a/mobile/test/answer-chunked-upload.test.cjs b/mobile/test/answer-chunked-upload.test.cjs
 new file mode 100644
-index 0000000..22501cc
+index 0000000000000000000000000000000000000000..22501cc7419ea32dcb6e68ec7220f1406bd22b8f
 --- /dev/null
 +++ b/mobile/test/answer-chunked-upload.test.cjs
 @@ -0,0 +1,87 @@
@@ -40489,7 +40513,7 @@ index 0000000..22501cc
 +});
 diff --git a/mobile/test/proof-chunked-upload.test.cjs b/mobile/test/proof-chunked-upload.test.cjs
 new file mode 100644
-index 0000000..d47376a
+index 0000000000000000000000000000000000000000..d47376a1ce9c275d862d705932b60fff40e1543c
 --- /dev/null
 +++ b/mobile/test/proof-chunked-upload.test.cjs
 @@ -0,0 +1,117 @@
@@ -40612,7 +40636,7 @@ index 0000000..d47376a
 +});
 diff --git a/pdf-annotator.js b/pdf-annotator.js
 new file mode 100644
-index 0000000..cfe47cc
+index 0000000000000000000000000000000000000000..cfe47cc864728dee8b2039a1c44784ea7aa0b7bc
 --- /dev/null
 +++ b/pdf-annotator.js
 @@ -0,0 +1,838 @@
@@ -41455,7 +41479,7 @@ index 0000000..cfe47cc
 +  global.openProtectedPdfAnnotator = openProtectedPdfAnnotator;
 +})(window);
 diff --git a/scripts/test-web.js b/scripts/test-web.js
-index 91c4b3d..ac93500 100644
+index 91c4b3dcc12c9ebeba30efb40bbc32d61fb1cd38..ac935002462a49aeb40699fde1f0aa5084e0fcc4 100644
 --- a/scripts/test-web.js
 +++ b/scripts/test-web.js
 @@ -324,5 +324,34 @@ test("subjectGroup mirrors the APK subject grouping", () => {
@@ -41494,7 +41518,7 @@ index 91c4b3d..ac93500 100644
  console.log(`\nAll ${passed} web workflow checks passed.`);
  if (process.exitCode) process.exit(process.exitCode);
 diff --git a/server.js b/server.js
-index dc4f6e9..a399d37 100644
+index dc4f6e92a3f14397ac683a2a3fcbc2199ff58e2d..a399d37170be9f348d905198b6c413b4a6b39f47 100644
 --- a/server.js
 +++ b/server.js
 @@ -27,8 +27,9 @@ import fsp from "node:fs/promises";
@@ -41589,7 +41613,7 @@ index dc4f6e9..a399d37 100644
      if (pathname.startsWith("/api/")) {
        sendJson(res, 404, { error: `Unknown API route: ${pathname}` });
 diff --git a/service-worker.js b/service-worker.js
-index 32f8fe8..9906f86 100644
+index 32f8fe8fb6bdae88c566cb751cfc636dac813e80..9906f868f5553d5182ce44dd659926d26bc2d127 100644
 --- a/service-worker.js
 +++ b/service-worker.js
 @@ -43,14 +43,14 @@ if (messaging) {
@@ -41625,7 +41649,7 @@ index 32f8fe8..9906f86 100644
    }
    event.respondWith((async () => { const cached = await caches.match(event.request); if (cached) return cached; try { const r = await fetch(event.request); if (r.ok) { const c = await caches.open(CACHE_NAME); await c.put(event.request, r.clone()); } return r; } catch { return cached || Response.error(); } })());
 diff --git a/smart-targets-web.js b/smart-targets-web.js
-index 2e15129..d653f65 100644
+index 2e15129ad0066a665c87375bb1fc6ac3bcd8bd89..d653f6506945ce775adb41e61a96dd7d3d663274 100644
 --- a/smart-targets-web.js
 +++ b/smart-targets-web.js
 @@ -229,14 +229,16 @@
@@ -41701,7 +41725,7 @@ index 2e15129..d653f65 100644
      }).catch(function (err) {
 diff --git a/study-desk.js b/study-desk.js
 new file mode 100644
-index 0000000..a9881fa
+index 0000000000000000000000000000000000000000..a9881faf8d20328bc7d802b6c04ed92350978fab
 --- /dev/null
 +++ b/study-desk.js
 @@ -0,0 +1,561 @@
@@ -42267,7 +42291,7 @@ index 0000000..a9881fa
 +  return { group, setLampTarget, update, chairLocalZ: -36, topY: 31.5 };
 +}
 diff --git a/test/answer-upload-boundary.test.mjs b/test/answer-upload-boundary.test.mjs
-index c71a0c7..776e329 100644
+index c71a0c73991918cc9cb88b26e3207fafc6e9186e..776e3293e2830cbdb2e2edb41cf84ca06b57602e 100644
 --- a/test/answer-upload-boundary.test.mjs
 +++ b/test/answer-upload-boundary.test.mjs
 @@ -1,30 +1,59 @@
@@ -42350,7 +42374,7 @@ index c71a0c7..776e329 100644
 -test('sends the raw file to the same-origin relay, never base64',async()=>{const h=await run({result:{url:'https://synthetic.invalid/file'}});assert.equal(h.sent.length,1);assert.equal(h.sent[0],h.file);});
 +test('sends raw file slices to the same-origin relay, never base64',async()=>{const h=await run({result:{url:'https://synthetic.invalid/file'}});assert.equal(h.sent.length,chunksFor(2611200));assert.equal(h.sent.every((part)=>part&&typeof part==='object'&&Number.isInteger(part.__from)),true);assert.equal(h.sent.some((part)=>typeof part==='string'),false);});
 diff --git a/test/answer-upload.test.mjs b/test/answer-upload.test.mjs
-index b544169..911ebd7 100644
+index b544169a8a17e302263c03a00475d832d4e96126..911ebd775fca2c35b000922f552894b3c4209d3d 100644
 --- a/test/answer-upload.test.mjs
 +++ b/test/answer-upload.test.mjs
 @@ -26,7 +26,7 @@ test('rejects non-PUT methods before any upstream call', async () => {
@@ -42364,7 +42388,7 @@ index b544169..911ebd7 100644
  test('rejects unsupported media types', async () => {
 diff --git a/test/chunked-upload.test.mjs b/test/chunked-upload.test.mjs
 new file mode 100644
-index 0000000..d5ca35f
+index 0000000000000000000000000000000000000000..d5ca35f608ba8afcba882a5eb9fb0fbc82ab2608
 --- /dev/null
 +++ b/test/chunked-upload.test.mjs
 @@ -0,0 +1,122 @@
@@ -42491,7 +42515,7 @@ index 0000000..d5ca35f
 +  assert.throws(() => writeChunk(p.uploadId, 0, Buffer.alloc(10)), (err) => err.status === 404);
 +});
 diff --git a/test/live-quiz-android-banner.test.mjs b/test/live-quiz-android-banner.test.mjs
-index 29bbfb0..96d7a88 100644
+index 29bbfb0cdbecd5d51f7bba6615ec367302174b96..96d7a886758125402e4dd16638f5f327ba3f9001 100644
 --- a/test/live-quiz-android-banner.test.mjs
 +++ b/test/live-quiz-android-banner.test.mjs
 @@ -38,16 +38,21 @@ test("Home has exactly one Live Quiz coming-soon banner, between the MCQ card an
@@ -42523,7 +42547,7 @@ index 29bbfb0..96d7a88 100644
      "title must read exactly 'Daily Live Quiz'");
    assert.match(jsx, /liveQuizSoonStatusText}>COMING SOON<\/Text>/, "chip must read COMING SOON");
 diff --git a/test/live-quiz-teaser.test.mjs b/test/live-quiz-teaser.test.mjs
-index c3bf39b..ca900df 100644
+index c3bf39b9af5fb0859894aa86fce19af78e24b540..ca900dfb96406ed5d93f30527ccb65fa24ce5736 100644
 --- a/test/live-quiz-teaser.test.mjs
 +++ b/test/live-quiz-teaser.test.mjs
 @@ -33,20 +33,22 @@ test("every sidebar tab resolves to a title, a template and a renderer", () => {
@@ -42556,7 +42580,7 @@ index c3bf39b..ca900df 100644
    // Owner's call: announcement only. A sneak peek of the lobby is NOT shown.
    for (const banned of ["lqsoon-preview", "lqsoon-stage", "DESIGN PREVIEW", "lqsoon-rail",
 diff --git a/test/private-proof-client.test.mjs b/test/private-proof-client.test.mjs
-index ce3d0dd..3667119 100644
+index ce3d0dd478ec93ce0d344aed6298222eab371474..3667119622578f56af3b7e0c3456268651e9d2f8 100644
 --- a/test/private-proof-client.test.mjs
 +++ b/test/private-proof-client.test.mjs
 @@ -4,14 +4,16 @@ function harness(){let actor={studentId:'UMP0001',password:'synthetic'},mode='ok
@@ -42579,10 +42603,10 @@ index ce3d0dd..3667119 100644
  test('web private viewer fetches with owner headers, never query credentials',async()=>{const h=harness();const blob=await h.api.getPrivateProof('/api/proof-file?fileId=synthetic_file');assert.equal(await blob.text(),'png!');assert.equal(h.calls[0].init.headers['X-Student-Id'],'UMP0001');assert.equal(h.calls[0].init.redirect,'error');assert.equal(h.calls[0].url.includes('synthetic'),true);assert.equal(h.calls[0].url.includes('password'),false);});
  for(const value of ['https://evil.invalid/api/proof-file?fileId=synthetic','/api/proof-file?fileId=a&fileId=b','/api/proof-file?fileId=a&url=https://evil.invalid','javascript:alert(1)'])test('private viewer never sends credentials to an untrusted or malformed reference',async()=>{const h=harness();await assert.rejects(h.api.getPrivateProof(value));assert.equal(h.calls.length,0);});
 diff --git a/test/private-proof.test.mjs b/test/private-proof.test.mjs
-index 1fad620..576dffc 100644
+index 1fad620e20706b49baeb2a5df59c44ea8506bcd8..9fa4c5fbcc193f4f5e419ced208a1ea0b182bb4e 100644
 --- a/test/private-proof.test.mjs
 +++ b/test/private-proof.test.mjs
-@@ -56,6 +56,23 @@ test('Worker unauthenticated or cross-actor retrieval does not reach Drive',asyn
+@@ -56,11 +56,30 @@ test('Worker unauthenticated or cross-actor retrieval does not reach Drive',asyn
  
  test('readonly-folder: no student bytes uploaded and no private capability advertised',async t=>{const calls=mock(t,'readonly-folder');await assert.rejects(upload);await assert.rejects(()=>handlePrivateProofCapabilities({method:'GET',headers,mentorApiUrl:env.MENTOR_ORIGIN,env}));assert.equal(calls.some(x=>x.url.includes('/upload/')),false);});
  test('consumer-folder with a private ACL keeps the private flow (owner-account Drive is the real world)',async t=>{const calls=mock(t,'consumer-folder');const u=await upload();assert.equal(u.success,true);const cap=await handlePrivateProofCapabilities({method:'GET',headers,mentorApiUrl:env.MENTOR_ORIGIN,env});assert.equal(cap.status,200);assert.equal(cap.body.private,true);});
@@ -42606,8 +42630,44 @@ index 1fad620..576dffc 100644
  test('Node upload falls back to the owner script when direct Drive write is quota-blocked, binds the proof and answers canonically',async t=>{
   const calls=[];const original=globalThis.fetch;t.after(()=>{globalThis.fetch=original;});
   globalThis.fetch=async(url,init={})=>{url=String(url);calls.push({url,init});
+   if(url.includes('/api/student-auth/login'))return Response.json({result:{success:true,studentId:OWNER}});
+   if(url==='https://oauth2.googleapis.com/token')return Response.json({access_token:'synthetic-only-token'});
++  if(url.includes(`/files/${FOLDER}?`))return Response.json({id:FOLDER,mimeType:'application/vnd.google-apps.folder',trashed:false,capabilities:{canAddChildren:true}});
++  if(url.includes('/permissions'))return Response.json({permissions:[{type:'user',role:'writer',emailAddress:PRINCIPAL}]});
+   if(url.includes('/upload/drive/'))return Response.json({error:{code:403,message:'Service Accounts do not have storage quota'}},{status:403});
+   if(url.startsWith('https://script.invalid')){const sent=JSON.parse(init.body);assert.equal(sent.action,'uploadProof');assert.equal(sent.payload.uploadKey,'synthetic');assert.equal(sent.payload.studentId,OWNER);return Response.json({success:true,fileId:FILE,proofUrl:'https://drive.google.com/untrusted'});}
+   if(init.method==='PATCH'&&url.includes(`/files/${FILE}?`))return Response.json({id:FILE,appProperties:{umpOwner:OWNER,umpPurpose:'study-proof',umpSchema:'private-v1'}});
+@@ -70,6 +89,19 @@ test('Node upload falls back to the owner script when direct Drive write is quot
+  assert.equal(res.status,200);assert.equal(res.body.success,true);assert.equal(res.body.proofUrl,`/api/proof-file?fileId=${FILE}`);
+  assert.ok(calls.some(x=>x.init.method==='PATCH'),'owner binding is written to the file');
+ });
++test('Apps Script HTTP 200 failures report the safe owner-script reason and direct Drive cause',async t=>{
++ const original=globalThis.fetch;t.after(()=>{globalThis.fetch=original;});
++ globalThis.fetch=async(url,init={})=>{url=String(url);
++  if(url.includes('/api/student-auth/login'))return Response.json({result:{success:true,studentId:OWNER}});
++  if(url==='https://oauth2.googleapis.com/token')return Response.json({access_token:'synthetic-only-token'});
++  if(url.includes(`/files/${FOLDER}?`))return Response.json({id:FOLDER,mimeType:'application/vnd.google-apps.folder',trashed:false,capabilities:{canAddChildren:true}});
++  if(url.includes('/permissions'))return Response.json({permissions:[{type:'user',role:'writer',emailAddress:PRINCIPAL}]});
++  if(url.includes('/upload/drive/'))return Response.json({error:{code:403,message:'Service Accounts do not have storage quota'}},{status:403});
++  if(url.startsWith('https://script.invalid'))return Response.json({result:{success:false,message:'Unknown action: uploadProof'}});
++  throw Error('Unexpected synthetic request: '+url);
++ };
++ await assert.rejects(()=>handleProofUpload({method:'PUT',headers,readBody:async()=>Buffer.from('png!'),mentorApiUrl:env.MENTOR_ORIGIN,env:{...env,APPS_SCRIPT_URL:'https://script.invalid',PROOF_UPLOAD_KEY:'synthetic'}}),/Unknown action: uploadProof.*direct Drive:.*HTTP 403/);
++});
+ test('Node private mode without a script endpoint never falls back to an unknown URL',async t=>{const calls=mock(t);const args={method:'PUT',headers,readBody:async()=>Buffer.from('png!'),mentorApiUrl:env.MENTOR_ORIGIN};assert.equal((await handleProofUpload({...args,env:{PROOF_PRIVATE_MODE:'1',APPS_SCRIPT_URL:'https://script.invalid',PROOF_UPLOAD_KEY:'synthetic'}})).status,503);assert.equal((await handleProofUpload({...args,headers:{...headers,'x-proof-protocol':''},env})).status,409);assert.equal(calls.length,0);});
+ test('Node capability still reports the private surface when the direct destination check fails BUT the owner script is configured',async t=>{
+  const calls=[];const original=globalThis.fetch;t.after(()=>{globalThis.fetch=original;});
+@@ -80,7 +112,7 @@ test('Node capability still reports the private surface when the direct destinat
+   if(url.includes(`/files/${FOLDER}?`))return Response.json({id:FOLDER,mimeType:'application/vnd.google-apps.folder',capabilities:{canAddChildren:true},trashed:false});
+   throw Error('Unexpected synthetic request');};
+  const res=await handlePrivateProofCapabilities({method:'GET',headers,mentorApiUrl:env.MENTOR_ORIGIN,env:{...env,APPS_SCRIPT_URL:'https://script.invalid',PROOF_UPLOAD_KEY:'k'}});
+- assert.equal(res.status,200);assert.equal(res.body.protocol,'private-v1');assert.equal(res.body.private,true);
++ assert.equal(res.status,200);assert.equal(res.body.protocol,'private-v1');assert.equal(res.body.private,true);assert.equal(res.body.maxBytes,10*1024*1024);
+ });
+ test('Node capability fails closed when the destination is broken AND no script endpoint exists',async t=>{
+  const original=globalThis.fetch;t.after(()=>{globalThis.fetch=original;});
 diff --git a/test/solved-sheets-separate.test.mjs b/test/solved-sheets-separate.test.mjs
-index 5860d9b..4a1a8ff 100644
+index 5860d9b8f1497420ad0b4ba4b6bc963099096540..4a1a8ff4745c7a4a4b6614d46d4e549df92823fd 100644
 --- a/test/solved-sheets-separate.test.mjs
 +++ b/test/solved-sheets-separate.test.mjs
 @@ -108,7 +108,11 @@ test("original student webapp uses crisp Royal Blue UI with zero glassmorphism,
@@ -42624,7 +42684,7 @@ index 5860d9b..4a1a8ff 100644
    assert.match(style, /\.lqsoon-banner/, "style.css must also style .lqsoon-banner");
 diff --git a/three.module.js b/three.module.js
 new file mode 100644
-index 0000000..6bc7814
+index 0000000000000000000000000000000000000000..6bc781491ae24ffd29ee22c8f019cdb67c2c61b7
 --- /dev/null
 +++ b/three.module.js
 @@ -0,0 +1,54571 @@

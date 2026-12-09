@@ -101,7 +101,10 @@ function jsonOut(obj) {
 // ─────────────────────────────────────────────────────────────────────────
 
 function handleAction(action, payload) {
-  // Protected server-only transfer dispatch BEFORE legacy sheet setup.
+  // Protected server-only transfers are dispatched BEFORE legacy sheet setup.
+  // The student gateway calls this owner-run endpoint when Drive rejects its
+  // service-account write (consumer Drive storage has no service-account quota).
+  if (action === 'uploadProof') return uploadStudyProof_(payload);
   if (action === 'mentorMembershipCapabilities') return mentorMembershipCapabilities_(payload);
   if (action === 'mentorMembershipFence') return mentorMembershipFence_(payload);
   if (action === 'mentorChangeMembership') return mentorChangeMembership_(payload);
@@ -137,6 +140,87 @@ function handleAction(action, payload) {
     case 'notifications.update': return updateNotifications(ss, payload);
 
     default: throw new Error('Unknown action: ' + action);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// PRIVATE STUDY-PROOF UPLOAD (student gateway fallback)
+// ─────────────────────────────────────────────────────────────────────────
+
+/**
+ * Create a proof as the Apps Script owner when the gateway service account is
+ * denied a Drive write. The upload key and destination live only in Script
+ * Properties; callers never receive either value. Files inherit the folder's
+ * private audience and this handler never adds public sharing permissions.
+ *
+ * Required Script Properties:
+ *   PROOF_UPLOAD_KEY       — same value as the gateway's PROOF_UPLOAD_KEY
+ *   DRIVE_PROOF_FOLDER_ID  — private Drive folder shared with the gateway SA
+ */
+function authorizeProofUploads() {
+  const folderId = String(PropertiesService.getScriptProperties().getProperty('DRIVE_PROOF_FOLDER_ID') || '').trim();
+  if (!/^[A-Za-z0-9_-]{5,200}$/.test(folderId)) throw new Error('Set DRIVE_PROOF_FOLDER_ID in Script Properties first.');
+  const folder = DriveApp.getFolderById(folderId);
+  if (folder.getSharingAccess() !== DriveApp.Access.PRIVATE) throw new Error('The proof folder must be restricted/private.');
+  return 'Private proof folder access is authorized.';
+}
+
+function uploadStudyProof_(payload) {
+  const properties = PropertiesService.getScriptProperties();
+  const expectedKey = String(properties.getProperty('PROOF_UPLOAD_KEY') || '');
+  const uploadKey = String(payload.uploadKey || '');
+  if (!expectedKey || !uploadKey || uploadKey !== expectedKey) {
+    return { success: false, message: 'Proof upload is not configured or was not authorized.' };
+  }
+
+  const studentId = String(payload.studentId || '').trim().toUpperCase();
+  if (!/^[A-Z0-9_-]{3,40}$/.test(studentId)) {
+    return { success: false, message: 'Invalid student ID.' };
+  }
+
+  const mimeType = String(payload.mimeType || '').trim().toLowerCase();
+  const allowedTypes = ['application/pdf', 'image/jpeg', 'image/png', 'image/webp'];
+  if (allowedTypes.indexOf(mimeType) < 0) {
+    return { success: false, message: 'Only PDF, JPEG, PNG or WebP proof is accepted.' };
+  }
+
+  const encoded = String(payload.base64 || '').replace(/\s/g, '');
+  // Apps Script receives base64 JSON (about 4/3 the original size). Keep the
+  // owner-side path deliberately bounded; larger files need a Drive API path.
+  const maxBytes = 10 * 1024 * 1024;
+  if (!encoded || encoded.length > Math.ceil(maxBytes / 3) * 4 + 8) {
+    return { success: false, message: 'Proof must be between 1 byte and 10 MB for owner-script upload.' };
+  }
+
+  const folderId = String(properties.getProperty('DRIVE_PROOF_FOLDER_ID') || '').trim();
+  if (!/^[A-Za-z0-9_-]{5,200}$/.test(folderId)) {
+    return { success: false, message: 'Private proof destination is not configured.' };
+  }
+
+  try {
+    const folder = DriveApp.getFolderById(folderId);
+    // DriveApp.Access.PRIVATE rejects public/domain-inherited folders instead
+    // of creating a proof that cannot satisfy the gateway's privacy checks.
+    if (folder.getSharingAccess() !== DriveApp.Access.PRIVATE) {
+      return { success: false, message: 'Proof destination must not be shared publicly or domain-wide.' };
+    }
+
+    const bytes = Utilities.base64Decode(encoded);
+    if (!bytes.length || bytes.length > maxBytes) {
+      return { success: false, message: 'Proof must be between 1 byte and 10 MB for owner-script upload.' };
+    }
+    const suppliedName = String(payload.fileName || 'proof').split(/[\\/]/).pop();
+    const safeLeaf = suppliedName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'proof';
+    const blob = Utilities.newBlob(bytes, mimeType, studentId + '_' + Date.now() + '_' + safeLeaf);
+    const file = folder.createFile(blob);
+
+    // New Drive files are private by default. Do not set sharing access here:
+    // gateway verification/binding runs before a canonical receipt is returned.
+    return { success: true, fileId: file.getId(), proofUrl: file.getUrl() };
+  } catch (err) {
+    // Do not send stack traces, folder IDs or authorization details to clients.
+    console.error('[proof] Owner-side upload failed: ' + String((err && err.message) || err));
+    return { success: false, message: 'Owner-side proof upload failed. Check the private Drive folder and its permissions.' };
   }
 }
 
