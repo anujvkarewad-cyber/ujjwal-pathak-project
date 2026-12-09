@@ -36,13 +36,45 @@ based on unique IDs found in `Form responses 1`.
 5. Copy the **Web app URL** (ends in `/exec`). It looks like:
    `https://script.google.com/macros/s/AKfycb.../exec`
 
-## 5 · Send the URL to the developer
-Paste it back in chat and I will wire it into the frontend.
+## 5 · Configure private solved-sheet proof uploads
+The student webapp and Android app send proof files through the student gateway.
+If Google rejects the gateway service account's Drive write (for example, a
+service-account quota/403), the gateway retries through this owner-run Apps
+Script. Both apps use that same server-side path; no APK-only setting is needed.
+
+1. In the student's private Drive proof folder, confirm **General access** is
+   **Restricted**. Do not use "Anyone" or domain-wide access.
+2. Share that folder with the gateway's Google service-account email as an
+   **Editor**. This lets the gateway verify and bind the owner's uploaded file
+   without giving students direct Drive access.
+3. In Apps Script, open **Project Settings → Script Properties** and add:
+   - `PROOF_UPLOAD_KEY` — the same strong random secret configured as the
+     student gateway's `PROOF_UPLOAD_KEY` (never paste it into chat or source).
+   - `DRIVE_PROOF_FOLDER_ID` — the ID of that restricted proof folder.
+4. In the editor, choose **`authorizeProofUploads` → Run** and approve the
+   additional Google Drive permission prompt. This validates the folder before
+   the live app depends on it; it does not create or share a file.
+5. Set the gateway's `APPS_SCRIPT_URL` to this deployed `/exec` URL, and make
+   sure its `PROOF_UPLOAD_KEY` matches the Script Property.
+6. Save `Code.gs`, then **Deploy → Manage deployments → Edit → New version →
+   Deploy**. Keep **Execute as: Me** and **Who has access: Anyone**; the upload
+   key protects the upload action.
+
+The handler accepts PDF/JPEG/PNG/WebP up to 30 MB, creates the file privately,
+and does not add public sharing. The gateway validates the resulting Drive
+permissions and only then acknowledges the upload. If you see a failure, the
+student gateway now reports the Apps Script's safe error message (for example,
+missing key, wrong folder, or file-size limit) instead of only `HTTP 200`.
+
+## 6 · Send the URL to the developer
+Provide the `/exec` URL through your normal secret/configuration channel, not
+in chat if it contains a deployment identifier. The live backend must be
+configured with the matching URL and key.
 
 You are done. Any daily-tracker form submission afterwards will show up on the
 dashboard on next refresh.
 
-## 6 · Filling in the auto-created tabs (optional)
+## 7 · Filling in the auto-created tabs (optional)
 - **Students** — pre-filled from unique IDs. Add real `name`, `email`, `phone`, `avatar`, `batch`, `attempt`, `group`, `level`, `city` to make the dashboard richer.
 - **MCQ** — add rows like `date, studentId, mcqCount, mcqAccuracy` when you run mock tests.
 - **Attendance** — `date, studentId, present (true/false)` if you want a separate attendance signal.
