@@ -248,6 +248,24 @@ async def notify_missing_submissions(
     return {"ok": True, "sent": sent, "targets": reachable, "noDevice": no_device}
 
 
+@router.get("/test-history/{student_id}/summary")
+async def mentor_student_test_summary(student_id: str, _mentor=Depends(require_mentor)):
+    """One student's mentor-test attempts plus assigned tests still pending.
+
+    The flat attempt feed answers "what did this student take"; the grouped feed
+    answers "what was this student expected to take".  Keeping both in one
+    mentor-authenticated response lets the profile show given and pending tests
+    without shipping the whole cohort roster to the browser.
+    """
+    sid = _clean_sid(student_id)
+    if not sid:
+        raise HTTPException(status_code=400, detail="A valid student ID is required.")
+    db = get_db()
+    if not await db[STUDENT_ACCOUNTS].find_one({"studentId": sid}, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="Student not found.")
+    return {"ok": True, "studentId": sid, **await student_test_summary(db, sid)}
+
+
 @router.get("/test-history/{student_id}")
 async def student_test_history(student_id: str, claims: dict = Depends(require_mentor)):
     db = get_db()
@@ -255,6 +273,89 @@ async def student_test_history(student_id: str, claims: dict = Depends(require_m
     for doc in docs:
         doc.pop("_id", None)
     return {"ok": True, "studentId": student_id, "entries": docs}
+
+
+async def student_test_summary(db, student_id: str) -> dict:
+    """Fold one student's attempts and select only that student's pending rows."""
+    sid = _clean_sid(student_id)
+    docs = (
+        await db[ANALYTICS_TEST_HISTORY]
+        .find({"studentId": sid})
+        .sort("at", -1)
+        .to_list(length=300)
+    )
+    groups = await build_test_groups(db)
+    meta_by_key = {
+        str(group.get("testId") or group.get("key") or ""): group
+        for group in groups
+        if group.get("testId") or group.get("key")
+    }
+
+    folded: dict[str, list[dict]] = {}
+    for doc in docs:
+        tid = _clean_sid(doc.get("testId"))
+        key = tid or f"title::{str(doc.get('title') or '').strip().lower()}"
+        folded.setdefault(key, []).append(doc)
+
+    given: list[dict] = []
+    for key, attempts in folded.items():
+        attempts = sorted(attempts, key=lambda row: str(row.get("at") or ""), reverse=True)
+        if not attempts:
+            continue
+        latest = attempts[0]
+        best = next((row for row in attempts if row.get("scorePct") is not None), latest)
+        meta = meta_by_key.get(key) or {}
+        answer_url = next(
+            (str(row.get("answerUrl") or "").strip() for row in attempts if str(row.get("answerUrl") or "").strip()),
+            "",
+        )
+        given.append({
+            "key": key,
+            "testId": str(meta.get("testId") or latest.get("testId") or ""),
+            "title": meta.get("title") or latest.get("title") or "Untitled test",
+            "kind": meta.get("kind") or latest.get("kind") or "",
+            "subject": meta.get("subject") or latest.get("subject") or "",
+            "testDate": meta.get("testDate") or latest.get("test_date") or "",
+            "batch": meta.get("batch") or latest.get("batch") or "",
+            "audienceGroup": meta.get("audienceGroup") or "",
+            "attempts": len(attempts),
+            "lastAt": latest.get("at"),
+            "bestAt": best.get("at"),
+            "score": best.get("score"),
+            "total": best.get("total"),
+            "scorePct": best.get("scorePct"),
+            "selfMarks": bool(best.get("selfMarks")),
+            "answerUrl": answer_url,
+            "note": latest.get("note") or latest.get("remarks") or "",
+        })
+    given.sort(key=lambda row: str(row.get("lastAt") or ""), reverse=True)
+
+    pending: list[dict] = []
+    audience_unknown: list[dict] = []
+    for group in groups:
+        base = {
+            "key": group.get("key") or group.get("testId") or "",
+            "testId": group.get("testId") or "",
+            "title": group.get("title") or "Untitled test",
+            "kind": group.get("kind") or "",
+            "subject": group.get("subject") or "",
+            "testDate": group.get("testDate") or "",
+            "batch": group.get("batch") or "",
+            "audienceGroup": group.get("audienceGroup") or "",
+        }
+        if any(str(row.get("studentId") or "").upper() == sid for row in group.get("notSubmitted") or []):
+            pending.append(base)
+        if any(str(row.get("studentId") or "").upper() == sid for row in group.get("unknownScope") or []):
+            audience_unknown.append(base)
+
+    scope = _scope_summary()
+    return {
+        "given": given,
+        "pending": pending,
+        "audienceUnknown": audience_unknown,
+        "scopeSource": scope["scopeSource"],
+        "scopeNote": scope["scopeNote"],
+    }
 
 
 # --------------------------------------------------------------------------- #

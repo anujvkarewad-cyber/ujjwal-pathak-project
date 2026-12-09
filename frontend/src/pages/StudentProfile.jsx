@@ -23,7 +23,10 @@ import {
   PerformanceRadar,
 } from "@/components/charts/Charts";
 import { Skeleton } from "@/components/common/Skeleton";
-import { useStudent, useAddMentorNote } from "@/api/hooks";
+import { useStudent, useStudentActivity, useAddMentorNote } from "@/api/hooks";
+import StudentTrackerHistory from "@/components/students/profile/StudentTrackerHistory";
+import StudentTestsSummary from "@/components/students/profile/StudentTestsSummary";
+import StudentSolvedSummary from "@/components/students/profile/StudentSolvedSummary";
 import {
   getAdminState,
   setStudentAccess,
@@ -55,6 +58,13 @@ export default function StudentProfile() {
   const { id } = useParams();
   const navigate = useNavigate();
   const { data: s, isLoading, isError, error } = useStudent(id);
+  const {
+    data: activity,
+    isLoading: activityLoading,
+    isError: activityIsError,
+    error: activityError,
+    refetch: refetchActivity,
+  } = useStudentActivity(id);
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteText, setNoteText] = useState("");
   const [offReason, setOffReason] = useState("");
@@ -249,6 +259,86 @@ export default function StudentProfile() {
         <Stat label="Weekly Submission" value={s.submissionRate} suffix="%" />
       </div>
 
+      <StudentTrackerHistory studentId={s.id} />
+
+      <StudentTestsSummary
+        tests={activity?.tests}
+        isLoading={activityLoading}
+        error={activityIsError ? activityError : null}
+        onRetry={() => refetchActivity()}
+      />
+
+      <StudentSolvedSummary
+        studentId={s.id}
+        solved={activity?.solved}
+        isLoading={activityLoading}
+        error={activityIsError ? activityError : null}
+        onRetry={() => refetchActivity()}
+      />
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+          <h3 className="font-heading font-semibold text-slate-900 dark:text-white">
+            Weekly Progress
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mb-2 mt-0.5">
+            Daily study hours
+          </p>
+          <StudentWeeklyLine data={s.weekly} />
+        </div>
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+          <h3 className="font-heading font-semibold text-slate-900 dark:text-white">
+            Performance Snapshot
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mb-2 mt-0.5">
+            Multi-dimensional view
+          </p>
+          <PerformanceRadar student={s} />
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+          <h3 className="font-heading font-semibold text-slate-900 dark:text-white">
+            Monthly Progress
+          </h3>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mb-2 mt-0.5">
+            Attendance & hours by week
+          </p>
+          <StudentMonthlyBar data={s.monthly} />
+        </div>
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
+          <div className="flex items-center gap-2 mb-3">
+            <StickyNote className="w-4 h-4 text-[#2563EB]" />
+            <h3 className="font-heading font-semibold text-slate-900 dark:text-white">
+              Mentor Notes
+            </h3>
+          </div>
+          <ul className="space-y-3 max-h-64 overflow-y-auto pr-1">
+            {s.mentorNotes.map((n, i) => (
+              <li
+                key={i}
+                className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/40 border border-slate-100 dark:border-slate-800"
+              >
+                <div className="text-[11px] uppercase tracking-[0.18em] font-semibold text-slate-500 dark:text-slate-400">
+                  {n.date}
+                </div>
+                <p className="text-sm text-slate-700 dark:text-slate-200 mt-1">
+                  {n.note}
+                </p>
+              </li>
+            ))}
+          </ul>
+          <button
+            onClick={() => setNoteOpen(true)}
+            className="mt-3 w-full h-10 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-semibold transition-colors"
+            data-testid="add-note-btn"
+          >
+            Add Note
+          </button>
+        </div>
+      </div>
+
       <div
         className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6"
         data-testid="access-removal-card"
@@ -410,100 +500,6 @@ export default function StudentProfile() {
             </div>
           </div>
         )}
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-          <h3 className="font-heading font-semibold text-slate-900 dark:text-white">
-            Weekly Progress
-          </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mb-2 mt-0.5">
-            Daily study hours
-          </p>
-          <StudentWeeklyLine data={s.weekly} />
-        </div>
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-          <h3 className="font-heading font-semibold text-slate-900 dark:text-white">
-            Performance Snapshot
-          </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mb-2 mt-0.5">
-            Multi-dimensional view
-          </p>
-          <PerformanceRadar student={s} />
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div className="lg:col-span-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-          <h3 className="font-heading font-semibold text-slate-900 dark:text-white">
-            Monthly Progress
-          </h3>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mb-2 mt-0.5">
-            Attendance & hours by week
-          </p>
-          <StudentMonthlyBar data={s.monthly} />
-        </div>
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-          <div className="flex items-center gap-2 mb-3">
-            <StickyNote className="w-4 h-4 text-[#2563EB]" />
-            <h3 className="font-heading font-semibold text-slate-900 dark:text-white">
-              Mentor Notes
-            </h3>
-          </div>
-          <ul className="space-y-3 max-h-64 overflow-y-auto pr-1">
-            {s.mentorNotes.map((n, i) => (
-              <li
-                key={i}
-                className="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/40 border border-slate-100 dark:border-slate-800"
-              >
-                <div className="text-[11px] uppercase tracking-[0.18em] font-semibold text-slate-500 dark:text-slate-400">
-                  {n.date}
-                </div>
-                <p className="text-sm text-slate-700 dark:text-slate-200 mt-1">
-                  {n.note}
-                </p>
-              </li>
-            ))}
-          </ul>
-          <button
-            onClick={() => setNoteOpen(true)}
-            className="mt-3 w-full h-10 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-sm font-semibold transition-colors"
-            data-testid="add-note-btn"
-          >
-            Add Note
-          </button>
-        </div>
-      </div>
-
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-5">
-        <h3 className="font-heading font-semibold text-slate-900 dark:text-white">
-          Daily Tracker · Last 5 days
-        </h3>
-        <div className="mt-4 grid grid-cols-5 gap-1.5">
-          {s.tracker.map((d, i) => (
-            <div
-              key={i}
-              title={`${d.date} · ${d.hours}h`}
-              className={cn(
-                "aspect-square rounded-md flex items-center justify-center text-[10px] font-semibold",
-                d.submitted
-                  ? "bg-emerald-500/90 text-white"
-                  : "bg-rose-100 dark:bg-rose-500/20 text-rose-600 dark:text-rose-400",
-              )}
-            >
-              {d.date.slice(-2)}
-            </div>
-          ))}
-        </div>
-        <div className="mt-3 flex items-center gap-4 text-xs text-slate-500 dark:text-slate-400">
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-sm bg-emerald-500" /> Submitted
-          </span>
-          <span className="inline-flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-sm bg-rose-300 dark:bg-rose-500/40" />{" "}
-            Missed
-          </span>
-        </div>
       </div>
 
       {noteOpen && (
