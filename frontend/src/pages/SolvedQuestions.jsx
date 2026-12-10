@@ -6,7 +6,6 @@ import {
   CalendarOff,
   CheckCircle2,
   Clock,
-  Download,
   ExternalLink,
   FileText,
   Filter,
@@ -36,7 +35,7 @@ import { Skeleton } from '@/components/common/Skeleton';
 import StudentAccessToggle from '@/components/students/StudentAccessToggle';
 import { cn } from '@/utils/format';
 import { TRACKER_GROUP_FILTERS } from '@/utils/studentGroup';
-import { downloadSolvedQuestionsCsv } from '@/utils/solvedQuestionsCsv';
+import { downloadSolvedQuestionsPdf } from '@/utils/solvedQuestionsPdf';
 
 const {
   useCreateSolvedQuestionChapter,
@@ -190,6 +189,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
   const [chapterId, setChapterId] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [search, setSearch] = useState('');
+  const [exportingPdf, setExportingPdf] = useState(false);
 
   const defaultSelectedBatches = useMemo(
     () => (scopedBatch && scopedBatch !== 'All Batches' ? [scopedBatch] : ['All Batches']),
@@ -630,16 +630,29 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
     }
   };
 
-  const exportCsv = () => {
+  const exportPdf = () => {
     if (!visibleRows.length) {
       toast.info('No rows to export.');
       return;
     }
-    downloadSolvedQuestionsCsv(visibleRows, {
-      fromDate,
-      toDate,
-      subjects: SOLVED_QUESTION_SUBJECTS,
-    });
+    setExportingPdf(true);
+    try {
+      downloadSolvedQuestionsPdf(visibleRows, {
+        fromDate,
+        toDate,
+        batch: effectiveBatch,
+        group: effectiveGroup,
+        subject,
+        chapterName: selectedChapter?.chapterName || '',
+        statusFilter,
+        search: search.trim(),
+        subjects: SOLVED_QUESTION_SUBJECTS,
+      });
+    } catch (err) {
+      toast.error(err?.message || 'Could not generate PDF report.');
+    } finally {
+      setExportingPdf(false);
+    }
   };
 
   const hasCustomFilters =
@@ -1546,13 +1559,13 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
               </button>
               <button
                 type="button"
-                data-testid="sq-export-csv"
-                onClick={exportCsv}
-                disabled={isLoading || visibleRows.length === 0}
+                data-testid="sq-export-pdf"
+                onClick={exportPdf}
+                disabled={isLoading || exportingPdf || visibleRows.length === 0}
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
               >
-                <Download className="w-3.5 h-3.5" />
-                Export CSV
+                <FileText className="w-3.5 h-3.5" />
+                {exportingPdf ? 'Generating PDF...' : 'Export PDF'}
               </button>
               <button
                 type="button"

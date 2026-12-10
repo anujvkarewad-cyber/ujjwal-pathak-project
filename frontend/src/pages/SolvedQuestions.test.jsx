@@ -18,6 +18,11 @@ jest.mock('@/components/students/StudentAccessToggle', () => () =>
   require('react').createElement('span', { 'data-testid': 'mock-access-toggle' }, 'Access ON'),
 );
 
+const mockDownloadPdf = jest.fn();
+jest.mock('@/utils/solvedQuestionsPdf', () => ({
+  downloadSolvedQuestionsPdf: (...args) => mockDownloadPdf(...args),
+}));
+
 const mockMutateAsync = jest.fn().mockResolvedValue({ remindedCount: 1 });
 const mockCreateChapterAsync = jest.fn().mockResolvedValue({
   ok: true,
@@ -479,7 +484,21 @@ test('shows exempt students and their exempt subjects in the solved report', asy
     const row = host.querySelector('[data-testid="sq-row-UMP2001"]');
     expect(row.textContent).toContain('Exempt');
     expect(row.textContent).toContain('Accounts, Law, DT, GST');
-    expect(host.querySelector('[data-testid="sq-export-csv"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="sq-export-csv"]')).toBeNull();
+    const exportPdfButton = host.querySelector('[data-testid="sq-export-pdf"]');
+    expect(exportPdfButton).not.toBeNull();
+    expect(exportPdfButton.textContent).toContain('Export PDF');
+    await act(async () => exportPdfButton.click());
+    expect(mockDownloadPdf).toHaveBeenCalledWith(
+      [expect.objectContaining({ studentId: 'UMP2001', status: 'exempt' })],
+      expect.objectContaining({
+        batch: 'All Batches',
+        group: 'All Groups',
+        subject: 'All Subjects',
+        statusFilter: 'all',
+        search: '',
+      }),
+    );
   } finally {
     await act(async () => root.unmount());
     host.remove();

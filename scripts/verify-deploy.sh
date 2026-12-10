@@ -95,12 +95,17 @@ else
                 "Given tests" \
                 "Pending tests" \
                 "Solved Questions & Chapters" \
-                "Pending Subjects (Not Submitted)" \
-                "Exempt Subjects" \
-                "Exemption Status"; do
+                "sq-export-pdf" \
+                "Export PDF" \
+                "Submission Sheet Details" \
+                "Status / exemption" \
+                "Pending subjects" \
+                "Exempt subjects"; do
     if [[ "$js" == *"$marker"* ]]; then ok "bundle includes '$marker'"; else bad "bundle is missing '$marker' — stale frontend is still serving"; fi
   done
-  # 2f. advisory only: the old batch-wide pill must not come back
+  # 2f. the solved-questions CSV export was replaced by the designed PDF report
+  if [[ "$js" == *"sq-export-csv"* ]]; then bad "old solved-questions CSV export is still in the bundle"; else ok "solved-questions CSV export removed"; fi
+  # 2g. advisory only: the old batch-wide pill must not come back
   if [[ "$js" == *"ON/OFF"* ]]; then echo "  ! advisory: a batch-wide 'ON/OFF' control appears in this bundle — confirm it is not the removed batch access switch"; fi
 fi
 
