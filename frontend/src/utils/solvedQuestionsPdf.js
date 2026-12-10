@@ -235,6 +235,24 @@ function exemptionLabel(row) {
   return (row.exemptSubjects || []).length ? 'Partially exempt' : 'Not exempt';
 }
 
+function testProgressFor(row) {
+  const records = Array.isArray(row.chapterRecords) ? row.chapterRecords : [];
+  if (!records.length) return '';
+  const total = records.length;
+  const solved = records.filter((record) => record?.submitted).length;
+  const pending = records.filter((record) => !record?.submitted && !record?.exempt).length;
+  const exempt = records.filter((record) => record?.exempt).length;
+  const parts = [`Tests: ${solved}/${total} solved`];
+  if (pending) parts.push(`${pending} pending`);
+  if (exempt) parts.push(`${exempt} exempt`);
+  return parts.join(' | ');
+}
+
+function statusAndProgressFor(row) {
+  const progress = testProgressFor(row);
+  return `${statusLabel(row)}\n${exemptionLabel(row)}${progress ? `\n${progress}` : ''}`;
+}
+
 function proofUrlFor(sheet) {
   return resolveMentorProofUrl(sheet?.mentorProofUrl || sheet?.proofUrl);
 }
@@ -449,7 +467,7 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
       head: [[
         '#',
         'Student / ID / cohort',
-        'Status / exemption',
+        'Status / test progress',
         'Submitted work (subject - sheet/chapter - Qs)',
         'Pending / not submitted',
         'Exempt subjects',
@@ -457,7 +475,7 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
       body: sortedRows.map((row, index) => [
         index + 1,
         `${row.studentName || '-'}\n${row.studentId || '-'}\n${row.batch || '-'} · ${row.group || '-'}`,
-        `${statusLabel(row)}\n${exemptionLabel(row)}`,
+        statusAndProgressFor(row),
         submittedWorkFor(row, subjects).join('\n') || 'No submission in selected period',
         pendingDetailsFor(row, subjects),
         exemptionDetailsFor(row),

@@ -102,7 +102,8 @@ else
                 "Student-wise Submission Report" \
                 "Submitted work" \
                 "Submission Sheet Details" \
-                "Status / exemption" \
+                "Status / test progress" \
+                "Tests:" \
                 "Pending / not submitted" \
                 "Exempt subjects"; do
     if [[ "$js" == *"$marker"* ]]; then ok "bundle includes '$marker'"; else bad "bundle is missing '$marker' — stale frontend is still serving"; fi

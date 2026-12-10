@@ -125,7 +125,7 @@ test('Group 1 PDF opens with student-wise submitted work, named pending chapters
   expect(studentTable.head[0]).toEqual([
     '#',
     'Student / ID / cohort',
-    'Status / exemption',
+    'Status / test progress',
     'Submitted work (subject - sheet/chapter - Qs)',
     'Pending / not submitted',
     'Exempt subjects',
@@ -134,7 +134,7 @@ test('Group 1 PDF opens with student-wise submitted work, named pending chapters
 
   const submitted = studentTable.body.find((row) => String(row[1]).includes('UMP1003'));
   expect(submitted[1]).toBe('Submitter\nUMP1003\nAfter Result Batch 1 · Group 1');
-  expect(submitted[2]).toBe('Submitted\nNot exempt');
+  expect(submitted[2]).toBe('Submitted\nNot exempt\nTests: 1/5 solved | 4 pending');
   expect(submitted[3]).toBe([
     'TOTAL: 1 subject | 14 Qs | 1 sheet',
     'DT | 14 Qs | 1 sheet',
@@ -154,7 +154,7 @@ test('Group 1 PDF opens with student-wise submitted work, named pending chapters
   expect(submitted[5]).toBe('None');
 
   const fullyExempt = studentTable.body.find((row) => String(row[1]).includes('UMP1002'));
-  expect(fullyExempt[2]).toBe('Exempt\nFully exempt');
+  expect(fullyExempt[2]).toBe('Exempt\nFully exempt\nTests: 0/1 solved | 1 exempt');
   expect(fullyExempt[3]).toBe('No submission in selected period');
   expect(fullyExempt[4]).toBe('None');
   expect(fullyExempt[5]).toBe('EXEMPT: 4 subjects\n  - Accounts\n  - Law\n  - DT\n  - GST');
@@ -180,7 +180,7 @@ test('Group 1 PDF opens with student-wise submitted work, named pending chapters
   expect(textCalls.some((text) => String(text).includes('Search: UMP'))).toBe(true);
   expect(textCalls.some((text) => String(text).includes('Page 1 of 4'))).toBe(true);
 
-  const statusCell = { raw: 'Not Submitted\nPartially exempt', styles: {} };
+  const statusCell = { raw: 'Not Submitted\nPartially exempt\nTests: 0/3 solved | 3 pending', styles: {} };
   studentTable.didParseCell({ section: 'body', column: { index: 2 }, cell: statusCell });
   expect(statusCell.styles.fillColor).toEqual([255, 228, 230]);
   expect(statusCell.styles.textColor).toEqual([190, 18, 60]);
@@ -305,6 +305,55 @@ test('PDF groups multiple submitted sheets by subject and includes chapter recor
     'DT | 12 Qs | 1 sheet',
     '  - Ch 6 — Advance Tax: 12 Qs (11 Dec 2026)',
   ].join('\n'));
+});
+
+test('Student-wise PDF shows 12 of 23 tests solved and names all 11 pending tests', () => {
+  const chapterRecords = Array.from({ length: 23 }, (_, index) => {
+    const solved = index < 12;
+    return {
+      chapterId: `TEST-${index + 1}`,
+      subject: index % 2 === 0 ? 'DT' : 'GST',
+      chapterName: `Test ${String(index + 1).padStart(2, '0')} — ${index % 2 === 0 ? 'DT' : 'GST'}`,
+      status: solved ? 'submitted' : 'pending',
+      submitted: solved,
+      questionsSolved: solved ? 5 : 0,
+      submittedDate: solved ? '2026-12-10' : '',
+    };
+  });
+
+  downloadSolvedQuestionsPdf([
+    {
+      studentId: 'UMP6001',
+      studentName: 'Twelve Of Twenty Three',
+      batch: 'After Result Batch 1',
+      group: 'Group 1',
+      status: 'submitted',
+      exemptionStatus: 'Not exempt',
+      exemptSubjects: [],
+      applicableSubjects: ['Accounts', 'Law', 'DT', 'GST'],
+      submittedSubjects: ['DT', 'GST'],
+      pendingSubjects: [],
+      totalSolved: 60,
+      bySubject: { DT: 30, GST: 30 },
+      sheets: [],
+      chapterRecords,
+    },
+  ], {
+    fromDate: '2026-12-10',
+    toDate: '2026-12-20',
+    batch: 'After Result Batch 1',
+    group: 'Group 1',
+  });
+
+  expect(autoTable).toHaveBeenCalledTimes(1);
+  const row = autoTable.mock.calls[0][1].body[0];
+  expect(row[2]).toBe('Submitted\nNot exempt\nTests: 12/23 solved | 11 pending');
+  expect(row[3]).toContain('Test 01 — DT');
+  expect(row[3]).toContain('Test 12 — GST');
+  expect(row[4]).toContain('PENDING: 11 chapters/tests');
+  expect(row[4]).toContain('Test 13 — DT');
+  expect(row[4]).toContain('Test 23 — DT');
+  expect((row[4].match(/  - Test /g) || []).length).toBe(11);
 });
 
 test('Chapter summary follows the student-wise table and respects Group 1 scope', () => {
