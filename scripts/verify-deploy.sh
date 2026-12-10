@@ -94,7 +94,10 @@ else
                 "Daily Tracker submissions" \
                 "Given tests" \
                 "Pending tests" \
-                "Solved Questions & Chapters"; do
+                "Solved Questions & Chapters" \
+                "Pending Subjects (Not Submitted)" \
+                "Exempt Subjects" \
+                "Exemption Status"; do
     if [[ "$js" == *"$marker"* ]]; then ok "bundle includes '$marker'"; else bad "bundle is missing '$marker' — stale frontend is still serving"; fi
   done
   # 2f. advisory only: the old batch-wide pill must not come back
