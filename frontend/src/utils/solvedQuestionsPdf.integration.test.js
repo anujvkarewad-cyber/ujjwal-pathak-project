@@ -16,7 +16,7 @@ jest.mock('jspdf', () => {
 
 import { downloadSolvedQuestionsPdf } from './solvedQuestionsPdf';
 
-test('real jsPDF/autoTable generates a paginated PDF with student, submission-detail, and sheet tables', () => {
+test('real jsPDF/autoTable generates a paginated PDF with student, chapter, submission-detail, and sheet tables', () => {
   mockCreatedDocs.length = 0;
   const rows = Array.from({ length: 45 }, (_, index) => {
     const isGroupOne = index % 2 === 0;
@@ -53,6 +53,30 @@ test('real jsPDF/autoTable generates a paginated PDF with student, submission-de
     batch: 'After Result Batch 1',
     group: 'All Groups',
     subject: 'All Subjects',
+    chapters: [
+      {
+        chapterId: 'SQCH-INT-DT',
+        subject: 'DT',
+        chapterName: 'Integration DT Chapter',
+        group: 'Group 1',
+        targetQuestions: 20,
+        expectedCount: 45,
+        submittedCount: 30,
+        notSubmittedCount: 15,
+        submissionRate: 67,
+      },
+      {
+        chapterId: 'SQCH-INT-FM',
+        subject: 'FM',
+        chapterName: 'Integration FM Chapter',
+        group: 'Group 2',
+        targetQuestions: 20,
+        expectedCount: 45,
+        submittedCount: 30,
+        notSubmittedCount: 15,
+        submissionRate: 67,
+      },
+    ],
   });
 
   expect(filename).toBe('solved-questions-report-2026-12-10-to-2026-12-12.pdf');

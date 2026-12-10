@@ -442,7 +442,18 @@ test('shows exempt students and their exempt subjects in the solved report', asy
     refetch: jest.fn(),
     data: {
       batches: ['All Batches', 'After Result Batch 1'],
-      chapters: [],
+      chapters: [
+        {
+          chapterId: 'SQCH-G1-DT',
+          subject: 'DT',
+          chapterName: 'Ch 4 — PGBP',
+          group: 'Group 1',
+          targetQuestions: 25,
+          expectedCount: 1,
+          submittedCount: 0,
+          notSubmittedCount: 1,
+        },
+      ],
       summary: {
         expectedCount: 1,
         submittedCount: 0,
@@ -497,6 +508,7 @@ test('shows exempt students and their exempt subjects in the solved report', asy
         subject: 'All Subjects',
         statusFilter: 'all',
         search: '',
+        chapters: [expect.objectContaining({ chapterId: 'SQCH-G1-DT' })],
       }),
     );
   } finally {
