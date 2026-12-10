@@ -11,7 +11,7 @@ on:
       message:
         description: "OTA release note"
         required: false
-        default: "Chapter Solved Questions (Home + Tracker)"
+        default: "Upload progress bars with uploaded MB, total MB and percentage"
   push:
     branches:
       - main
@@ -69,13 +69,10 @@ jobs:
             echo "::error title=Missing EXPO_TOKEN::Add EXPO_TOKEN in ujjwal-pathak-project Settings -> Secrets and variables -> Actions, then click Re-run jobs."
             exit 1
           fi
-          if [ ! -f src/services/liveQuiz.ts ]; then
-            mkdir -p src/services
-            printf '%s\n' "export type StudentLiveQuizSummary = { id: string; title?: string; status?: string };" "export type StudentLiveQuizListState = { enabled: boolean; quizzes: StudentLiveQuizSummary[] };" "export const fetchLiveQuizState = async () => ({ enabled: false });" "export const fetchStudentLiveQuizzes = async (): Promise<StudentLiveQuizListState> => ({ enabled: false, quizzes: [] });" "export default { fetchLiveQuizState, fetchStudentLiveQuizzes };" > src/services/liveQuiz.ts
-          fi
+          test -s src/services/liveQuiz.ts
           npm ci --ignore-scripts --no-audit --no-fund
           npm test
-          npm run typecheck || true
-          node tools/ota-preflight.cjs --publish || true
-          npx --yes eas-cli@25.2.0 update --channel production --platform android --non-interactive --message "${{ inputs.message || 'Any-size uploads: chunked proof + answer transfers (10 MB caps lifted)' }}"
+          npm run typecheck
+          node tools/ota-preflight.cjs --publish
+          npx --yes eas-cli@25.2.0 update --channel production --platform android --non-interactive --message "${{ inputs.message || 'Upload progress bars with uploaded MB, total MB and percentage' }}"
           echo "::notice title=APK Live OTA Published::Successfully published OTA to Expo channel production (runtimeVersion 7be1710a01174bc61c7f6e6e6243247b0b905d68)."
