@@ -36,9 +36,9 @@ if [[ "$WHAT" == "frontend" || "$WHAT" == "both" ]]; then
   echo "== 0c. frontend build env"
   ( cd "$ROOT/frontend" && node scripts/check-build-env.js ) \
     || die "frontend build env invalid — refusing to deploy"
-  echo "== 0d. requested Inbox, Solved Questions, Live Quiz Studio, and test-authoring UI tests"
+  echo "== 0d. requested Inbox, Solved Questions PDF, Live Quiz Studio, and test-authoring UI tests"
   ( cd "$ROOT/frontend" && CI=true npm test -- --runInBand --runTestsByPath \
-      src/pages/NotesInbox.test.jsx src/pages/SolvedQuestions.test.jsx src/pages/LiveQuizStudio.test.jsx src/components/layout/Sidebar.test.jsx src/components/tests/TestAuthoring.test.jsx ) \
+      src/pages/NotesInbox.test.jsx src/pages/SolvedQuestions.test.jsx src/utils/solvedQuestionsPdf.test.js src/utils/solvedQuestionsPdf.integration.test.js src/pages/LiveQuizStudio.test.jsx src/components/layout/Sidebar.test.jsx src/components/tests/TestAuthoring.test.jsx ) \
     || die "requested frontend flow tests failed — refusing to deploy"
 fi
 
