@@ -2,17 +2,6 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { SOLVED_QUESTION_SUBJECTS, resolveMentorProofUrl } from '@/api/tracker';
 
-const SUBJECT_COLUMNS = [
-  ['Accounts', 'Acc'],
-  ['Law', 'Law'],
-  ['DT', 'DT'],
-  ['GST', 'GST'],
-  ['Costing', 'Cost'],
-  ['Audit', 'Audit'],
-  ['FM', 'FM'],
-  ['SM', 'SM'],
-];
-
 const GROUP_1_SUBJECTS = ['Accounts', 'Law', 'DT', 'GST'];
 const GROUP_2_SUBJECTS = ['Costing', 'Audit', 'FM', 'SM'];
 
@@ -24,17 +13,6 @@ function groupKey(value) {
   if (isGroupTwo) return 'group2';
   if (isGroupOne) return 'group1';
   return 'all';
-}
-
-function subjectColumnsForGroup(group, subjects) {
-  const key = groupKey(group);
-  if (key === 'group1') {
-    return SUBJECT_COLUMNS.filter(([subject]) => GROUP_1_SUBJECTS.includes(subject) && subjects.includes(subject));
-  }
-  if (key === 'group2') {
-    return SUBJECT_COLUMNS.filter(([subject]) => GROUP_2_SUBJECTS.includes(subject) && subjects.includes(subject));
-  }
-  return SUBJECT_COLUMNS.filter(([subject]) => subjects.includes(subject));
 }
 
 function chapterGroupsFor(chapter) {
@@ -90,13 +68,6 @@ const STATUS_FILTER_LABELS = {
   excused: 'Excused / Exempt',
 };
 
-const SUBJECT_CODE_STYLES = {
-  S: { fill: [220, 252, 231], text: [21, 128, 61] },
-  P: { fill: [255, 228, 230], text: [190, 18, 60] },
-  E: { fill: [237, 233, 254], text: [109, 40, 217] },
-  '-': { fill: [241, 245, 249], text: [148, 163, 184] },
-};
-
 function applicableSubjectsFor(row, subjects) {
   if (Array.isArray(row.applicableSubjects)) return row.applicableSubjects;
   const group = String(row.group || '').trim().toLowerCase();
@@ -108,14 +79,6 @@ function applicableSubjectsFor(row, subjects) {
     return GROUP_2_SUBJECTS.filter((subject) => subjects.includes(subject));
   }
   return subjects;
-}
-
-function subjectCode(row, subject, subjects) {
-  if (!applicableSubjectsFor(row, subjects).includes(subject)) return '-';
-  if ((row.exemptSubjects || []).includes(subject)) return 'E';
-  const count = Number(row.bySubject?.[subject] || 0);
-  if (count > 0 || submittedSubjectsFor(row, subjects).includes(subject)) return 'S';
-  return 'P';
 }
 
 function pendingSubjectsFor(row, subjects) {
@@ -143,17 +106,44 @@ function submittedSubjectsFor(row, subjects) {
 
 function submittedWorkFor(row, subjects) {
   const grouped = new Map();
+  const addEntry = (entry) => {
+    const subject = String(entry.subject || 'Other');
+    if (!grouped.has(subject)) grouped.set(subject, []);
+    grouped.get(subject).push(entry);
+  };
+
   (row.sheets || []).forEach((sheet) => {
     if (!sheet?.subject && !sheet?.sheetName && !sheet?.chapterName && !sheet?.notes) return;
-    const subject = String(sheet.subject || 'Other');
-    if (!grouped.has(subject)) grouped.set(subject, []);
-    grouped.get(subject).push({
+    addEntry({
+      subject: String(sheet.subject || 'Other'),
       title: sheet.sheetName
         || sheet.chapterName
         || sheet.notes
         || (sheet.subject === 'Daily Proof' ? 'Daily Sheet' : 'Practice sheet'),
       count: Number(sheet.count || 0),
       date: sheet.date || '',
+      chapterId: sheet.chapterId || '',
+    });
+  });
+
+  (row.chapterRecords || []).filter((record) => record?.submitted).forEach((record) => {
+    const alreadyListed = (row.sheets || []).some((sheet) => (
+      (record.chapterId && sheet.chapterId === record.chapterId)
+      || (
+        !record.chapterId
+        && sheet.subject === record.subject
+        && (sheet.sheetName || sheet.chapterName || '') === (record.chapterName || '')
+        && (sheet.date || '') === (record.submittedDate || '')
+        && Number(sheet.count || 0) === Number(record.questionsSolved || 0)
+      )
+    ));
+    if (alreadyListed) return;
+    addEntry({
+      subject: String(record.subject || 'Other'),
+      title: record.chapterName || 'Chapter / test',
+      count: Number(record.questionsSolved || 0),
+      date: record.submittedDate || '',
+      chapterId: record.chapterId || '',
     });
   });
 
@@ -196,17 +186,38 @@ function submittedWorkFor(row, subjects) {
   return lines;
 }
 
-function pendingDetailsFor(row, subjects, chapterName, subject) {
-  const pending = pendingSubjectsFor(row, subjects);
-  if (!pending.length) return 'None';
-  const lines = [`PENDING: ${pending.length} subject${pending.length === 1 ? '' : 's'}`];
-  pending.forEach((item) => {
-    const label = chapterName && (item === subject || pending.length === 1)
-      ? `${item} — ${chapterName}`
-      : item;
-    lines.push(`  - ${label}`);
-  });
-  return lines.join('\n');
+function pendingDetailsFor(row, subjects) {
+  const pendingChapters = (row.chapterRecords || []).filter(
+    (record) => record?.status === 'pending' || (!record?.submitted && !record?.exempt),
+  );
+  const pendingSubjects = pendingSubjectsFor(row, subjects);
+  const subjectsWithPendingChapters = new Set(pendingChapters.map((record) => record.subject));
+  const subjectOnly = pendingSubjects.filter((subject) => !subjectsWithPendingChapters.has(subject));
+  const lines = [];
+
+  if (pendingChapters.length) {
+    lines.push(`PENDING: ${pendingChapters.length} ${pendingChapters.length === 1 ? 'chapter/test' : 'chapters/tests'}`);
+    const bySubject = new Map();
+    pendingChapters.forEach((record) => {
+      const subject = String(record.subject || 'Other');
+      if (!bySubject.has(subject)) bySubject.set(subject, []);
+      bySubject.get(subject).push(record);
+    });
+    bySubject.forEach((records, subject) => {
+      lines.push(`${subject} | ${records.length} chapter/test${records.length === 1 ? '' : 's'}`);
+      records.forEach((record) => {
+        lines.push(`  - ${record.chapterName || 'Unnamed chapter / test'}`);
+      });
+    });
+  }
+
+  if (subjectOnly.length) {
+    if (lines.length) lines.push('');
+    lines.push(`PENDING SUBJECTS: ${subjectOnly.length}`);
+    subjectOnly.forEach((subject) => lines.push(`  - ${subject}`));
+  }
+
+  return lines.length ? lines.join('\n') : 'None';
 }
 
 function exemptionDetailsFor(row) {
@@ -226,10 +237,6 @@ function exemptionLabel(row) {
 
 function proofUrlFor(sheet) {
   return resolveMentorProofUrl(sheet?.mentorProofUrl || sheet?.proofUrl);
-}
-
-function sheetCountFor(row) {
-  return (row.sheets || []).filter((sheet) => Boolean(proofUrlFor(sheet))).length;
 }
 
 function sheetDetailsFor(rows) {
@@ -321,7 +328,7 @@ function drawFirstPageHeader(doc, options, summary) {
   doc.setFontSize(15);
   doc.text('Ujjwal Pathak Mentorship', margin, 11);
   doc.setFontSize(11);
-  doc.text('Solved Questions - Subject-wise Submission Report', margin, 18);
+  doc.text('Solved Questions - Student-wise Submission Report', margin, 18);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(6.6);
   const filterLine = [
@@ -362,7 +369,7 @@ function drawFirstPageHeader(doc, options, summary) {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7);
   doc.setTextColor(71, 85, 105);
-  doc.text('Legend:  S = Submitted    P = Pending / Not Submitted    E = Exempt    - = Not applicable', margin, 64);
+  doc.text('Student-wise report: exact submitted chapters/sheets, dates, question counts, pending work and exemptions are listed for every student.', margin, 64);
   doc.setTextColor(100, 116, 139);
   doc.text(`Chapter submitted = submitted student-chapter records / expected records. Fully exempt students: ${summary.exempt}.`, margin, 68);
 }
@@ -394,7 +401,6 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
     chapters = [],
   } = options;
   const sortedRows = sortRows(rows || []);
-  const subjectColumns = subjectColumnsForGroup(group, subjects);
   const chapterSummary = chapterSummaryFor(chapters, group);
   const sheetDetails = sheetDetailsFor(sortedRows);
   const summary = {
@@ -422,7 +428,7 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
 
   const doc = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
   doc.setProperties({
-    title: 'Solved Questions - Subject-wise Submission Report',
+    title: 'Solved Questions - Student-wise Submission Report',
     subject: `${displayDate(fromDate)} to ${displayDate(toDate)}`,
     author: 'Ujjwal Pathak Mentorship',
     creator: 'Ujjwal Pathak Mentor Dashboard',
@@ -434,69 +440,34 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(10);
     doc.text('No students match the selected filters.', 12, 84);
-  } else {
-    const submittedColumn = 5 + subjectColumns.length;
-    const pendingColumn = submittedColumn + 1;
-    const exemptColumn = submittedColumn + 2;
-    const questionsColumn = submittedColumn + 3;
-    const sheetsColumn = submittedColumn + 4;
-    const subjectWidth = subjectColumns.length > 4 ? 7 : 10;
-    const submittedWidth = subjectColumns.length > 4 ? 34 : 40;
-    const pendingWidth = subjectColumns.length > 4 ? 34 : 40;
-    const exemptWidth = subjectColumns.length > 4 ? 24 : 26;
-    const questionsWidth = subjectColumns.length > 4 ? 11 : 12;
-    const sheetsWidth = subjectColumns.length > 4 ? 9 : 10;
-    const columnStyles = {
-      0: { cellWidth: 6, halign: 'center', textColor: [100, 116, 139] },
-      1: { cellWidth: 34, halign: 'left', fontStyle: 'bold' },
-      2: { cellWidth: 17, halign: 'left' },
-      3: { cellWidth: 26, halign: 'left', fontSize: 5.9 },
-      4: { cellWidth: 26, halign: 'left', fontStyle: 'bold', fontSize: 5.9 },
-    };
-    subjectColumns.forEach((_, index) => {
-      columnStyles[5 + index] = { cellWidth: subjectWidth, halign: 'center' };
-    });
-    columnStyles[submittedColumn] = { cellWidth: submittedWidth, halign: 'left', fontSize: 5.9 };
-    columnStyles[pendingColumn] = { cellWidth: pendingWidth, halign: 'left', fontSize: 5.9 };
-    columnStyles[exemptColumn] = { cellWidth: exemptWidth, halign: 'left', fontSize: 5.9 };
-    columnStyles[questionsColumn] = { cellWidth: questionsWidth, halign: 'center', fontStyle: 'bold' };
-    columnStyles[sheetsColumn] = { cellWidth: sheetsWidth, halign: 'center' };
+  }
 
+  if (sortedRows.length) {
     autoTable(doc, {
       startY: 74,
       margin: { top: 16, right: 10, bottom: 14, left: 10 },
       head: [[
         '#',
-        'Student',
-        'Student ID',
-        'Batch / Group',
+        'Student / ID / cohort',
         'Status / exemption',
-        ...subjectColumns.map(([, label]) => label),
-        'Submitted subjects',
-        'Pending subjects',
+        'Submitted work (subject - sheet/chapter - Qs)',
+        'Pending / not submitted',
         'Exempt subjects',
-        'Qs',
-        'Sheets',
       ]],
       body: sortedRows.map((row, index) => [
         index + 1,
-        row.studentName || '-',
-        row.studentId || '-',
-        `${row.batch || '-'}\n${row.group || '-'}`,
+        `${row.studentName || '-'}\n${row.studentId || '-'}\n${row.batch || '-'} · ${row.group || '-'}`,
         `${statusLabel(row)}\n${exemptionLabel(row)}`,
-        ...subjectColumns.map(([key]) => subjectCode(row, key, subjects)),
-        submittedSubjectsFor(row, subjects).join(', ') || '-',
-        pendingSubjectsFor(row, subjects).join(', ') || '-',
-        (row.exemptSubjects || []).join(', ') || '-',
-        row.totalSolved ?? 0,
-        sheetCountFor(row),
+        submittedWorkFor(row, subjects).join('\n') || 'No submission in selected period',
+        pendingDetailsFor(row, subjects),
+        exemptionDetailsFor(row),
       ]),
       theme: 'grid',
       styles: {
         font: 'helvetica',
-        fontSize: 6.4,
-        cellPadding: 1.05,
-        valign: 'middle',
+        fontSize: 6.8,
+        cellPadding: 1.2,
+        valign: 'top',
         overflow: 'linebreak',
         lineColor: [226, 232, 240],
         lineWidth: 0.15,
@@ -505,13 +476,20 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
         fillColor: [30, 64, 175],
         textColor: 255,
         fontStyle: 'bold',
-        fontSize: 6.3,
+        fontSize: 7,
         halign: 'center',
         valign: 'middle',
-        cellPadding: 1.3,
+        cellPadding: 1.4,
       },
       alternateRowStyles: { fillColor: [248, 250, 252] },
-      columnStyles,
+      columnStyles: {
+        0: { cellWidth: 7, halign: 'center', textColor: [100, 116, 139] },
+        1: { cellWidth: 42, halign: 'left', fontStyle: 'bold' },
+        2: { cellWidth: 28, halign: 'left', fontStyle: 'bold' },
+        3: { cellWidth: 120, halign: 'left' },
+        4: { cellWidth: 50, halign: 'left' },
+        5: { cellWidth: 30, halign: 'left' },
+      },
       rowPageBreak: 'avoid',
       willDrawPage: (hook) => {
         if (hook.pageNumber > 1) drawCompactPageHeader(doc, headerOptions);
@@ -519,31 +497,21 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
       didParseCell: (hook) => {
         if (hook.section !== 'body') return;
         const column = hook.column.index;
-        if (column === 4) {
+        if (column === 2) {
           const style = STATUS_STYLES[String(hook.cell.raw).split('\n')[0]];
           if (style) {
             hook.cell.styles.fillColor = style.fill;
             hook.cell.styles.textColor = style.text;
           }
-          return;
         }
-        if (column >= 5 && column < submittedColumn) {
-          const style = SUBJECT_CODE_STYLES[hook.cell.raw] || SUBJECT_CODE_STYLES['-'];
-          hook.cell.styles.fillColor = style.fill;
-          hook.cell.styles.textColor = style.text;
-          hook.cell.styles.fontStyle = 'bold';
-          hook.cell.styles.halign = 'center';
-          return;
-        }
-        if (column === submittedColumn && hook.cell.raw !== '-') {
-          hook.cell.styles.fillColor = [240, 253, 244];
+        if (column === 3 && hook.cell.raw !== 'No submission in selected period') {
           hook.cell.styles.textColor = [21, 128, 61];
         }
-        if (column === pendingColumn && hook.cell.raw !== '-') {
+        if (column === 4 && hook.cell.raw !== 'None') {
           hook.cell.styles.fillColor = [255, 241, 242];
           hook.cell.styles.textColor = [190, 18, 60];
         }
-        if (column === exemptColumn && hook.cell.raw !== '-') {
+        if (column === 5 && hook.cell.raw !== 'None') {
           hook.cell.styles.fillColor = [245, 243, 255];
           hook.cell.styles.textColor = [109, 40, 217];
         }
@@ -636,93 +604,6 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
         if (hook.column.index === 7) {
           const rate = Number(String(hook.cell.raw).replace('%', ''));
           hook.cell.styles.textColor = rate >= 80 ? [21, 128, 61] : rate >= 50 ? [146, 64, 14] : [190, 18, 60];
-        }
-      },
-    });
-  }
-
-  if (sortedRows.length) {
-    doc.addPage();
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(11);
-    doc.setTextColor(15, 23, 42);
-    doc.text('Student-wise Submission Details', 10, 18);
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(7);
-    doc.setTextColor(100, 116, 139);
-    doc.text('Each subject is grouped separately. Exact sheets/chapters, dates and questions appear under Submitted; pending subjects are listed below.', 10, 23);
-
-    autoTable(doc, {
-      startY: 27,
-      margin: { top: 16, right: 10, bottom: 14, left: 10 },
-      head: [[
-        '#',
-        'Student / ID',
-        'Status / exemption',
-        'Submitted work (subject - sheet/chapter - Qs)',
-        'Pending / not submitted',
-        'Exempt subjects',
-      ]],
-      body: sortedRows.map((row, index) => [
-        index + 1,
-        `${row.studentName || '-'}\n${row.studentId || '-'}`,
-        `${statusLabel(row)}\n${exemptionLabel(row)}`,
-        submittedWorkFor(row, subjects).join('\n') || 'No submission in selected period',
-        pendingDetailsFor(row, subjects, chapterName, subject),
-        exemptionDetailsFor(row),
-      ]),
-      theme: 'grid',
-      styles: {
-        font: 'helvetica',
-        fontSize: 6.8,
-        cellPadding: 1.2,
-        valign: 'top',
-        overflow: 'linebreak',
-        lineColor: [226, 232, 240],
-        lineWidth: 0.15,
-      },
-      headStyles: {
-        fillColor: [30, 64, 175],
-        textColor: 255,
-        fontStyle: 'bold',
-        fontSize: 7,
-        halign: 'center',
-        valign: 'middle',
-        cellPadding: 1.4,
-      },
-      alternateRowStyles: { fillColor: [248, 250, 252] },
-      columnStyles: {
-        0: { cellWidth: 7, halign: 'center', textColor: [100, 116, 139] },
-        1: { cellWidth: 42, halign: 'left', fontStyle: 'bold' },
-        2: { cellWidth: 28, halign: 'left', fontStyle: 'bold' },
-        3: { cellWidth: 120, halign: 'left' },
-        4: { cellWidth: 50, halign: 'left' },
-        5: { cellWidth: 30, halign: 'left' },
-      },
-      rowPageBreak: 'avoid',
-      willDrawPage: (hook) => {
-        if (hook.pageNumber > 1) drawCompactPageHeader(doc, headerOptions);
-      },
-      didParseCell: (hook) => {
-        if (hook.section !== 'body') return;
-        const column = hook.column.index;
-        if (column === 2) {
-          const style = STATUS_STYLES[String(hook.cell.raw).split('\n')[0]];
-          if (style) {
-            hook.cell.styles.fillColor = style.fill;
-            hook.cell.styles.textColor = style.text;
-          }
-        }
-        if (column === 3 && hook.cell.raw !== 'No submission in selected period') {
-          hook.cell.styles.textColor = [21, 128, 61];
-        }
-        if (column === 4 && hook.cell.raw !== 'None') {
-          hook.cell.styles.fillColor = [255, 241, 242];
-          hook.cell.styles.textColor = [190, 18, 60];
-        }
-        if (column === 5 && hook.cell.raw !== 'None') {
-          hook.cell.styles.fillColor = [245, 243, 255];
-          hook.cell.styles.textColor = [109, 40, 217];
         }
       },
     });

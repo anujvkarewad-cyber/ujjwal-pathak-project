@@ -40,9 +40,19 @@ test('real jsPDF/autoTable generates a paginated PDF with student, chapter, subm
       sheets: isPending ? [] : [{
         date: '2026-12-10',
         subject: submittedSubject,
+        chapterId: `SQCH-${index + 1}`,
         count: 12,
         sheetName: `Practice Sheet ${index + 1}`,
         proofUrl: '/api/proof-file?fileId=proofFile123',
+      }],
+      chapterRecords: [{
+        chapterId: `SQCH-${index + 1}`,
+        subject: submittedSubject,
+        chapterName: `Chapter ${index + 1}`,
+        status: isPending ? 'pending' : 'submitted',
+        submitted: !isPending,
+        questionsSolved: isPending ? 0 : 12,
+        submittedDate: isPending ? '' : '2026-12-10',
       }],
     };
   });

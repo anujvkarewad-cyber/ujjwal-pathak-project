@@ -2850,6 +2850,50 @@ def _enrich_mentor_chapter_doc(ch: dict) -> dict:
     }
 
 
+def _chapter_records_for_student(
+    chapters: list[dict],
+    submissions: list[dict],
+    account_batch: str,
+    account_group: Any,
+    exempt_subjects: set[str],
+    selected_chapter_doc: Optional[dict] = None,
+    canonical_subject: str = "",
+) -> list[dict]:
+    """Build the student-wise chapter/test status used by the mentor PDF report."""
+    records: list[dict] = []
+    for chapter in chapters:
+        if selected_chapter_doc and chapter.get("chapterId") != selected_chapter_doc.get("chapterId"):
+            continue
+        subject = _canonical_solved_subject(chapter.get("subject"))
+        if canonical_subject and subject != canonical_subject:
+            continue
+        if not _chapter_applies_to_student(chapter, account_batch, account_group):
+            continue
+        enriched = _enrich_mentor_chapter_doc(chapter)
+        requires_proof = bool(enriched.get("hasAnswerKey") and enriched.get("requireProofForAnswer", True))
+        matched = _match_chapter_submission(chapter, submissions)
+        submitted = matched is not None and (not requires_proof or bool(matched.get("proofUrl")))
+        exempt = subject in exempt_subjects
+        status = "exempt" if exempt else "submitted" if submitted else "pending"
+        proof_url = str((matched or {}).get("proofUrl") or "")
+        records.append({
+            "chapterId": str(chapter.get("chapterId") or ""),
+            "subject": subject,
+            "chapterName": str(chapter.get("chapterName") or ""),
+            "targetQuestions": int(chapter.get("targetQuestions") or 0),
+            "dueDate": chapter.get("dueDate") or "",
+            "status": status,
+            "submitted": submitted,
+            "exempt": exempt,
+            "questionsSolved": int((matched or {}).get("count") or 0) if submitted else 0,
+            "submittedDate": str((matched or {}).get("date") or "") if submitted else "",
+            "proofUrl": proof_url if submitted else "",
+            "mentorProofUrl": _resolve_mentor_proof_url(proof_url) if submitted and proof_url else "",
+            "notes": str((matched or {}).get("notes") or "") if submitted else "",
+        })
+    return records
+
+
 async def _store_solved_chapter_attachment(
     db,
     chapter_id: str,
@@ -3948,9 +3992,7 @@ async def solved_questions_report(
         submitted_subjects = [
             subj for subj in required_subjects if subj in subjects_logged_set
         ]
-        exempt_subjects = [
-            subj for subj in SOLVED_QUESTION_SUBJECTS if subj in student_exempt_subjects
-        ]
+        exempt_subjects = applicable_exempt_subjects
         if applicable_subjects and not required_subjects:
             exemption_status = "Fully exempt"
         elif applicable_exempt_subjects:
@@ -3959,6 +4001,16 @@ async def solved_questions_report(
             exemption_status = "Not exempt"
         if exemption_status == "Fully exempt" and status != "submitted":
             status = "exempt"
+
+        student_chapter_records = _chapter_records_for_student(
+            all_chapters,
+            all_subs_by_student.get(sid, []),
+            account_batch,
+            account_group,
+            student_exempt_subjects,
+            selected_chapter_doc,
+            canonical_subject,
+        )
 
         if not not_expected:
             for subj in SOLVED_QUESTION_SUBJECTS:
@@ -4009,6 +4061,7 @@ async def solved_questions_report(
             "exemptSubjects": exempt_subjects,
             "exemptionStatus": exemption_status,
             "sheets": sheets,
+            "chapterRecords": student_chapter_records,
             "chapterSubmission": chapter_match,
             "latestProofUrl": latest_proof,
             "latestMentorProofUrl": _resolve_mentor_proof_url(latest_proof) if latest_proof else "",
