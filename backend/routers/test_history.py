@@ -522,7 +522,6 @@ async def build_test_groups(db) -> list[dict]:
             "kind": meta.get("kind") or (g["entries"][0].get("kind") if g["entries"] else ""),
             "subject": meta.get("subject") or (g["entries"][0].get("subject") if g["entries"] else ""),
             "testDate": meta.get("test_date") or "",
-            "questionCount": meta.get("question_count"),
             "batch": meta.get("batch") or "",
             "audienceGroup": meta.get("group") or "",
             "audienceBucket": want_bucket,
