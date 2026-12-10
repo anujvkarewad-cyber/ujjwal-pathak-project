@@ -755,6 +755,230 @@ async def mentor_student_profile(student_id: str, _mentor=Depends(require_mentor
     }
 
 
+async def _student_tracker_history_page(
+    db,
+    student_id: str,
+    account: dict,
+    before: Optional[date],
+    limit: int,
+) -> dict:
+    """One student's date-wise tracker evidence, newest first.
+
+    Mongo app logs and legacy Form responses are merged through the same
+    ``_tracker_day_entry`` helper as the live tracker, so hours, proof and
+    same-day solved counts cannot drift between the two mentor screens.
+    """
+    today = datetime.now(IST).date()
+    to_day = before - timedelta(days=1) if before else today
+    cfg = await _tracker_start_config(db, create_if_missing=False)
+    effective_start, _start_source = _effective_tracker_start(account, cfg)
+    floor = TRACKER_HISTORY_FLOOR
+    if effective_start and effective_start > floor:
+        floor = effective_start
+    if to_day < floor:
+        return {
+            "items": [],
+            "nextBefore": None,
+            "hasMore": False,
+            "summary": {"submitted": 0, "missed": 0, "leave": 0, "absent": 0, "notExpected": 0},
+            "sources": {"formReadOk": True, "formRows": 0, "mongoRows": 0, "solvedRows": 0},
+            "generatedAt": _now(),
+        }
+    from_day = max(floor, to_day - timedelta(days=limit - 1))
+
+    dash = await db[DASHBOARD_STUDENTS].find_one({"studentId": student_id}, {"studyLog": 1}) or {}
+    mongo_rows: list[dict] = []
+    for row in dash.get("studyLog") or []:
+        if not isinstance(row, dict):
+            continue
+        day = _parse_tracker_day(row.get("date") or "")
+        if not day or not (from_day <= day <= to_day):
+            continue
+        try:
+            hours = max(0.0, float(row.get("hours") or 0))
+        except (TypeError, ValueError):
+            hours = 0.0
+        solved_questions = _normalize_solved_questions(row.get("solvedQuestions"))
+        mongo_rows.append({
+            "studentId": student_id,
+            "date": day,
+            "hours": hours,
+            "subjects": str(row.get("topic") or row.get("subjects") or "").strip(),
+            "tomorrowTarget": str(row.get("tomorrowTarget") or "").strip(),
+            "reason": str(row.get("reason") or "").strip(),
+            "mentorSupport": str(row.get("mentorSupport") or "").strip(),
+            "proofUrl": str(row.get("proof") or "").strip(),
+            "submissionTime": str(row.get("submittedAt") or "").strip(),
+            "submittedAt": str(row.get("submittedAt") or "").strip(),
+            "solvedQuestions": solved_questions,
+            "totalSolved": sum(int(value.get("count") or 0) for value in solved_questions.values()),
+            "source": "mongo",
+        })
+
+    form_rows: list[dict] = []
+    form_read_ok = True
+    try:
+        all_form_rows = await asyncio.to_thread(_fetch_tracker_submissions_sync)
+        form_rows = [
+            row for row in all_form_rows
+            if normalize_student_id(row.get("studentId") or "") == student_id
+            and isinstance(row.get("date"), date)
+            and from_day <= row["date"] <= to_day
+        ]
+    except Exception:
+        # App/Mongo evidence remains useful during a temporary public-Sheet
+        # outage; the response reports the degraded source instead of lying.
+        form_read_ok = False
+
+    solved_rows: list[dict] = []
+    async for doc in db[STUDENT_SOLVED_SHEETS].find(
+        {"studentId": student_id, "date": {"$gte": from_day.isoformat(), "$lte": to_day.isoformat()}},
+        {"_id": 0, "studentId": 1, "date": 1, "subjects": 1, "updatedAt": 1, "submittedAt": 1},
+    ):
+        day = _parse_tracker_day(doc.get("date") or "")
+        if not day:
+            continue
+        solved_rows.append({
+            "studentId": student_id,
+            "date": day,
+            "solvedQuestions": doc.get("subjects") or {},
+            "submittedAt": str(doc.get("updatedAt") or doc.get("submittedAt") or "").strip(),
+            "source": "solved_sheets",
+        })
+
+    attendance = await attendance_lib.attendance_index(db, from_day, to_day, [student_id])
+    form_by_day: dict[date, list[dict]] = {}
+    mongo_by_day: dict[date, list[dict]] = {}
+    solved_by_day: dict[date, list[dict]] = {}
+    for row in form_rows:
+        form_by_day.setdefault(row["date"], []).append(row)
+    for row in mongo_rows:
+        mongo_by_day.setdefault(row["date"], []).append(row)
+    for row in solved_rows:
+        solved_by_day.setdefault(row["date"], []).append(row)
+
+    items: list[dict] = []
+    summary = {"submitted": 0, "missed": 0, "leave": 0, "absent": 0, "notExpected": 0}
+    for offset in range((to_day - from_day).days + 1):
+        day = to_day - timedelta(days=offset)
+        entry = _tracker_day_entry(
+            form_by_day.get(day, []),
+            mongo_by_day.get(day, []),
+            day,
+            attendance.get((student_id, day)),
+            solved_by_day.get(day, []),
+        )
+        not_expected = bool(effective_start and day < effective_start)
+        if not_expected and not entry.get("submitted"):
+            entry["status"] = "not_expected"
+            entry["excused"] = False
+        status = entry.get("status")
+        summary_key = "submitted" if status == "present" else status
+        if summary_key in summary:
+            summary[summary_key] += 1
+        items.append({
+            "notExpected": not_expected,
+            "effectiveStart": effective_start.isoformat() if effective_start else None,
+            **entry,
+        })
+
+    has_more = from_day > floor
+    return {
+        "items": items,
+        "nextBefore": (from_day - timedelta(days=1)).isoformat() if has_more else None,
+        "hasMore": has_more,
+        "summary": summary,
+        "sources": {
+            "formReadOk": form_read_ok,
+            "formRows": len(form_rows),
+            "mongoRows": len(mongo_rows),
+            "solvedRows": len(solved_rows),
+        },
+        "generatedAt": _now(),
+    }
+
+
+@router.get("/students/{student_id}/activity")
+async def mentor_student_activity(student_id: str, _mentor=Depends(require_mentor)):
+    """Mentor-only tests and solved-chapter summary for one student profile."""
+    sid = normalize_student_id(student_id)
+    if not sid:
+        raise HTTPException(status_code=400, detail="A valid student ID is required.")
+    db = get_db()
+    account = await db[STUDENT_ACCOUNTS].find_one({"studentId": sid})
+    if not account:
+        raise HTTPException(status_code=404, detail="Student not found.")
+
+    solved = await _student_solved_sheets_summary(db, sid)
+    from routers import test_history as test_history_lib
+
+    tests = await test_history_lib.student_test_summary(db, sid)
+    assigned_chapters = [
+        {
+            "chapterId": chapter.get("chapterId") or "",
+            "subject": chapter.get("subject") or "",
+            "chapterName": chapter.get("chapterName") or "",
+            "batch": chapter.get("batch") or "All Batches",
+            "group": chapter.get("group") or "All Groups",
+            "targetQuestions": int(chapter.get("targetQuestions") or 0),
+            "dueDate": chapter.get("dueDate") or "",
+            "submitted": bool(chapter.get("submitted")),
+            "questionsSolved": int(chapter.get("questionsSolved") or 0),
+            "submittedDate": chapter.get("submittedDate") or "",
+            "proofUrl": chapter.get("proofUrl") or "",
+            "mentorProofUrl": _resolve_mentor_proof_url(chapter.get("proofUrl") or ""),
+            "notes": chapter.get("notes") or "",
+            "requireProofForAnswer": bool(chapter.get("requireProofForAnswer")),
+        }
+        for chapter in solved.get("assignedChapters") or []
+    ]
+    return {
+        "ok": True,
+        "studentId": sid,
+        "tests": tests,
+        "solved": {
+            "assignedChapters": assigned_chapters,
+            "chaptersCompleted": int(solved.get("chaptersCompleted") or 0),
+            "chaptersPending": int(solved.get("chaptersPending") or 0),
+            "bySubject": solved.get("bySubject") or {},
+            "sheetsBySubject": solved.get("sheetsBySubject") or {},
+            "totalQuestions": int(solved.get("totalQuestions") or 0),
+            "totalSheets": int(solved.get("totalSheets") or 0),
+            "daysSubmitted": int(solved.get("daysSubmitted") or 0),
+            "streak": int(solved.get("streak") or 0),
+            "todaySubmitted": bool(solved.get("todaySubmitted")),
+            "todaySubjects": solved.get("todaySubjects") or [],
+        },
+        "generatedAt": _now(),
+    }
+
+
+@router.get("/students/{student_id}/history/{kind}")
+async def mentor_student_history(
+    student_id: str,
+    kind: Literal["tracker", "solved"],
+    before: Optional[str] = Query(default=None),
+    limit: int = Query(default=30, ge=1, le=90),
+    _mentor=Depends(require_mentor),
+):
+    """Paginated tracker or solved history for one student (mentor only)."""
+    sid = normalize_student_id(student_id)
+    if not sid:
+        raise HTTPException(status_code=400, detail="A valid student ID is required.")
+    before_day = _parse_tracker_day(before) if str(before or "").strip() else None
+    if str(before or "").strip() and not before_day:
+        raise HTTPException(status_code=400, detail="before must be a valid date (YYYY-MM-DD).")
+    db = get_db()
+    account = await db[STUDENT_ACCOUNTS].find_one({"studentId": sid})
+    if not account:
+        raise HTTPException(status_code=404, detail="Student not found.")
+    if kind == "tracker":
+        page = await _student_tracker_history_page(db, sid, account, before_day, limit)
+    else:
+        page = await _student_solved_history_page(db, sid, before_day, limit)
+    return {"ok": True, "studentId": sid, "kind": kind, "limit": limit, **page}
+
+
 class MentorNoteBody(BaseModel):
     model_config = ConfigDict(extra="ignore")
     note: str = ""
@@ -3200,6 +3424,91 @@ async def _fetch_solved_sheets_by_student_day(
     return by_student_day, row_count
 
 
+def _solved_history_entry(
+    doc: dict,
+    chapter_submissions: Optional[list[dict]] = None,
+) -> Optional[dict]:
+    """Normalize one Solved Sheets document for both student and mentor history views."""
+    d_str = str(doc.get("date") or "")[:10]
+    sq = _normalize_solved_questions(doc.get("subjects"))
+    doc_chap_subs = (
+        chapter_submissions
+        if chapter_submissions is not None
+        else _extract_doc_chapter_submissions(doc)
+    )
+    if not d_str or (not sq and not doc_chap_subs):
+        return None
+
+    sub_at = str(doc.get("updatedAt") or doc.get("submittedAt") or "").strip()
+    items: list[dict] = []
+    if doc_chap_subs:
+        for csub in doc_chap_subs:
+            p_url = str(csub.get("proofUrl") or "").strip()
+            items.append({
+                "subject": csub["subject"],
+                "chapterId": str(csub.get("chapterId") or ""),
+                "count": int(csub.get("count") or 0),
+                "sheetName": str(csub.get("chapterName") or csub.get("sheetName") or "").strip(),
+                "proofUrl": p_url,
+                "mentorProofUrl": _resolve_mentor_proof_url(p_url) if p_url else "",
+                "notes": str(csub.get("notes") or ""),
+            })
+    else:
+        for subj in SOLVED_QUESTION_SUBJECTS:
+            detail = sq.get(subj)
+            if not detail:
+                continue
+            p_url = str(detail.get("proofUrl") or "").strip()
+            items.append({
+                "subject": subj,
+                "chapterId": str(detail.get("chapterId") or ""),
+                "count": int(detail.get("count") or 0),
+                "sheetName": str(detail.get("sheetName") or "").strip(),
+                "proofUrl": p_url,
+                "mentorProofUrl": _resolve_mentor_proof_url(p_url) if p_url else "",
+                "notes": str(detail.get("notes") or ""),
+            })
+
+    return {
+        "date": d_str,
+        "totalSolved": sum(int(item["count"]) for item in items),
+        "subjects": sq,
+        "items": items,
+        "submittedAt": sub_at,
+    }
+
+
+async def _student_solved_history_page(
+    db,
+    student_id: str,
+    before: Optional[date],
+    limit: int,
+) -> dict:
+    """Newest-first Solved Sheets history with an exclusive date cursor."""
+    query: dict[str, Any] = {"studentId": student_id}
+    if before:
+        query["date"] = {"$lt": before.isoformat()}
+    docs = (
+        await db[STUDENT_SOLVED_SHEETS]
+        .find(query, {"_id": 0})
+        .sort("date", -1)
+        .limit(limit + 1)
+        .to_list(length=limit + 1)
+    )
+    has_more = len(docs) > limit
+    entries: list[dict] = []
+    for doc in docs[:limit]:
+        entry = _solved_history_entry(doc)
+        if entry:
+            entries.append(entry)
+    next_before = None
+    if has_more and entries:
+        oldest = _parse_tracker_day(entries[-1].get("date"))
+        if oldest:
+            next_before = (oldest - timedelta(days=1)).isoformat()
+    return {"items": entries, "nextBefore": next_before, "hasMore": has_more}
+
+
 async def _student_solved_sheets_summary(db, student_id: str) -> dict:
     """Return a student's own Solved Sheets history, subject totals & mentor-assigned chapters."""
     today_iso = datetime.now(IST).date().isoformat()
@@ -3219,67 +3528,26 @@ async def _student_solved_sheets_summary(db, student_id: str) -> dict:
     total_sheets = 0
 
     for doc in docs:
-        d_str = str(doc.get("date") or "")[:10]
-        day_obj = _parse_tracker_day(d_str)
-        sq = _normalize_solved_questions(doc.get("subjects"))
         doc_chap_subs = _extract_doc_chapter_submissions(doc)
-        all_chapter_subs.extend(doc_chap_subs)
-        if not d_str or (not sq and not doc_chap_subs):
+        entry = _solved_history_entry(doc, doc_chap_subs)
+        if not entry:
             continue
+        all_chapter_subs.extend(doc_chap_subs)
+        d_str = entry["date"]
+        day_obj = _parse_tracker_day(d_str)
         if day_obj:
             dated.add(day_obj)
-        day_total = 0
-        subj_items: list[dict] = []
-        if doc_chap_subs:
-            for csub in doc_chap_subs:
-                subj = csub["subject"]
-                cnt = int(csub.get("count") or 0)
-                s_name = str(csub.get("chapterName") or "").strip()
-                p_url = str(csub.get("proofUrl") or "").strip()
-                by_subject[subj] = by_subject.get(subj, 0) + cnt
-                day_total += cnt
-                if p_url:
-                    sheets_by_subject[subj] = sheets_by_subject.get(subj, 0) + 1
-                    total_sheets += 1
-                if d_str == today_iso and subj not in today_subjects:
-                    today_subjects.append(subj)
-                subj_items.append({
-                    "subject": subj,
-                    "chapterId": str(csub.get("chapterId") or ""),
-                    "count": cnt,
-                    "sheetName": s_name,
-                    "proofUrl": p_url,
-                    "notes": str(csub.get("notes") or ""),
-                })
-        else:
-            for subj in SOLVED_QUESTION_SUBJECTS:
-                detail = sq.get(subj)
-                if not detail:
-                    continue
-                cnt = int(detail.get("count") or 0)
-                s_name = str(detail.get("sheetName") or "").strip()
-                p_url = str(detail.get("proofUrl") or "").strip()
-                by_subject[subj] = by_subject.get(subj, 0) + cnt
-                day_total += cnt
-                if p_url:
-                    sheets_by_subject[subj] = sheets_by_subject.get(subj, 0) + 1
-                    total_sheets += 1
-                if d_str == today_iso and subj not in today_subjects:
-                    today_subjects.append(subj)
-                subj_items.append({
-                    "subject": subj,
-                    "chapterId": str(detail.get("chapterId") or ""),
-                    "count": cnt,
-                    "sheetName": s_name,
-                    "proofUrl": p_url,
-                })
-        entries.append({
-            "date": d_str,
-            "totalSolved": day_total,
-            "subjects": sq,
-            "items": subj_items,
-            "submittedAt": str(doc.get("updatedAt") or doc.get("submittedAt") or ""),
-        })
+        for item in entry["items"]:
+            subj = item["subject"]
+            cnt = int(item.get("count") or 0)
+            p_url = str(item.get("proofUrl") or "").strip()
+            by_subject[subj] = by_subject.get(subj, 0) + cnt
+            if p_url:
+                sheets_by_subject[subj] = sheets_by_subject.get(subj, 0) + 1
+                total_sheets += 1
+            if d_str == today_iso and subj not in today_subjects:
+                today_subjects.append(subj)
+        entries.append(entry)
 
     account = await db[STUDENT_ACCOUNTS].find_one(
         {"studentId": student_id},
@@ -3433,6 +3701,13 @@ async def solved_questions_report(
         },
     ).to_list(length=5000)
     accounts, roster_source = await _tracker_roster(accounts)
+    exemptions_by_student: dict[str, set[str]] = {}
+    for exemption_doc in await exemptions_lib.all_exemptions(db):
+        exemption_sid = normalize_student_id(exemption_doc.get("studentId") or "")
+        if exemption_sid:
+            exemptions_by_student[exemption_sid] = set(
+                exemptions_lib.normalize_subjects(exemption_doc.get("subjects"))
+            )
     solved_by_student_day, solved_row_count = await _fetch_solved_sheets_by_student_day(db, from_day, to_day)
 
     all_subs_by_student: dict[str, list[dict]] = {}
@@ -3484,6 +3759,8 @@ async def solved_questions_report(
             if not _matches_group_filter(acc_group, group):
                 continue
             if not _chapter_applies_to_student(ch, acc_batch, acc_group):
+                continue
+            if _canonical_solved_subject(ch.get("subject")) in exemptions_by_student.get(sid, set()):
                 continue
             ch_expected += 1
             matched = _match_chapter_submission(ch, all_subs_by_student.get(sid, []))
@@ -3645,6 +3922,44 @@ async def solved_questions_report(
             else:
                 status = "not_submitted"
 
+        student_exempt_subjects = exemptions_by_student.get(sid, set())
+        if canonical_subject:
+            applicable_subjects = (
+                [canonical_subject]
+                if _subject_applicable_to_group(canonical_subject, account_group)
+                or canonical_subject in subjects_logged_set
+                else []
+            )
+        else:
+            applicable_subjects = [
+                subj
+                for subj in SOLVED_QUESTION_SUBJECTS
+                if _subject_applicable_to_group(subj, account_group)
+            ]
+        applicable_exempt_subjects = [
+            subj for subj in applicable_subjects if subj in student_exempt_subjects
+        ]
+        required_subjects = [
+            subj for subj in applicable_subjects if subj not in student_exempt_subjects
+        ]
+        pending_subjects = [
+            subj for subj in required_subjects if subj not in subjects_logged_set
+        ]
+        submitted_subjects = [
+            subj for subj in required_subjects if subj in subjects_logged_set
+        ]
+        exempt_subjects = [
+            subj for subj in SOLVED_QUESTION_SUBJECTS if subj in student_exempt_subjects
+        ]
+        if applicable_subjects and not required_subjects:
+            exemption_status = "Fully exempt"
+        elif applicable_exempt_subjects:
+            exemption_status = "Partially exempt"
+        else:
+            exemption_status = "Not exempt"
+        if exemption_status == "Fully exempt" and status != "submitted":
+            status = "exempt"
+
         if not not_expected:
             for subj in SOLVED_QUESTION_SUBJECTS:
                 q_count = by_subject.get(subj, 0)
@@ -3688,6 +4003,11 @@ async def solved_questions_report(
             "totalSolved": selected_solved,
             "totalSolvedAllSubjects": total_solved_all,
             "bySubject": by_subject,
+            "applicableSubjects": applicable_subjects,
+            "submittedSubjects": submitted_subjects,
+            "pendingSubjects": pending_subjects,
+            "exemptSubjects": exempt_subjects,
+            "exemptionStatus": exemption_status,
             "sheets": sheets,
             "chapterSubmission": chapter_match,
             "latestProofUrl": latest_proof,
@@ -3699,9 +4019,10 @@ async def solved_questions_report(
         "not_submitted": 0,
         "logged_other": 1,
         "submitted": 2,
-        "leave": 3,
-        "absent": 4,
-        "not_expected": 5,
+        "exempt": 3,
+        "leave": 4,
+        "absent": 5,
+        "not_expected": 6,
     }
     items.sort(
         key=lambda row: (
@@ -3715,7 +4036,8 @@ async def solved_questions_report(
     expected_items = [r for r in items if not r.get("notExpected")]
     submitted_solved = sum(1 for r in expected_items if r.get("status") == "submitted")
     logged_other = sum(1 for r in expected_items if r.get("status") == "logged_other")
-    excused = sum(1 for r in expected_items if r.get("status") in {"leave", "absent"})
+    exempt = sum(1 for r in expected_items if r.get("status") == "exempt")
+    excused = sum(1 for r in expected_items if r.get("status") in {"leave", "absent", "exempt"})
     not_submitted = sum(1 for r in expected_items if r.get("status") in {"not_submitted", "logged_other"})
     countable = max(0, len(expected_items) - excused)
     rate = round((submitted_solved / countable) * 100) if countable else 0
@@ -3750,6 +4072,7 @@ async def solved_questions_report(
             "loggedOnlyCount": logged_other,
             "notSubmittedCount": not_submitted,
             "excusedCount": excused,
+            "exemptCount": exempt,
             "countable": countable,
             "submissionRate": rate,
             "totalQuestionsSolved": total_questions,
