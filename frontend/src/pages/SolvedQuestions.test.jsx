@@ -429,4 +429,61 @@ test('multi-select checkboxes publish one chapter across multiple batches & grou
   }
 });
 
+test('shows exempt students and their exempt subjects in the solved report', async () => {
+  useSolvedQuestionsReport.mockReturnValue({
+    isLoading: false,
+    isFetching: false,
+    error: null,
+    refetch: jest.fn(),
+    data: {
+      batches: ['All Batches', 'After Result Batch 1'],
+      chapters: [],
+      summary: {
+        expectedCount: 1,
+        submittedCount: 0,
+        submittedSolvedCount: 0,
+        loggedOnlyCount: 0,
+        notSubmittedCount: 0,
+        excusedCount: 1,
+        exemptCount: 1,
+        submissionRate: 0,
+        totalQuestionsSolved: 0,
+        totalSheetsUploaded: 0,
+      },
+      subjectTotals: [],
+      items: [
+        {
+          studentId: 'UMP2001',
+          studentName: 'Exempt Student',
+          batch: 'After Result Batch 1',
+          group: 'Group 1',
+          status: 'exempt',
+          exemptionStatus: 'Fully exempt',
+          exemptSubjects: ['Accounts', 'Law', 'DT', 'GST'],
+          applicableSubjects: ['Accounts', 'Law', 'DT', 'GST'],
+          pendingSubjects: [],
+          submittedSubjects: [],
+          totalSolved: 0,
+          bySubject: {},
+          sheets: [],
+        },
+      ],
+    },
+  });
+
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<SolvedQuestions />));
+    const row = host.querySelector('[data-testid="sq-row-UMP2001"]');
+    expect(row.textContent).toContain('Exempt');
+    expect(row.textContent).toContain('Accounts, Law, DT, GST');
+    expect(host.querySelector('[data-testid="sq-export-csv"]')).not.toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
+
 

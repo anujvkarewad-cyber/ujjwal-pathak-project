@@ -3701,6 +3701,13 @@ async def solved_questions_report(
         },
     ).to_list(length=5000)
     accounts, roster_source = await _tracker_roster(accounts)
+    exemptions_by_student: dict[str, set[str]] = {}
+    for exemption_doc in await exemptions_lib.all_exemptions(db):
+        exemption_sid = normalize_student_id(exemption_doc.get("studentId") or "")
+        if exemption_sid:
+            exemptions_by_student[exemption_sid] = set(
+                exemptions_lib.normalize_subjects(exemption_doc.get("subjects"))
+            )
     solved_by_student_day, solved_row_count = await _fetch_solved_sheets_by_student_day(db, from_day, to_day)
 
     all_subs_by_student: dict[str, list[dict]] = {}
@@ -3752,6 +3759,8 @@ async def solved_questions_report(
             if not _matches_group_filter(acc_group, group):
                 continue
             if not _chapter_applies_to_student(ch, acc_batch, acc_group):
+                continue
+            if _canonical_solved_subject(ch.get("subject")) in exemptions_by_student.get(sid, set()):
                 continue
             ch_expected += 1
             matched = _match_chapter_submission(ch, all_subs_by_student.get(sid, []))
@@ -3913,6 +3922,44 @@ async def solved_questions_report(
             else:
                 status = "not_submitted"
 
+        student_exempt_subjects = exemptions_by_student.get(sid, set())
+        if canonical_subject:
+            applicable_subjects = (
+                [canonical_subject]
+                if _subject_applicable_to_group(canonical_subject, account_group)
+                or canonical_subject in subjects_logged_set
+                else []
+            )
+        else:
+            applicable_subjects = [
+                subj
+                for subj in SOLVED_QUESTION_SUBJECTS
+                if _subject_applicable_to_group(subj, account_group)
+            ]
+        applicable_exempt_subjects = [
+            subj for subj in applicable_subjects if subj in student_exempt_subjects
+        ]
+        required_subjects = [
+            subj for subj in applicable_subjects if subj not in student_exempt_subjects
+        ]
+        pending_subjects = [
+            subj for subj in required_subjects if subj not in subjects_logged_set
+        ]
+        submitted_subjects = [
+            subj for subj in required_subjects if subj in subjects_logged_set
+        ]
+        exempt_subjects = [
+            subj for subj in SOLVED_QUESTION_SUBJECTS if subj in student_exempt_subjects
+        ]
+        if applicable_subjects and not required_subjects:
+            exemption_status = "Fully exempt"
+        elif applicable_exempt_subjects:
+            exemption_status = "Partially exempt"
+        else:
+            exemption_status = "Not exempt"
+        if exemption_status == "Fully exempt" and status != "submitted":
+            status = "exempt"
+
         if not not_expected:
             for subj in SOLVED_QUESTION_SUBJECTS:
                 q_count = by_subject.get(subj, 0)
@@ -3956,6 +4003,11 @@ async def solved_questions_report(
             "totalSolved": selected_solved,
             "totalSolvedAllSubjects": total_solved_all,
             "bySubject": by_subject,
+            "applicableSubjects": applicable_subjects,
+            "submittedSubjects": submitted_subjects,
+            "pendingSubjects": pending_subjects,
+            "exemptSubjects": exempt_subjects,
+            "exemptionStatus": exemption_status,
             "sheets": sheets,
             "chapterSubmission": chapter_match,
             "latestProofUrl": latest_proof,
@@ -3967,9 +4019,10 @@ async def solved_questions_report(
         "not_submitted": 0,
         "logged_other": 1,
         "submitted": 2,
-        "leave": 3,
-        "absent": 4,
-        "not_expected": 5,
+        "exempt": 3,
+        "leave": 4,
+        "absent": 5,
+        "not_expected": 6,
     }
     items.sort(
         key=lambda row: (
@@ -3983,7 +4036,8 @@ async def solved_questions_report(
     expected_items = [r for r in items if not r.get("notExpected")]
     submitted_solved = sum(1 for r in expected_items if r.get("status") == "submitted")
     logged_other = sum(1 for r in expected_items if r.get("status") == "logged_other")
-    excused = sum(1 for r in expected_items if r.get("status") in {"leave", "absent"})
+    exempt = sum(1 for r in expected_items if r.get("status") == "exempt")
+    excused = sum(1 for r in expected_items if r.get("status") in {"leave", "absent", "exempt"})
     not_submitted = sum(1 for r in expected_items if r.get("status") in {"not_submitted", "logged_other"})
     countable = max(0, len(expected_items) - excused)
     rate = round((submitted_solved / countable) * 100) if countable else 0
@@ -4018,6 +4072,7 @@ async def solved_questions_report(
             "loggedOnlyCount": logged_other,
             "notSubmittedCount": not_submitted,
             "excusedCount": excused,
+            "exemptCount": exempt,
             "countable": countable,
             "submissionRate": rate,
             "totalQuestionsSolved": total_questions,
