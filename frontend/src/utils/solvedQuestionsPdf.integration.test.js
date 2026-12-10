@@ -16,31 +16,36 @@ jest.mock('jspdf', () => {
 
 import { downloadSolvedQuestionsPdf } from './solvedQuestionsPdf';
 
-test('real jsPDF/autoTable generates a paginated PDF with student and sheet tables', () => {
+test('real jsPDF/autoTable generates a paginated PDF with student, submission-detail, and sheet tables', () => {
   mockCreatedDocs.length = 0;
-  const rows = Array.from({ length: 45 }, (_, index) => ({
-    studentId: `UMP${String(3000 + index)}`,
-    studentName: `Student ${index + 1}`,
-    batch: 'After Result Batch 1',
-    group: index % 2 === 0 ? 'Group 1' : 'Group 2',
-    status: index % 3 === 0 ? 'not_submitted' : 'submitted',
-    exemptionStatus: index % 3 === 0 ? 'Not exempt' : 'Not exempt',
-    exemptSubjects: [],
-    applicableSubjects: index % 2 === 0 ? ['Accounts', 'Law', 'DT', 'GST'] : ['Costing', 'Audit', 'FM', 'SM'],
-    pendingSubjects: index % 3 === 0
-      ? (index % 2 === 0 ? ['Accounts', 'Law', 'DT', 'GST'] : ['Costing', 'Audit', 'FM', 'SM'])
-      : [],
-    submittedSubjects: index % 3 === 0 ? [] : ['DT'],
-    totalSolved: index % 3 === 0 ? 0 : 12,
-    bySubject: index % 3 === 0 ? {} : { DT: 12 },
-    sheets: index % 3 === 0 ? [] : [{
-      date: '2026-12-10',
-      subject: 'DT',
-      count: 12,
-      sheetName: `Practice Sheet ${index + 1}`,
-      proofUrl: '/api/proof-file?fileId=proofFile123',
-    }],
-  }));
+  const rows = Array.from({ length: 45 }, (_, index) => {
+    const isGroupOne = index % 2 === 0;
+    const isPending = index % 3 === 0;
+    const submittedSubject = isGroupOne ? 'DT' : 'FM';
+    return {
+      studentId: `UMP${String(3000 + index)}`,
+      studentName: `Student ${index + 1}`,
+      batch: 'After Result Batch 1',
+      group: isGroupOne ? 'Group 1' : 'Group 2',
+      status: isPending ? 'not_submitted' : 'submitted',
+      exemptionStatus: 'Not exempt',
+      exemptSubjects: [],
+      applicableSubjects: isGroupOne ? ['Accounts', 'Law', 'DT', 'GST'] : ['Costing', 'Audit', 'FM', 'SM'],
+      pendingSubjects: isPending
+        ? (isGroupOne ? ['Accounts', 'Law', 'DT', 'GST'] : ['Costing', 'Audit', 'FM', 'SM'])
+        : [],
+      submittedSubjects: isPending ? [] : [submittedSubject],
+      totalSolved: isPending ? 0 : 12,
+      bySubject: isPending ? {} : { [submittedSubject]: 12 },
+      sheets: isPending ? [] : [{
+        date: '2026-12-10',
+        subject: submittedSubject,
+        count: 12,
+        sheetName: `Practice Sheet ${index + 1}`,
+        proofUrl: '/api/proof-file?fileId=proofFile123',
+      }],
+    };
+  });
 
   const filename = downloadSolvedQuestionsPdf(rows, {
     fromDate: '2026-12-10',
