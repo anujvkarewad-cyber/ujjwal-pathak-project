@@ -77,14 +77,14 @@ function subjectCode(row, subject, subjects) {
   if (!applicableSubjectsFor(row, subjects).includes(subject)) return '-';
   if ((row.exemptSubjects || []).includes(subject)) return 'E';
   const count = Number(row.bySubject?.[subject] || 0);
-  if (count > 0 || (row.submittedSubjects || []).includes(subject)) return 'S';
+  if (count > 0 || submittedSubjectsFor(row, subjects).includes(subject)) return 'S';
   return 'P';
 }
 
 function pendingSubjectsFor(row, subjects) {
   if (Array.isArray(row.pendingSubjects)) return row.pendingSubjects;
   const exempt = new Set(row.exemptSubjects || []);
-  const submitted = new Set(row.submittedSubjects || []);
+  const submitted = new Set(submittedSubjectsFor(row, subjects));
   return applicableSubjectsFor(row, subjects).filter(
     (subject) => (
       !exempt.has(subject)
@@ -92,6 +92,63 @@ function pendingSubjectsFor(row, subjects) {
       && !(Number(row.bySubject?.[subject] || 0) > 0)
     ),
   );
+}
+
+function submittedSubjectsFor(row, subjects) {
+  if (Array.isArray(row.submittedSubjects)) return row.submittedSubjects;
+  const sheetSubjects = new Set(
+    (row.sheets || []).map((sheet) => sheet?.subject).filter(Boolean),
+  );
+  return applicableSubjectsFor(row, subjects).filter(
+    (subject) => sheetSubjects.has(subject) || Number(row.bySubject?.[subject] || 0) > 0,
+  );
+}
+
+function submittedWorkFor(row, subjects) {
+  const grouped = new Map();
+  (row.sheets || []).forEach((sheet) => {
+    if (!sheet?.subject && !sheet?.sheetName && !sheet?.chapterName && !sheet?.notes) return;
+    const subject = String(sheet.subject || 'Other');
+    if (!grouped.has(subject)) {
+      grouped.set(subject, { titles: [], count: 0, sheets: 0, dates: [] });
+    }
+    const detail = grouped.get(subject);
+    const title = sheet.sheetName
+      || sheet.chapterName
+      || sheet.notes
+      || (sheet.subject === 'Daily Proof' ? 'Daily Sheet' : 'Practice sheet');
+    if (!detail.titles.includes(title)) detail.titles.push(title);
+    detail.count += Number(sheet.count || 0);
+    detail.sheets += 1;
+    if (sheet.date && !detail.dates.includes(sheet.date)) detail.dates.push(sheet.date);
+  });
+
+  const lines = [...grouped.entries()].map(([subject, detail]) => {
+    const titles = detail.titles.join('; ');
+    const quantity = detail.count > 0
+      ? `${detail.count} Qs`
+      : `${detail.sheets} sheet${detail.sheets === 1 ? '' : 's'}`;
+    const date = detail.dates.length === 1 ? `, ${displayDate(detail.dates[0])}` : '';
+    return `${subject} — ${titles} (${quantity}${date})`;
+  });
+
+  submittedSubjectsFor(row, subjects).forEach((subject) => {
+    if (grouped.has(subject)) return;
+    const count = Number(row.bySubject?.[subject] || 0);
+    lines.push(`${subject} — ${count > 0 ? `${count} Qs` : 'Submitted'}`);
+  });
+  return lines;
+}
+
+function pendingDetailsFor(row, subjects, chapterName, subject) {
+  const pending = pendingSubjectsFor(row, subjects);
+  if (!pending.length) return 'None';
+  if (!chapterName) return pending.join(', ');
+  return pending
+    .map((item) => (
+      item === subject || pending.length === 1 ? `${item} — ${chapterName}` : item
+    ))
+    .join(', ');
 }
 
 function exemptionLabel(row) {
@@ -290,6 +347,7 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
         'Batch / Group',
         'Status / exemption',
         ...SUBJECT_COLUMNS.map(([, label]) => label),
+        'Submitted subjects',
         'Pending subjects',
         'Exempt subjects',
         'Qs',
@@ -302,6 +360,7 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
         `${row.batch || '-'}\n${row.group || '-'}`,
         `${statusLabel(row)}\n${exemptionLabel(row)}`,
         ...SUBJECT_COLUMNS.map(([key]) => subjectCode(row, key, subjects)),
+        submittedSubjectsFor(row, subjects).join(', ') || '-',
         pendingSubjectsFor(row, subjects).join(', ') || '-',
         (row.exemptSubjects || []).join(', ') || '-',
         row.totalSolved ?? 0,
@@ -328,23 +387,24 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
       },
       alternateRowStyles: { fillColor: [248, 250, 252] },
       columnStyles: {
-        0: { cellWidth: 7, halign: 'center', textColor: [100, 116, 139] },
-        1: { cellWidth: 38, halign: 'left', fontStyle: 'bold' },
-        2: { cellWidth: 19, halign: 'left' },
-        3: { cellWidth: 30, halign: 'left', fontSize: 5.9 },
-        4: { cellWidth: 30, halign: 'left', fontStyle: 'bold', fontSize: 5.9 },
-        5: { cellWidth: 8, halign: 'center' },
-        6: { cellWidth: 8, halign: 'center' },
-        7: { cellWidth: 8, halign: 'center' },
-        8: { cellWidth: 8, halign: 'center' },
-        9: { cellWidth: 8, halign: 'center' },
-        10: { cellWidth: 8, halign: 'center' },
-        11: { cellWidth: 8, halign: 'center' },
-        12: { cellWidth: 8, halign: 'center' },
-        13: { cellWidth: 39, halign: 'left', fontSize: 5.9 },
-        14: { cellWidth: 27, halign: 'left', fontSize: 5.9 },
-        15: { cellWidth: 12, halign: 'center', fontStyle: 'bold' },
-        16: { cellWidth: 11, halign: 'center' },
+        0: { cellWidth: 6, halign: 'center', textColor: [100, 116, 139] },
+        1: { cellWidth: 34, halign: 'left', fontStyle: 'bold' },
+        2: { cellWidth: 17, halign: 'left' },
+        3: { cellWidth: 26, halign: 'left', fontSize: 5.9 },
+        4: { cellWidth: 26, halign: 'left', fontStyle: 'bold', fontSize: 5.9 },
+        5: { cellWidth: 7, halign: 'center' },
+        6: { cellWidth: 7, halign: 'center' },
+        7: { cellWidth: 7, halign: 'center' },
+        8: { cellWidth: 7, halign: 'center' },
+        9: { cellWidth: 7, halign: 'center' },
+        10: { cellWidth: 7, halign: 'center' },
+        11: { cellWidth: 7, halign: 'center' },
+        12: { cellWidth: 7, halign: 'center' },
+        13: { cellWidth: 34, halign: 'left', fontSize: 5.9 },
+        14: { cellWidth: 34, halign: 'left', fontSize: 5.9 },
+        15: { cellWidth: 24, halign: 'left', fontSize: 5.9 },
+        16: { cellWidth: 11, halign: 'center', fontStyle: 'bold' },
+        17: { cellWidth: 9, halign: 'center' },
       },
       rowPageBreak: 'avoid',
       willDrawPage: (hook) => {
@@ -370,10 +430,101 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
           return;
         }
         if (column === 13 && hook.cell.raw !== '-') {
+          hook.cell.styles.fillColor = [240, 253, 244];
+          hook.cell.styles.textColor = [21, 128, 61];
+        }
+        if (column === 14 && hook.cell.raw !== '-') {
           hook.cell.styles.fillColor = [255, 241, 242];
           hook.cell.styles.textColor = [190, 18, 60];
         }
-        if (column === 14 && hook.cell.raw !== '-') {
+        if (column === 15 && hook.cell.raw !== '-') {
+          hook.cell.styles.fillColor = [245, 243, 255];
+          hook.cell.styles.textColor = [109, 40, 217];
+        }
+      },
+    });
+  }
+
+  if (sortedRows.length) {
+    doc.addPage();
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(11);
+    doc.setTextColor(15, 23, 42);
+    doc.text('Student-wise Submission Details', 10, 18);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(7);
+    doc.setTextColor(100, 116, 139);
+    doc.text('Submitted work lists the exact sheet/chapter and questions. Pending shows what is still not submitted.', 10, 23);
+
+    autoTable(doc, {
+      startY: 27,
+      margin: { top: 16, right: 10, bottom: 14, left: 10 },
+      head: [[
+        '#',
+        'Student / ID',
+        'Status / exemption',
+        'Submitted work (subject - sheet/chapter - Qs)',
+        'Pending / not submitted',
+        'Exempt subjects',
+      ]],
+      body: sortedRows.map((row, index) => [
+        index + 1,
+        `${row.studentName || '-'}\n${row.studentId || '-'}`,
+        `${statusLabel(row)}\n${exemptionLabel(row)}`,
+        submittedWorkFor(row, subjects).join('\n') || 'No submission in selected period',
+        pendingDetailsFor(row, subjects, chapterName, subject),
+        (row.exemptSubjects || []).join(', ') || '-',
+      ]),
+      theme: 'grid',
+      styles: {
+        font: 'helvetica',
+        fontSize: 7,
+        cellPadding: 1.2,
+        valign: 'top',
+        overflow: 'linebreak',
+        lineColor: [226, 232, 240],
+        lineWidth: 0.15,
+      },
+      headStyles: {
+        fillColor: [30, 64, 175],
+        textColor: 255,
+        fontStyle: 'bold',
+        fontSize: 7,
+        halign: 'center',
+        valign: 'middle',
+        cellPadding: 1.4,
+      },
+      alternateRowStyles: { fillColor: [248, 250, 252] },
+      columnStyles: {
+        0: { cellWidth: 7, halign: 'center', textColor: [100, 116, 139] },
+        1: { cellWidth: 44, halign: 'left', fontStyle: 'bold' },
+        2: { cellWidth: 30, halign: 'left', fontStyle: 'bold' },
+        3: { cellWidth: 98, halign: 'left' },
+        4: { cellWidth: 62, halign: 'left' },
+        5: { cellWidth: 36, halign: 'left' },
+      },
+      rowPageBreak: 'avoid',
+      willDrawPage: (hook) => {
+        if (hook.pageNumber > 1) drawCompactPageHeader(doc, headerOptions);
+      },
+      didParseCell: (hook) => {
+        if (hook.section !== 'body') return;
+        const column = hook.column.index;
+        if (column === 2) {
+          const style = STATUS_STYLES[String(hook.cell.raw).split('\n')[0]];
+          if (style) {
+            hook.cell.styles.fillColor = style.fill;
+            hook.cell.styles.textColor = style.text;
+          }
+        }
+        if (column === 3 && hook.cell.raw !== 'No submission in selected period') {
+          hook.cell.styles.textColor = [21, 128, 61];
+        }
+        if (column === 4 && hook.cell.raw !== 'None') {
+          hook.cell.styles.fillColor = [255, 241, 242];
+          hook.cell.styles.textColor = [190, 18, 60];
+        }
+        if (column === 5 && hook.cell.raw !== '-') {
           hook.cell.styles.fillColor = [245, 243, 255];
           hook.cell.styles.textColor = [109, 40, 217];
         }
@@ -482,7 +633,7 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
       doc.internal.pageSize.getHeight() - 6,
     );
     doc.text(
-      'Ujjwal Pathak Mentorship - Mentor use only',
+      'Ujjwal Pathak Mentorship - Batch / Group Report',
       doc.internal.pageSize.getWidth() - 10,
       doc.internal.pageSize.getHeight() - 6,
       { align: 'right' },
