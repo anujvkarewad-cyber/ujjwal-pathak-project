@@ -62,6 +62,11 @@ test('renders separate DT and GST cards, submitted vs not-submitted rows, Drive 
     refetch: jest.fn(),
     data: {
       batches: ['All Batches', 'Last 25 days planner batch'],
+      testSummary: { total: 2, expected: 2, submitted: 1, pending: 1 },
+      tests: [
+        { testId: 'MT-1', subject: 'DT', title: 'DT Test 1', group: 'Group 1', expectedCount: 1, submittedCount: 1, notSubmittedCount: 0 },
+        { testId: 'MT-2', subject: 'GST', title: 'GST Test 1', group: 'Group 1', expectedCount: 1, submittedCount: 0, notSubmittedCount: 1 },
+      ],
       chapters: [
         {
           chapterId: 'SQCH-DT-04',
@@ -118,6 +123,10 @@ test('renders separate DT and GST cards, submitted vs not-submitted rows, Drive 
           hours: 5.5,
           totalSolved: 22,
           bySubject: { Accounts: 0, Law: 0, DT: 14, GST: 8, Costing: 0, Audit: 0, FM: 0, SM: 0 },
+          testRecords: [
+            { testId: 'MT-1', subject: 'DT', title: 'DT Test 1', submitted: true },
+            { testId: 'MT-2', subject: 'GST', title: 'GST Test 1', submitted: false },
+          ],
           sheets: [
             {
               date: '2026-11-28',
@@ -139,6 +148,10 @@ test('renders separate DT and GST cards, submitted vs not-submitted rows, Drive 
       root.render(<SolvedQuestions />);
     });
 
+    expect(host.querySelector('[data-testid="sq-test-summary-tests"]').textContent).toContain('2');
+    expect(host.querySelector('[data-testid="sq-test-summary-expected"]').textContent).toContain('2');
+    expect(host.querySelector('[data-testid="sq-test-summary-submitted"]').textContent).toContain('1');
+    expect(host.querySelector('[data-testid="sq-test-summary-pending"]').textContent).toContain('1');
     expect(host.querySelector('[data-testid="sq-subject-card-DT"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="sq-subject-card-GST"]')).not.toBeNull();
     expect(host.querySelector('[data-testid="sq-chapter-pill-SQCH-DT-04"]').textContent).toContain('Ch 4 — PGBP');
@@ -148,6 +161,8 @@ test('renders separate DT and GST cards, submitted vs not-submitted rows, Drive 
     expect(host.querySelector('[data-testid="sq-row-UMP1001"]').textContent).toContain('14');
     expect(host.querySelector('[data-testid="sq-row-UMP1001"]').textContent).toContain('GST:');
     expect(host.querySelector('[data-testid="sq-row-UMP1001"]').textContent).toContain('8');
+    expect(host.querySelector('[data-testid="sq-row-tests-UMP1001"]').textContent).toContain('Tests: 1/2 solved | 1 pending');
+    expect(host.querySelector('[data-testid="sq-row-tests-UMP1001"]').textContent).toContain('GST Test 1');
     expect(host.querySelector('[data-testid="sq-row-UMP1003"]').textContent).toContain('Not Submitted');
 
     const sheetLink = host.querySelector('[data-testid="sq-row-UMP1001"] a[target="_blank"]');
@@ -454,6 +469,18 @@ test('shows exempt students and their exempt subjects in the solved report', asy
           notSubmittedCount: 1,
         },
       ],
+      tests: [
+        {
+          testId: 'MT-G1-DT',
+          subject: 'DT',
+          title: 'DT Test 1',
+          chapterName: 'DT Test 1',
+          group: 'Group 1',
+          expectedCount: 1,
+          submittedCount: 0,
+          notSubmittedCount: 1,
+        },
+      ],
       summary: {
         expectedCount: 1,
         submittedCount: 0,
@@ -509,6 +536,7 @@ test('shows exempt students and their exempt subjects in the solved report', asy
         statusFilter: 'all',
         search: '',
         chapters: [expect.objectContaining({ chapterId: 'SQCH-G1-DT' })],
+        tests: [expect.objectContaining({ testId: 'MT-G1-DT' })],
       }),
     );
   } finally {

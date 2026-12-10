@@ -98,12 +98,14 @@ else
                 "sq-export-pdf" \
                 "Export PDF" \
                 "Chapter / Test Summary" \
-                "Chap. submitted" \
+                "Test Summary" \
                 "Student-wise Submission Report" \
                 "Submitted work" \
                 "Submission Sheet Details" \
                 "Status / test progress" \
                 "Tests:" \
+                "PENDING TESTS:" \
+                "Actual Mentor Test Progress" \
                 "Pending / not submitted" \
                 "Exempt subjects"; do
     if [[ "$js" == *"$marker"* ]]; then ok "bundle includes '$marker'"; else bad "bundle is missing '$marker' — stale frontend is still serving"; fi
@@ -122,6 +124,7 @@ else
   for path in /api/mentor-workspace/send /api/mentor-workspace/review /api/notes-inbox \
               /api/notes-inbox/skip /api/notes-inbox/unskip /api/messages/send /api/messages/reply \
               /api/student-targets/all-progress /api/student-dashboard/solved-question-chapters \
+              /api/student-dashboard/solved-questions-report \
               /api/student-dashboard/students/{student_id}/activity \
               /api/student-dashboard/students/{student_id}/history/{kind} \
               /api/test-history/{student_id}/summary \

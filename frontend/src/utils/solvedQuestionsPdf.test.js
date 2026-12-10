@@ -126,7 +126,7 @@ test('Group 1 PDF opens with student-wise submitted work, named pending chapters
     '#',
     'Student / ID / cohort',
     'Status / test progress',
-    'Submitted work (subject - sheet/chapter - Qs)',
+    'Submitted work (tests / subjects / sheets - Qs or marks)',
     'Pending / not submitted',
     'Exempt subjects',
   ]);
@@ -141,7 +141,7 @@ test('Group 1 PDF opens with student-wise submitted work, named pending chapters
     '  - Ch 4 — PGBP: 14 Qs (10 Dec 2026)',
   ].join('\n'));
   expect(submitted[4]).toBe([
-    'PENDING: 4 chapters/tests',
+    'PENDING CHAPTERS: 4',
     'DT | 1 chapter/test',
     '  - Ch 5 — Capital Gains',
     'Accounts | 1 chapter/test',
@@ -307,17 +307,41 @@ test('PDF groups multiple submitted sheets by subject and includes chapter recor
   ].join('\n'));
 });
 
-test('Student-wise PDF shows 12 of 23 tests solved and names all 11 pending tests', () => {
-  const chapterRecords = Array.from({ length: 23 }, (_, index) => {
+test('Student-wise PDF shows actual test progress, not unrelated solved-question chapters', () => {
+  const tests = Array.from({ length: 23 }, (_, index) => ({
+    testId: `TEST-${index + 1}`,
+    subject: index % 2 === 0 ? 'DT' : 'GST',
+    title: `Test ${String(index + 1).padStart(2, '0')} — ${index % 2 === 0 ? 'DT' : 'GST'}`,
+    chapterName: `Test ${String(index + 1).padStart(2, '0')} — ${index % 2 === 0 ? 'DT' : 'GST'}`,
+    testDate: '2026-12-10',
+    expectedCount: 2,
+    submittedCount: index < 12 ? 1 : 0,
+    notSubmittedCount: index < 12 ? 1 : 2,
+    submissionRate: index < 12 ? 50 : 0,
+  }));
+  tests.push(
+    {
+      testId: 'TEST-G2', subject: 'FM', title: 'Group 2 only', group: 'Group 2',
+      expectedCount: 1, submittedCount: 0, notSubmittedCount: 1, submissionRate: 0,
+    },
+    {
+      testId: 'TEST-BOTH', subject: 'SM', title: 'Both only', group: 'Both',
+      expectedCount: 1, submittedCount: 0, notSubmittedCount: 1, submissionRate: 0,
+    },
+  );
+  const testRecords = Array.from({ length: 23 }, (_, index) => {
     const solved = index < 12;
     return {
-      chapterId: `TEST-${index + 1}`,
+      testId: `TEST-${index + 1}`,
       subject: index % 2 === 0 ? 'DT' : 'GST',
-      chapterName: `Test ${String(index + 1).padStart(2, '0')} — ${index % 2 === 0 ? 'DT' : 'GST'}`,
+      title: `Test ${String(index + 1).padStart(2, '0')} — ${index % 2 === 0 ? 'DT' : 'GST'}`,
       status: solved ? 'submitted' : 'pending',
       submitted: solved,
-      questionsSolved: solved ? 5 : 0,
+      score: solved ? 18 : null,
+      total: solved ? 25 : null,
       submittedDate: solved ? '2026-12-10' : '',
+      testDate: '2026-12-10',
+      questionCount: 25,
     };
   });
 
@@ -336,24 +360,62 @@ test('Student-wise PDF shows 12 of 23 tests solved and names all 11 pending test
       totalSolved: 60,
       bySubject: { DT: 30, GST: 30 },
       sheets: [],
-      chapterRecords,
+      // A student can have 6 solved-question chapters and still owe 11 mentor tests.
+      chapterRecords: testRecords.slice(0, 6).map((test) => ({
+        chapterId: `CHAPTER-${test.testId}`,
+        subject: test.subject,
+        chapterName: test.title,
+        status: test.status,
+        submitted: test.submitted,
+        questionsSolved: test.submitted ? 10 : 0,
+        submittedDate: test.submittedDate,
+      })),
+      testRecords,
+    },
+    {
+      studentId: 'UMP6002',
+      studentName: 'Exempt From These Tests',
+      batch: 'After Result Batch 1',
+      group: 'Group 1',
+      status: 'exempt',
+      exemptionStatus: 'Fully exempt',
+      exemptSubjects: ['Accounts', 'Law', 'DT', 'GST'],
+      applicableSubjects: ['Accounts', 'Law', 'DT', 'GST'],
+      submittedSubjects: [],
+      pendingSubjects: [],
+      totalSolved: 0,
+      bySubject: {},
+      sheets: [],
+      testRecords: [],
+      chapterRecords: [
+        { chapterId: 'OLD', subject: 'DT', chapterName: 'Old chapter', status: 'pending', submitted: false },
+      ],
     },
   ], {
     fromDate: '2026-12-10',
     toDate: '2026-12-20',
     batch: 'After Result Batch 1',
     group: 'Group 1',
+    tests,
   });
 
-  expect(autoTable).toHaveBeenCalledTimes(1);
-  const row = autoTable.mock.calls[0][1].body[0];
+  expect(autoTable).toHaveBeenCalledTimes(2);
+  const studentRows = autoTable.mock.calls[0][1].body;
+  const row = studentRows.find((item) => String(item[1]).includes('UMP6001'));
+  const exemptRow = studentRows.find((item) => String(item[1]).includes('UMP6002'));
   expect(row[2]).toBe('Submitted\nNot exempt\nTests: 12/23 solved | 11 pending');
-  expect(row[3]).toContain('Test 01 — DT');
-  expect(row[3]).toContain('Test 12 — GST');
-  expect(row[4]).toContain('PENDING: 11 chapters/tests');
-  expect(row[4]).toContain('Test 13 — DT');
-  expect(row[4]).toContain('Test 23 — DT');
+  expect(exemptRow[2]).toBe('Exempt\nFully exempt');
+  expect(exemptRow[4]).toBe('None');
+  expect(row[3]).toContain('TESTS: 12 submitted');
+  expect(row[3]).toContain('Test 01 — DT — 18/25 marks (submitted 10 Dec 2026) · 25 Qs');
+  expect(row[4]).toContain('PENDING TESTS: 11');
+  expect(row[4]).toContain('Test 13 — DT (test 10 Dec 2026 · 25 Qs)');
+  expect(row[4]).toContain('Test 23 — DT (test 10 Dec 2026 · 25 Qs)');
   expect((row[4].match(/  - Test /g) || []).length).toBe(11);
+  const testTable = autoTable.mock.calls[1][1];
+  expect(testTable.body).toHaveLength(23);
+  expect(testTable.body.reduce((sum, item) => sum + Number(item[5]), 0)).toBe(12);
+  expect(testTable.body.reduce((sum, item) => sum + Number(item[6]), 0)).toBe(11);
 });
 
 test('Chapter summary follows the student-wise table and respects Group 1 scope', () => {
