@@ -648,6 +648,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
         search: search.trim(),
         subjects: SOLVED_QUESTION_SUBJECTS,
         chapters: data?.chapters || [],
+        tests: data?.tests || [],
       });
     } catch (err) {
       toast.error(err?.message || 'Could not generate PDF report.');
@@ -1335,6 +1336,48 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
 
       {data?.sources && <SheetSourceStatus source={data.sources} />}
 
+      {data?.testSummary?.total > 0 && (
+        <div
+          className="rounded-xl border border-blue-200 dark:border-blue-500/30 bg-blue-50/60 dark:bg-blue-500/10 p-4"
+          data-testid="sq-test-summary"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h3 className="font-heading font-bold text-sm text-slate-900 dark:text-white">
+                Actual Mentor Test Progress
+              </h3>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Published tests for the selected batch, group and subject. Pending counts exclude exempt subjects.
+              </p>
+            </div>
+            <span className="text-[11px] font-semibold text-blue-700 dark:text-blue-300">
+              {data.testSummary.submitted}/{data.testSummary.expected} submitted records
+            </span>
+          </div>
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            {[
+              { label: 'Tests', value: data.testSummary.total, testId: 'tests' },
+              { label: 'Expected student-tests', value: data.testSummary.expected, testId: 'expected' },
+              { label: 'Submitted student-tests', value: data.testSummary.submitted, testId: 'submitted' },
+              { label: 'Pending student-tests', value: data.testSummary.pending, testId: 'pending' },
+            ].map((card) => (
+              <div
+                key={card.testId}
+                className="rounded-lg border border-blue-100 dark:border-blue-500/20 bg-white dark:bg-slate-900 px-3 py-2"
+                data-testid={`sq-test-summary-${card.testId}`}
+              >
+                <div className="text-[10px] uppercase tracking-[0.14em] font-semibold text-slate-500 dark:text-slate-400">
+                  {card.label}
+                </div>
+                <div className="mt-1 font-heading text-2xl font-bold text-blue-700 dark:text-blue-300">
+                  {card.value}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* KPI Summary Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
         <button
@@ -1719,6 +1762,9 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                   const proofItems = (row.sheets || []).filter((s) =>
                     Boolean(resolveMentorProofUrl(s.mentorProofUrl || s.proofUrl)),
                   );
+                  const testRecords = Array.isArray(row.testRecords) ? row.testRecords : [];
+                  const submittedTests = testRecords.filter((test) => test.submitted).length;
+                  const pendingTests = testRecords.filter((test) => !test.submitted);
 
                   return (
                     <tr
@@ -1787,6 +1833,23 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                         {(row.exemptSubjects || []).length > 0 && (
                           <div className="mt-1 max-w-[180px] text-[11px] text-violet-600 dark:text-violet-300">
                             Exempt: {row.exemptSubjects.join(', ')}
+                          </div>
+                        )}
+                        {data?.tests?.length > 0 && Array.isArray(row.testRecords) && (
+                          <div
+                            className="mt-2 max-w-[220px] text-[11px] font-semibold text-slate-600 dark:text-slate-300"
+                            data-testid={`sq-row-tests-${row.studentId}`}
+                          >
+                            Tests: {submittedTests}/{testRecords.length} solved
+                            {pendingTests.length > 0 && ` | ${pendingTests.length} pending`}
+                            {pendingTests.length > 0 && (
+                              <div
+                                className="mt-0.5 font-normal text-rose-600 dark:text-rose-300"
+                                title={pendingTests.map((test) => test.title).join(', ')}
+                              >
+                                {pendingTests.map((test) => test.title).join(', ')}
+                              </div>
+                            )}
                           </div>
                         )}
                         {fromDate !== toDate && (

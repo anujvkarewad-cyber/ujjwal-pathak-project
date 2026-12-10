@@ -104,6 +104,11 @@ function submittedSubjectsFor(row, subjects) {
   );
 }
 
+function testQuestionCount(test) {
+  const count = Number(test?.questionCount || 0);
+  return count > 0 ? `${count} Qs` : '';
+}
+
 function submittedWorkFor(row, subjects) {
   const grouped = new Map();
   const addEntry = (entry) => {
@@ -158,45 +163,93 @@ function submittedWorkFor(row, subjects) {
     .reduce((sum, subject) => sum + Number(row.bySubject?.[subject] || 0), 0);
   const totalQuestions = sheetQuestions + unsheetedQuestions;
   const sheetCount = [...grouped.values()].reduce((sum, entries) => sum + entries.length, 0);
-  if (!subjectCount) return [];
+  const submittedTests = (row.testRecords || []).filter((record) => record?.submitted);
+  const lines = [];
 
-  const totalParts = [`${subjectCount} subject${subjectCount === 1 ? '' : 's'}`];
-  if (totalQuestions > 0) totalParts.push(`${totalQuestions} Qs`);
-  if (sheetCount > 0) totalParts.push(`${sheetCount} sheet${sheetCount === 1 ? '' : 's'}`);
-  const lines = [`TOTAL: ${totalParts.join(' | ')}`];
-
-  grouped.forEach((entries, subject) => {
-    const subjectQuestions = entries.reduce((sum, entry) => sum + entry.count, 0);
-    const subjectParts = [];
-    if (subjectQuestions > 0) subjectParts.push(`${subjectQuestions} Qs`);
-    subjectParts.push(`${entries.length} sheet${entries.length === 1 ? '' : 's'}`);
-    lines.push(`${subject} | ${subjectParts.join(' | ')}`);
-    entries.forEach((entry) => {
-      const count = entry.count > 0 ? `: ${entry.count} Qs` : '';
-      const date = entry.date ? ` (${displayDate(entry.date)})` : '';
-      lines.push(`  - ${entry.title}${count}${date}`);
+  if (submittedTests.length) {
+    lines.push(`TESTS: ${submittedTests.length} submitted`);
+    const testsBySubject = new Map();
+    submittedTests.forEach((test) => {
+      const subject = String(test.subject || 'Other');
+      if (!testsBySubject.has(subject)) testsBySubject.set(subject, []);
+      testsBySubject.get(subject).push(test);
     });
-  });
+    testsBySubject.forEach((tests, subject) => {
+      lines.push(`${subject} | ${tests.length} test${tests.length === 1 ? '' : 's'}`);
+      tests.forEach((test) => {
+        const score = test.score != null && test.total != null
+          ? ` — ${test.score}/${test.total} marks`
+          : test.scorePct != null ? ` — ${test.scorePct}%` : '';
+        const date = test.submittedDate ? ` (submitted ${displayDate(test.submittedDate)})` : '';
+        const questions = testQuestionCount(test);
+        lines.push(`  - ${test.title || 'Untitled test'}${score}${date}${questions ? ` · ${questions}` : ''}`);
+      });
+    });
+    if (subjectCount) lines.push('');
+  }
 
-  submittedSubjects.forEach((subject) => {
-    if (grouped.has(subject)) return;
-    const count = Number(row.bySubject?.[subject] || 0);
-    lines.push(`${subject} | ${count > 0 ? `${count} Qs` : 'Submitted'}`);
-  });
+  if (subjectCount) {
+    const totalParts = [`${subjectCount} subject${subjectCount === 1 ? '' : 's'}`];
+    if (totalQuestions > 0) totalParts.push(`${totalQuestions} Qs`);
+    if (sheetCount > 0) totalParts.push(`${sheetCount} sheet${sheetCount === 1 ? '' : 's'}`);
+    lines.push(`TOTAL: ${totalParts.join(' | ')}`);
+
+    grouped.forEach((entries, subject) => {
+      const subjectQuestions = entries.reduce((sum, entry) => sum + entry.count, 0);
+      const subjectParts = [];
+      if (subjectQuestions > 0) subjectParts.push(`${subjectQuestions} Qs`);
+      subjectParts.push(`${entries.length} sheet${entries.length === 1 ? '' : 's'}`);
+      lines.push(`${subject} | ${subjectParts.join(' | ')}`);
+      entries.forEach((entry) => {
+        const count = entry.count > 0 ? `: ${entry.count} Qs` : '';
+        const date = entry.date ? ` (${displayDate(entry.date)})` : '';
+        lines.push(`  - ${entry.title}${count}${date}`);
+      });
+    });
+
+    submittedSubjects.forEach((subject) => {
+      if (grouped.has(subject)) return;
+      const count = Number(row.bySubject?.[subject] || 0);
+      lines.push(`${subject} | ${count > 0 ? `${count} Qs` : 'Submitted'}`);
+    });
+  }
+
   return lines;
 }
 
-function pendingDetailsFor(row, subjects) {
-  const pendingChapters = (row.chapterRecords || []).filter(
+function pendingDetailsFor(row, subjects, hasTests = false) {
+  const pendingTests = (row.testRecords || []).filter((record) => !record?.submitted);
+  const pendingChapters = hasTests ? [] : (row.chapterRecords || []).filter(
     (record) => record?.status === 'pending' || (!record?.submitted && !record?.exempt),
   );
-  const pendingSubjects = pendingSubjectsFor(row, subjects);
+  const pendingSubjects = hasTests ? [] : pendingSubjectsFor(row, subjects);
   const subjectsWithPendingChapters = new Set(pendingChapters.map((record) => record.subject));
   const subjectOnly = pendingSubjects.filter((subject) => !subjectsWithPendingChapters.has(subject));
   const lines = [];
 
+  if (pendingTests.length) {
+    lines.push(`PENDING TESTS: ${pendingTests.length}`);
+    const bySubject = new Map();
+    pendingTests.forEach((record) => {
+      const subject = String(record.subject || 'Other');
+      if (!bySubject.has(subject)) bySubject.set(subject, []);
+      bySubject.get(subject).push(record);
+    });
+    bySubject.forEach((records, subject) => {
+      lines.push(`${subject} | ${records.length} test${records.length === 1 ? '' : 's'}`);
+      records.forEach((record) => {
+        const meta = [
+          record.testDate ? `test ${displayDate(record.testDate)}` : '',
+          testQuestionCount(record),
+        ].filter(Boolean).join(' · ');
+        lines.push(`  - ${record.title || 'Untitled test'}${meta ? ` (${meta})` : ''}`);
+      });
+    });
+  }
+
   if (pendingChapters.length) {
-    lines.push(`PENDING: ${pendingChapters.length} ${pendingChapters.length === 1 ? 'chapter/test' : 'chapters/tests'}`);
+    if (lines.length) lines.push('');
+    lines.push(`PENDING CHAPTERS: ${pendingChapters.length}`);
     const bySubject = new Map();
     pendingChapters.forEach((record) => {
       const subject = String(record.subject || 'Other');
@@ -211,7 +264,7 @@ function pendingDetailsFor(row, subjects) {
     });
   }
 
-  if (subjectOnly.length) {
+  if (!pendingTests.length && subjectOnly.length) {
     if (lines.length) lines.push('');
     lines.push(`PENDING SUBJECTS: ${subjectOnly.length}`);
     subjectOnly.forEach((subject) => lines.push(`  - ${subject}`));
@@ -235,8 +288,10 @@ function exemptionLabel(row) {
   return (row.exemptSubjects || []).length ? 'Partially exempt' : 'Not exempt';
 }
 
-function testProgressFor(row) {
-  const records = Array.isArray(row.chapterRecords) ? row.chapterRecords : [];
+function testProgressFor(row, hasTests = false) {
+  const records = hasTests
+    ? (Array.isArray(row.testRecords) ? row.testRecords : [])
+    : (Array.isArray(row.chapterRecords) ? row.chapterRecords : []);
   if (!records.length) return '';
   const total = records.length;
   const solved = records.filter((record) => record?.submitted).length;
@@ -248,8 +303,8 @@ function testProgressFor(row) {
   return parts.join(' | ');
 }
 
-function statusAndProgressFor(row) {
-  const progress = testProgressFor(row);
+function statusAndProgressFor(row, hasTests = false) {
+  const progress = testProgressFor(row, hasTests);
   return `${statusLabel(row)}\n${exemptionLabel(row)}${progress ? `\n${progress}` : ''}`;
 }
 
@@ -320,6 +375,57 @@ function chapterSummaryFor(chapters, group) {
   };
 }
 
+function testGroupKey(value) {
+  const group = String(value || 'All Groups').trim().toLowerCase();
+  if (!group || group === 'all' || group === 'all groups') return 'all';
+  if (group.includes('both') || (group.includes('group 1') && group.includes('group 2'))) return 'both';
+  if (/group\s*(1|i)\b|^1$|^i$/.test(group)) return 'group1';
+  if (/group\s*(2|ii)\b|^2$|^ii$/.test(group)) return 'group2';
+  return 'all';
+}
+
+function testMatchesGroup(test, group) {
+  const requested = testGroupKey(group);
+  if (requested === 'all') return true;
+  const audience = testGroupKey(test.audienceGroup || test.group);
+  return audience === 'all' || audience === requested;
+}
+
+function testSummaryFor(tests, group, rows) {
+  const items = (Array.isArray(tests) ? tests : [])
+    .filter((test) => testMatchesGroup(test, group))
+    .map((test) => {
+      const records = (Array.isArray(rows) ? rows : []).flatMap((row) => (
+        (row.testRecords || []).filter((record) => (
+          record.testId
+            ? record.testId === test.testId
+            : record.title === (test.title || test.chapterName)
+        ))
+      ));
+      const submitted = records.filter((record) => record.submitted).length;
+      const pending = records.length - submitted;
+      return {
+        ...test,
+        expectedCount: records.length,
+        submittedCount: submitted,
+        notSubmittedCount: pending,
+        submissionRate: records.length ? Math.round((submitted / records.length) * 100) : 0,
+      };
+    })
+    .sort((a, b) => {
+      const subject = String(a.subject || '').localeCompare(String(b.subject || ''), 'en', { sensitivity: 'base' });
+      if (subject) return subject;
+      return String(a.title || a.chapterName || '').localeCompare(String(b.title || b.chapterName || ''), 'en', { sensitivity: 'base' });
+    });
+  return {
+    items,
+    total: items.length,
+    expected: items.reduce((sum, test) => sum + Number(test.expectedCount || 0), 0),
+    submitted: items.reduce((sum, test) => sum + Number(test.submittedCount || 0), 0),
+    pending: items.reduce((sum, test) => sum + Number(test.notSubmittedCount || 0), 0),
+  };
+}
+
 function drawSummaryCard(doc, { x, y, width, label, value, color, valueSize = 16 }) {
   doc.setFillColor(248, 250, 252);
   doc.setDrawColor(226, 232, 240);
@@ -364,16 +470,30 @@ function drawFirstPageHeader(doc, options, summary) {
   const cardWidth = (pageWidth - margin * 2 - gap * 7) / 8;
   const cards = [
     { label: 'Students', value: summary.total, color: [37, 99, 235] },
-    { label: 'Chapters / tests', value: summary.chapters, color: [30, 64, 175] },
     {
-      label: 'Chap. submitted',
-      value: summary.chapterExpected ? `${summary.chapterSubmitted}/${summary.chapterExpected}` : '0/0',
+      label: summary.hasTests ? 'Tests' : 'Chapters / tests',
+      value: summary.hasTests ? summary.tests : summary.chapters,
+      color: [30, 64, 175],
+    },
+    {
+      label: summary.hasTests ? 'Test submitted' : 'Chap. submitted',
+      value: summary.hasTests
+        ? (summary.testExpected ? `${summary.testSubmitted}/${summary.testExpected}` : '0/0')
+        : (summary.chapterExpected ? `${summary.chapterSubmitted}/${summary.chapterExpected}` : '0/0'),
       color: [21, 128, 61],
       valueSize: 13,
     },
-    { label: 'Chap. pending', value: summary.chapterPending, color: [190, 18, 60] },
-    { label: 'Students submitted', value: summary.submitted, color: [21, 128, 61] },
-    { label: 'Students pending', value: summary.pending, color: [190, 18, 60] },
+    {
+      label: summary.hasTests ? 'Test pending' : 'Chap. pending',
+      value: summary.hasTests ? summary.testPending : summary.chapterPending,
+      color: [190, 18, 60],
+    },
+    summary.hasTests
+      ? { label: 'Students with tests', value: summary.studentsWithTests, color: [21, 128, 61] }
+      : { label: 'Students submitted', value: summary.submitted, color: [21, 128, 61] },
+    summary.hasTests
+      ? { label: 'Students pending', value: summary.studentsWithPendingTests, color: [190, 18, 60] }
+      : { label: 'Students pending', value: summary.pending, color: [190, 18, 60] },
     { label: 'Questions solved', value: summary.questions, color: [8, 145, 178] },
     { label: 'Sheets uploaded', value: summary.sheets, color: [124, 58, 237] },
   ];
@@ -387,9 +507,18 @@ function drawFirstPageHeader(doc, options, summary) {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(7);
   doc.setTextColor(71, 85, 105);
-  doc.text('Student-wise report: exact submitted chapters/sheets, dates, question counts, pending work and exemptions are listed for every student.', margin, 64);
+  doc.text('Student-wise report: exact submitted tests/chapters/sheets, dates, scores or question counts, pending work and exemptions are listed for every student.', margin, 64);
   doc.setTextColor(100, 116, 139);
-  doc.text(`Chapter submitted = submitted student-chapter records / expected records. Fully exempt students: ${summary.exempt}.`, margin, 68);
+  doc.text(
+    summary.hasTests
+      ? `Test submitted = submitted student-test records / expected records. Fully exempt students: ${summary.exempt}.`
+      : `Chapter submitted = submitted student-chapter records / expected records. Fully exempt students: ${summary.exempt}.`,
+    margin,
+    68,
+  );
+  if (summary.hasTests) {
+    doc.text('Tests include all published tests for the selected cohort; the selected period applies to solved sheets and chapter submissions.', margin, 72);
+  }
 }
 
 function drawCompactPageHeader(doc, options) {
@@ -417,9 +546,13 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
     search = '',
     subjects = SOLVED_QUESTION_SUBJECTS,
     chapters = [],
+    tests = [],
   } = options;
   const sortedRows = sortRows(rows || []);
   const chapterSummary = chapterSummaryFor(chapters, group);
+  const testSummary = testSummaryFor(tests, group, sortedRows);
+  const hasTests = testSummary.items.length > 0;
+  const assignmentSummary = hasTests ? testSummary : chapterSummary;
   const sheetDetails = sheetDetailsFor(sortedRows);
   const summary = {
     total: sortedRows.length,
@@ -432,6 +565,15 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
     chapterExpected: chapterSummary.expected,
     chapterSubmitted: chapterSummary.submitted,
     chapterPending: chapterSummary.pending,
+    tests: testSummary.total,
+    testExpected: testSummary.expected,
+    testSubmitted: testSummary.submitted,
+    testPending: testSummary.pending,
+    studentsWithTests: sortedRows.filter((row) => (row.testRecords || []).length > 0).length,
+    studentsWithPendingTests: sortedRows.filter(
+      (row) => (row.testRecords || []).some((record) => !record?.submitted),
+    ).length,
+    hasTests,
   };
   const headerOptions = {
     fromDate,
@@ -462,22 +604,22 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
 
   if (sortedRows.length) {
     autoTable(doc, {
-      startY: 74,
+      startY: hasTests ? 78 : 74,
       margin: { top: 16, right: 10, bottom: 14, left: 10 },
       head: [[
         '#',
         'Student / ID / cohort',
         'Status / test progress',
-        'Submitted work (subject - sheet/chapter - Qs)',
+        'Submitted work (tests / subjects / sheets - Qs or marks)',
         'Pending / not submitted',
         'Exempt subjects',
       ]],
       body: sortedRows.map((row, index) => [
         index + 1,
         `${row.studentName || '-'}\n${row.studentId || '-'}\n${row.batch || '-'} · ${row.group || '-'}`,
-        statusAndProgressFor(row),
+        statusAndProgressFor(row, hasTests),
         submittedWorkFor(row, subjects).join('\n') || 'No submission in selected period',
-        pendingDetailsFor(row, subjects),
+        pendingDetailsFor(row, subjects, hasTests),
         exemptionDetailsFor(row),
       ]),
       theme: 'grid',
@@ -537,17 +679,17 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
     });
   }
 
-  if (chapterSummary.items.length) {
+  if (assignmentSummary.items.length) {
     doc.addPage();
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(11);
     doc.setTextColor(15, 23, 42);
-    doc.text('Chapter / Test Summary', 10, 18);
+    doc.text(hasTests ? 'Test Summary' : 'Chapter / Test Summary', 10, 18);
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(7);
     doc.setTextColor(100, 116, 139);
     doc.text(
-      `${chapterSummary.total} chapter(s) / test(s) · Submitted records: ${chapterSummary.submitted}/${chapterSummary.expected} · Pending records: ${chapterSummary.pending}`,
+      `${assignmentSummary.total} ${hasTests ? 'test(s)' : 'chapter(s) / test(s)'} · Submitted records: ${assignmentSummary.submitted}/${assignmentSummary.expected} · Pending records: ${assignmentSummary.pending}`,
       10,
       23,
     );
@@ -558,22 +700,22 @@ export function downloadSolvedQuestionsPdf(rows, options = {}) {
       head: [[
         '#',
         'Subject',
-        'Chapter / Test',
+        hasTests ? 'Test' : 'Chapter / Test',
         'Target Qs',
         'Expected students',
         'Submitted',
         'Pending',
         'Rate',
       ]],
-      body: chapterSummary.items.map((chapter, index) => [
+      body: assignmentSummary.items.map((item, index) => [
         index + 1,
-        chapter.subject || '-',
-        chapter.chapterName || '-',
-        chapter.targetQuestions ?? '-',
-        chapter.expectedCount ?? 0,
-        chapter.submittedCount ?? 0,
-        chapter.notSubmittedCount ?? 0,
-        `${chapter.submissionRate ?? 0}%`,
+        item.subject || '-',
+        item.title || item.chapterName || '-',
+        item.targetQuestions ?? '-',
+        item.expectedCount ?? 0,
+        item.submittedCount ?? 0,
+        item.notSubmittedCount ?? 0,
+        `${item.submissionRate ?? 0}%`,
       ]),
       theme: 'grid',
       styles: {
