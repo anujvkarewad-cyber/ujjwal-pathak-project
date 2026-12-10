@@ -1,7 +1,7 @@
 // React Query hooks. All pages/components consume data via these hooks.
 // Swapping to Google Apps Script requires zero changes here — only api/config.js.
 
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useMutation, useQueryClient, useInfiniteQuery } from "@tanstack/react-query";
 import * as studentsApi from "./students";
 import * as dashboardApi from "./dashboard";
 import * as trackerApi from "./tracker";
@@ -13,6 +13,7 @@ import * as mentorApi from "./mentor";
 import * as feedbackApi from "./feedback";
 import * as studentAdminApi from "./studentAdmin";
 import * as exemptionsApi from "./exemptions";
+import * as studentActivityApi from "./studentActivity";
 
 // ── Students ────────────────────────────────────────────────────────────
 export const useStudents = ({ enabled = true } = {}) =>
@@ -27,6 +28,36 @@ export const useStudent = (id) =>
     queryKey: ["student", id],
     queryFn: () => studentsApi.getStudentById(id),
     enabled: !!id,
+  });
+
+export const useStudentActivity = (id) =>
+  useQuery({
+    queryKey: ["student-activity", id],
+    queryFn: () => studentActivityApi.getStudentActivity(id),
+    enabled: !!id,
+    staleTime: 30000,
+  });
+
+export const useStudentTrackerHistory = (id) =>
+  useInfiniteQuery({
+    queryKey: ["student-history", id, "tracker"],
+    queryFn: ({ pageParam }) =>
+      studentActivityApi.getStudentHistory(id, "tracker", pageParam),
+    initialPageParam: null,
+    getNextPageParam: (lastPage) => lastPage?.nextBefore || undefined,
+    enabled: !!id,
+    staleTime: 30000,
+  });
+
+export const useStudentSolvedHistory = (id) =>
+  useInfiniteQuery({
+    queryKey: ["student-history", id, "solved"],
+    queryFn: ({ pageParam }) =>
+      studentActivityApi.getStudentHistory(id, "solved", pageParam),
+    initialPageParam: null,
+    getNextPageParam: (lastPage) => lastPage?.nextBefore || undefined,
+    enabled: !!id,
+    staleTime: 30000,
   });
 
 export const useAddMentorNote = () => {
