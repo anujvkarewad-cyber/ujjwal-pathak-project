@@ -647,6 +647,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
         statusFilter,
         search: search.trim(),
         subjects: SOLVED_QUESTION_SUBJECTS,
+        chapters: data?.chapters || [],
       });
     } catch (err) {
       toast.error(err?.message || 'Could not generate PDF report.');

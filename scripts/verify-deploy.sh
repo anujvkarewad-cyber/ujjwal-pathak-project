@@ -97,6 +97,8 @@ else
                 "Solved Questions & Chapters" \
                 "sq-export-pdf" \
                 "Export PDF" \
+                "Chapter / Test Summary" \
+                "Chap. submitted" \
                 "Student-wise Submission Details" \
                 "Submitted work" \
                 "Submission Sheet Details" \
