@@ -2719,10 +2719,19 @@ def _chapter_applies_to_student(chapter: dict, account_batch: str, account_group
     if not any(b.lower() in {"", "all", "all batches"} or b == account_batch for b in chap_batches):
         return False
     subj = str(chapter.get("subject") or "").strip()
-    if subj and not _subject_applicable_to_group(subj, account_group):
-        return False
     chap_groups = _chapter_groups_list(chapter)
     chap_grp_buckets = {_chapter_group_bucket(g) for g in chap_groups}
+    has_explicit_cohort = (
+        bool(chapter.get("exclusiveGroup"))
+        or any(b.lower() not in {"", "all", "all batches"} for b in chap_batches)
+        or any(g != "all" for g in chap_grp_buckets)
+    )
+    # A mentor's explicit batch/group assignment is authoritative. Subject
+    # defaults only filter legacy assignments that target no specific cohort;
+    # otherwise a Group 1 assignment containing all eight subjects was silently
+    # reduced to four chapters in student-wise counts.
+    if subj and not has_explicit_cohort and not _subject_applicable_to_group(subj, account_group):
+        return False
     if "all" in chap_grp_buckets:
         return True
     is_exclusive = (
@@ -2858,8 +2867,9 @@ def _chapter_records_for_student(
     exempt_subjects: set[str],
     selected_chapter_doc: Optional[dict] = None,
     canonical_subject: str = "",
+    cohort_scoped: bool = False,
 ) -> list[dict]:
-    """Build the student-wise chapter/test status used by the mentor PDF report."""
+    """Build the student-wise solved-question chapter status used by the mentor PDF report."""
     records: list[dict] = []
     for chapter in chapters:
         if selected_chapter_doc and chapter.get("chapterId") != selected_chapter_doc.get("chapterId"):
@@ -2867,7 +2877,10 @@ def _chapter_records_for_student(
         subject = _canonical_solved_subject(chapter.get("subject"))
         if canonical_subject and subject != canonical_subject:
             continue
-        if not _chapter_applies_to_student(chapter, account_batch, account_group):
+        # In an exact batch/group workspace the chapter list has already been
+        # scoped to that cohort. Reuse it verbatim so the student denominator
+        # cannot drift from the visible chapter summary.
+        if not cohort_scoped and not _chapter_applies_to_student(chapter, account_batch, account_group):
             continue
         enriched = _enrich_mentor_chapter_doc(chapter)
         requires_proof = bool(enriched.get("hasAnswerKey") and enriched.get("requireProofForAnswer", True))
@@ -2890,98 +2903,6 @@ def _chapter_records_for_student(
             "proofUrl": proof_url if submitted else "",
             "mentorProofUrl": _resolve_mentor_proof_url(proof_url) if submitted and proof_url else "",
             "notes": str((matched or {}).get("notes") or "") if submitted else "",
-        })
-    return records
-
-
-def _test_group_matches_report_scope(
-    test_group: dict,
-    requested_batch: str,
-    requested_group: str,
-    canonical_subject: str = "",
-) -> bool:
-    """Match a grouped mentor test to the solved report's current cohort filters."""
-    if not test_group.get("published") or not test_group.get("knownAudience"):
-        return False
-    wanted_batch = str(requested_batch or "All Batches").strip().lower()
-    test_batch = str(test_group.get("batch") or "").strip().lower()
-    if (
-        wanted_batch not in {"", "all", "all batches"}
-        and test_batch not in {"", "all", "all batches"}
-        and test_batch != wanted_batch
-    ):
-        return False
-    wanted_group = _chapter_group_bucket(requested_group)
-    test_group_bucket = _chapter_group_bucket(
-        test_group.get("audienceBucket") or test_group.get("audienceGroup")
-    )
-    if wanted_group != "all" and test_group_bucket not in {"all", wanted_group}:
-        return False
-    if canonical_subject and _canonical_solved_subject(test_group.get("subject")) != canonical_subject:
-        return False
-    return True
-
-
-def _test_group_for_report_roster(
-    test_group: dict,
-    eligible_ids: set[str],
-    exemptions_by_student: dict[str, set[str]],
-) -> Optional[dict]:
-    """Keep a test's real assignments, limited to this report's visible cohort.
-
-    The submissions screen intentionally shows unknown/no-access scopes so the
-    mentor can repair them. This PDF must instead reconcile exactly with its own
-    student rows, and must not turn an exempt subject into pending test work.
-    """
-    test_subject = _canonical_solved_subject(test_group.get("subject"))
-    submitted = [
-        row for row in test_group.get("submitted") or []
-        if row.get("studentId") in eligible_ids
-    ]
-    submitted_ids = {row.get("studentId") for row in submitted}
-    pending = [
-        row for row in test_group.get("notSubmitted") or []
-        if row.get("studentId") in eligible_ids
-        and row.get("studentId") not in submitted_ids
-        and test_subject not in exemptions_by_student.get(row.get("studentId"), set())
-    ]
-    if not submitted and not pending:
-        return None
-    return {
-        **test_group,
-        "submitted": submitted,
-        "notSubmitted": pending,
-        "audienceSize": len(submitted) + len(pending),
-    }
-
-
-def _test_records_for_student(test_groups: list[dict], student_id: str) -> list[dict]:
-    """Build one student's submitted/pending mentor-test records for the PDF."""
-    records: list[dict] = []
-    for group in test_groups:
-        submitted = next(
-            (row for row in group.get("submitted") or [] if row.get("studentId") == student_id),
-            None,
-        )
-        pending = any(
-            row.get("studentId") == student_id for row in group.get("notSubmitted") or []
-        )
-        if not submitted and not pending:
-            continue
-        records.append({
-            "testId": group.get("testId") or "",
-            "title": group.get("title") or "Untitled test",
-            "subject": group.get("subject") or "",
-            "kind": group.get("kind") or "",
-            "testDate": group.get("testDate") or "",
-            "questionCount": group.get("questionCount"),
-            "status": "submitted" if submitted else "pending",
-            "submitted": bool(submitted),
-            "submittedDate": str((submitted or {}).get("lastAt") or "")[:10],
-            "score": (submitted or {}).get("score"),
-            "total": (submitted or {}).get("total"),
-            "scorePct": (submitted or {}).get("scorePct"),
-            "attempts": int((submitted or {}).get("attempts") or 0),
         })
     return records
 
@@ -3780,9 +3701,6 @@ async def solved_questions_report(
     Strictly separate from Daily Study Tracker: reads exclusively from
     ``student_solved_sheets``, separating DT and GST into 8 canonical subjects
     and supporting mentor-created chapter completion tracking (`chapterId`).
-    The student-wise PDF also receives the cohort's actual published mentor-test
-    assignments from ``test_history.build_test_groups`` so solved/pending test
-    counts never come from unrelated solved-question chapter records.
     """
     today = datetime.now(IST).date()
     from_day = _parse_tracker_day(from_value) if from_value else today
@@ -3863,21 +3781,6 @@ async def solved_questions_report(
 
     attendance_map = await attendance_lib.attendance_index(db, from_day, to_day)
     requested_batch = str(batch or "All Batches").strip()
-
-    from routers.test_history import build_test_groups
-
-    published_test_count = await db[MENTOR_TESTS].count_documents({"published": True})
-    all_test_groups = await build_test_groups(db) if published_test_count and not selected_chapter_doc else []
-    scoped_test_groups = [
-        test_group
-        for test_group in all_test_groups
-        if _test_group_matches_report_scope(
-            test_group,
-            requested_batch,
-            group,
-            canonical_subject,
-        )
-    ]
     all_batches_seen: set[str] = set()
     window_days = [from_day + timedelta(days=offset) for offset in range((to_day - from_day).days + 1)]
 
@@ -3898,46 +3801,16 @@ async def solved_questions_report(
         all_batches_seen.add(account_batch)
         eligible_roster.append((sid, account, account_batch, account_group))
 
-    eligible_ids = {sid for sid, _account, _batch, _group in eligible_roster}
-    report_test_groups = [
-        report_group
-        for test_group in scoped_test_groups
-        if (report_group := _test_group_for_report_roster(
-            test_group,
-            eligible_ids,
-            exemptions_by_student,
-        )) is not None
+    report_chapters = [
+        ch for ch in all_chapters
+        if _chapter_matches_mentor_scope(ch, requested_batch, group)
     ]
-    test_summaries = [
-        {
-            "testId": test_group.get("testId") or "",
-            "subject": test_group.get("subject") or "",
-            "title": test_group.get("title") or "Untitled test",
-            "chapterName": test_group.get("title") or "Untitled test",
-            "testDate": test_group.get("testDate") or "",
-            "targetQuestions": test_group.get("questionCount"),
-            "batch": test_group.get("batch") or "",
-            "group": test_group.get("audienceGroup") or "",
-            "expectedCount": int(test_group.get("audienceSize") or 0),
-            "submittedCount": len(test_group.get("submitted") or []),
-            "notSubmittedCount": len(test_group.get("notSubmitted") or []),
-            "submissionRate": round(
-                (len(test_group.get("submitted") or []) / int(test_group.get("audienceSize") or 0)) * 100
-            ) if test_group.get("audienceSize") else 0,
-        }
-        for test_group in report_test_groups
-    ]
-    test_summary_counts = {
-        "total": len(test_summaries),
-        "expected": sum(item["expectedCount"] for item in test_summaries),
-        "submitted": sum(item["submittedCount"] for item in test_summaries),
-        "pending": sum(item["notSubmittedCount"] for item in test_summaries),
-    }
-
+    exact_cohort_scope = (
+        requested_batch not in {"", "All", "All Batches"}
+        and _chapter_group_bucket(group) != "all"
+    )
     chapters_summary: list[dict] = []
-    for ch in all_chapters:
-        if not _chapter_matches_mentor_scope(ch, requested_batch, group):
-            continue
+    for ch in report_chapters:
         enriched_ch = _enrich_mentor_chapter_doc(ch)
         ch_req_proof = bool(enriched_ch.get("hasAnswerKey") and enriched_ch.get("requireProofForAnswer", True))
         ch_expected = 0
@@ -3948,7 +3821,7 @@ async def solved_questions_report(
                 continue
             if not _matches_group_filter(acc_group, group):
                 continue
-            if not _chapter_applies_to_student(ch, acc_batch, acc_group):
+            if not exact_cohort_scope and not _chapter_applies_to_student(ch, acc_batch, acc_group):
                 continue
             if _canonical_solved_subject(ch.get("subject")) in exemptions_by_student.get(sid, set()):
                 continue
@@ -4149,14 +4022,88 @@ async def solved_questions_report(
             status = "exempt"
 
         student_chapter_records = _chapter_records_for_student(
-            all_chapters,
+            report_chapters,
             all_subs_by_student.get(sid, []),
             account_batch,
             account_group,
             student_exempt_subjects,
             selected_chapter_doc,
             canonical_subject,
+            exact_cohort_scope,
         )
+        if student_chapter_records:
+            # Assigned chapters are the authoritative solved-question work for
+            # this report. Daily subject rollups can omit chapter submissions,
+            # cap a subject at 500, or include unrelated sheets; none of those
+            # may change the per-chapter counts shown in the page and PDF.
+            not_expected = False
+            applicable_subjects = [
+                subj for subj in SOLVED_QUESTION_SUBJECTS
+                if any(record.get("subject") == subj for record in student_chapter_records)
+            ]
+            applicable_exempt_subjects = [
+                subj for subj in applicable_subjects if subj in student_exempt_subjects
+            ]
+            required_subjects = [
+                subj for subj in applicable_subjects if subj not in student_exempt_subjects
+            ]
+            exemption_status = (
+                "Fully exempt" if applicable_subjects and not required_subjects
+                else "Partially exempt" if applicable_exempt_subjects
+                else "Not exempt"
+            )
+            by_subject = {subj: 0 for subj in SOLVED_QUESTION_SUBJECTS}
+            subjects_logged_set = set()
+            sheets = []
+            submitted_days_set = set()
+            for record in student_chapter_records:
+                if not record.get("submitted"):
+                    continue
+                subj = record["subject"]
+                by_subject[subj] = by_subject.get(subj, 0) + int(record.get("questionsSolved") or 0)
+                subjects_logged_set.add(subj)
+                submitted_day = _parse_tracker_day(record.get("submittedDate") or "")
+                if submitted_day:
+                    submitted_days_set.add(submitted_day)
+                sheets.append({
+                    "date": record.get("submittedDate") or "",
+                    "subject": subj,
+                    "chapterId": record.get("chapterId") or "",
+                    "count": int(record.get("questionsSolved") or 0),
+                    "sheetName": record.get("chapterName") or "",
+                    "proofUrl": record.get("proofUrl") or "",
+                    "mentorProofUrl": record.get("mentorProofUrl") or "",
+                    "notes": record.get("notes") or "",
+                })
+            total_solved_all = sum(by_subject.values())
+            selected_solved = by_subject.get(canonical_subject, 0) if canonical_subject else total_solved_all
+            has_selected_subject = bool(subjects_logged_set)
+            if has_selected_subject:
+                status = "submitted"
+            elif status in {"submitted", "logged_other"}:
+                status = "not_submitted"
+            if exemption_status == "Fully exempt" and status != "submitted":
+                status = "exempt"
+            pending_subjects = [
+                subj for subj in required_subjects if subj not in subjects_logged_set
+            ]
+            submitted_subjects = [
+                subj for subj in required_subjects if subj in subjects_logged_set
+            ]
+            exempt_subjects = applicable_exempt_subjects
+
+        latest_proof = ""
+        if chapter_match and chapter_match.get("proofUrl"):
+            latest_proof = str(chapter_match.get("proofUrl") or "")
+        else:
+            for sheet in sheets:
+                if sheet.get("proofUrl"):
+                    latest_proof = str(sheet.get("proofUrl") or "")
+            if not latest_proof:
+                for d_entry in reversed(daily_entries):
+                    if d_entry.get("proofUrl"):
+                        latest_proof = d_entry.get("proofUrl") or ""
+                        break
 
         if not not_expected:
             for subj in SOLVED_QUESTION_SUBJECTS:
@@ -4168,15 +4115,6 @@ async def solved_questions_report(
                     1 for s in sheets if s.get("subject") == subj and s.get("proofUrl")
                 )
                 subject_totals[subj]["sheetsUploaded"] += subj_sheets
-
-        latest_proof = ""
-        if chapter_match and chapter_match.get("proofUrl"):
-            latest_proof = str(chapter_match.get("proofUrl") or "")
-        else:
-            for d_entry in reversed(daily_entries):
-                if d_entry.get("proofUrl"):
-                    latest_proof = d_entry.get("proofUrl") or ""
-                    break
 
         items.append({
             "studentId": sid,
@@ -4208,7 +4146,6 @@ async def solved_questions_report(
             "exemptionStatus": exemption_status,
             "sheets": sheets,
             "chapterRecords": student_chapter_records,
-            "testRecords": _test_records_for_student(report_test_groups, sid),
             "chapterSubmission": chapter_match,
             "latestProofUrl": latest_proof,
             "latestMentorProofUrl": _resolve_mentor_proof_url(latest_proof) if latest_proof else "",
@@ -4263,8 +4200,6 @@ async def solved_questions_report(
         "selectedChapterId": requested_chapter_id,
         "selectedChapter": selected_chapter_summary,
         "chapters": chapters_summary,
-        "tests": test_summaries,
-        "testSummary": test_summary_counts,
         "subjects": list(SOLVED_QUESTION_SUBJECTS),
         "batches": ["All Batches"] + sorted(all_batches_seen),
         "summary": {
@@ -4279,10 +4214,6 @@ async def solved_questions_report(
             "submissionRate": rate,
             "totalQuestionsSolved": total_questions,
             "totalSheetsUploaded": total_sheets,
-            "testCount": test_summary_counts["total"],
-            "testExpectedCount": test_summary_counts["expected"],
-            "testSubmittedCount": test_summary_counts["submitted"],
-            "testPendingCount": test_summary_counts["pending"],
         },
         "subjectTotals": [subject_totals[s] for s in SOLVED_QUESTION_SUBJECTS],
         "items": items,
