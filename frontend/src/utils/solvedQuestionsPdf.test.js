@@ -5,7 +5,7 @@ import { downloadSolvedQuestionsPdf } from './solvedQuestionsPdf';
 jest.mock('jspdf', () => jest.fn());
 jest.mock('jspdf-autotable', () => jest.fn());
 
-function createDoc(pages = 3) {
+function createDoc(pages = 4) {
   return {
     internal: {
       pageSize: {
@@ -39,7 +39,7 @@ beforeEach(() => {
   autoTable.mockReset();
 });
 
-test('Group 1 PDF shows only Group 1 subjects and systematic submitted/pending details', () => {
+test('Group 1 PDF opens with student-wise submitted work, named pending chapters, and exemptions', () => {
   const rows = [
     {
       studentId: 'UMP1002',
@@ -55,6 +55,9 @@ test('Group 1 PDF shows only Group 1 subjects and systematic submitted/pending d
       totalSolved: 0,
       bySubject: {},
       sheets: [],
+      chapterRecords: [
+        { chapterId: 'A', subject: 'Accounts', chapterName: 'Accounts Ch 1', status: 'exempt', submitted: false, exempt: true },
+      ],
     },
     {
       studentId: 'UMP1003',
@@ -73,10 +76,18 @@ test('Group 1 PDF shows only Group 1 subjects and systematic submitted/pending d
         {
           date: '2026-12-10',
           subject: 'DT',
+          chapterId: 'SQCH-DT-4',
           count: 14,
           sheetName: 'Ch 4 — PGBP',
           proofUrl: '/api/proof-file?fileId=dtDriveFile123',
         },
+      ],
+      chapterRecords: [
+        { chapterId: 'SQCH-DT-4', subject: 'DT', chapterName: 'Ch 4 — PGBP', status: 'submitted', submitted: true, questionsSolved: 14, submittedDate: '2026-12-10' },
+        { chapterId: 'SQCH-DT-5', subject: 'DT', chapterName: 'Ch 5 — Capital Gains', status: 'pending', submitted: false },
+        { chapterId: 'SQCH-ACC-1', subject: 'Accounts', chapterName: 'Accounts Ch 1 — Basics', status: 'pending', submitted: false },
+        { chapterId: 'SQCH-LAW-1', subject: 'Law', chapterName: 'Law Ch 1 — Basics', status: 'pending', submitted: false },
+        { chapterId: 'SQCH-GST-1', subject: 'GST', chapterName: 'GST Ch 1 — ITC', status: 'pending', submitted: false },
       ],
     },
     {
@@ -108,76 +119,54 @@ test('Group 1 PDF shows only Group 1 subjects and systematic submitted/pending d
 
   expect(filename).toBe('solved-questions-report-2026-12-10-to-2026-12-12.pdf');
   expect(doc.save).toHaveBeenCalledWith(filename);
-  expect(autoTable).toHaveBeenCalledTimes(3);
+  expect(autoTable).toHaveBeenCalledTimes(2);
 
-  const reportTable = autoTable.mock.calls[0][1];
-  expect(reportTable.head[0]).toEqual(expect.arrayContaining([
-    'Student',
-    'Student ID',
-    'Batch / Group',
-    'Status / exemption',
-    'Acc',
-    'Law',
-    'DT',
-    'GST',
-    'Submitted subjects',
-    'Pending subjects',
-    'Exempt subjects',
-    'Qs',
-    'Sheets',
-  ]));
-  expect(reportTable.head[0]).not.toEqual(expect.arrayContaining(['Cost', 'Audit', 'FM', 'SM']));
-
-  const partial = reportTable.body.find((row) => row[2] === 'UMP1001');
-  expect(partial[4]).toBe('Not Submitted\nPartially exempt');
-  expect(partial.slice(5, 9)).toEqual(['P', 'E', 'P', 'P']);
-  expect(partial[9]).toBe('-');
-  expect(partial[10]).toBe('Accounts, DT, GST');
-  expect(partial[11]).toBe('Law');
-  expect(partial[12]).toBe(0);
-  expect(partial[13]).toBe(0);
-
-  const fullyExempt = reportTable.body.find((row) => row[2] === 'UMP1002');
-  expect(fullyExempt[4]).toBe('Exempt\nFully exempt');
-  expect(fullyExempt.slice(5, 9)).toEqual(['E', 'E', 'E', 'E']);
-  expect(fullyExempt[9]).toBe('-');
-  expect(fullyExempt[10]).toBe('-');
-  expect(fullyExempt[11]).toBe('Accounts, Law, DT, GST');
-
-  const submitted = reportTable.body.find((row) => row[2] === 'UMP1003');
-  expect(submitted.slice(5, 9)).toEqual(['P', 'P', 'S', 'P']);
-  expect(submitted[9]).toBe('DT');
-  expect(submitted[10]).toBe('Accounts, Law, GST');
-  expect(submitted[11]).toBe('-');
-  expect(submitted[12]).toBe(14);
-  expect(submitted[13]).toBe(1);
-
-  const detailTable = autoTable.mock.calls[1][1];
-  expect(detailTable.head[0]).toEqual([
+  const studentTable = autoTable.mock.calls[0][1];
+  expect(studentTable.head[0]).toEqual([
     '#',
-    'Student / ID',
+    'Student / ID / cohort',
     'Status / exemption',
     'Submitted work (subject - sheet/chapter - Qs)',
     'Pending / not submitted',
     'Exempt subjects',
   ]);
-  const submittedDetail = detailTable.body.find((row) => String(row[1]).includes('UMP1003'));
-  expect(submittedDetail[2]).toBe('Submitted\nNot exempt');
-  expect(submittedDetail[3]).toBe([
+  expect(studentTable.head[0].join(' ')).not.toMatch(/Acc|Cost|Audit|FM|SM/);
+
+  const submitted = studentTable.body.find((row) => String(row[1]).includes('UMP1003'));
+  expect(submitted[1]).toBe('Submitter\nUMP1003\nAfter Result Batch 1 · Group 1');
+  expect(submitted[2]).toBe('Submitted\nNot exempt');
+  expect(submitted[3]).toBe([
     'TOTAL: 1 subject | 14 Qs | 1 sheet',
     'DT | 14 Qs | 1 sheet',
     '  - Ch 4 — PGBP: 14 Qs (10 Dec 2026)',
   ].join('\n'));
-  expect(submittedDetail[4]).toBe(['PENDING: 3 subjects', '  - Accounts', '  - Law', '  - GST'].join('\n'));
-  expect(submittedDetail[5]).toBe('None');
+  expect(submitted[4]).toBe([
+    'PENDING: 4 chapters/tests',
+    'DT | 1 chapter/test',
+    '  - Ch 5 — Capital Gains',
+    'Accounts | 1 chapter/test',
+    '  - Accounts Ch 1 — Basics',
+    'Law | 1 chapter/test',
+    '  - Law Ch 1 — Basics',
+    'GST | 1 chapter/test',
+    '  - GST Ch 1 — ITC',
+  ].join('\n'));
+  expect(submitted[5]).toBe('None');
 
-  const partialDetail = detailTable.body.find((row) => String(row[1]).includes('UMP1001'));
-  expect(partialDetail[3]).toBe('No submission in selected period');
-  expect(partialDetail[4]).toBe(['PENDING: 3 subjects', '  - Accounts', '  - DT', '  - GST'].join('\n'));
-  expect(partialDetail[5]).toBe(['EXEMPT: 1 subject', '  - Law'].join('\n'));
+  const fullyExempt = studentTable.body.find((row) => String(row[1]).includes('UMP1002'));
+  expect(fullyExempt[2]).toBe('Exempt\nFully exempt');
+  expect(fullyExempt[3]).toBe('No submission in selected period');
+  expect(fullyExempt[4]).toBe('None');
+  expect(fullyExempt[5]).toBe('EXEMPT: 4 subjects\n  - Accounts\n  - Law\n  - DT\n  - GST');
+
+  const partial = studentTable.body.find((row) => String(row[1]).includes('UMP1001'));
+  expect(partial[2]).toBe('Not Submitted\nPartially exempt');
+  expect(partial[4]).toBe('PENDING SUBJECTS: 3\n  - Accounts\n  - DT\n  - GST');
+  expect(partial[5]).toBe('EXEMPT: 1 subject\n  - Law');
 
   const textCalls = doc.text.mock.calls.map((call) => call[0]);
   expect(textCalls).toEqual(expect.arrayContaining([
+    'Solved Questions - Student-wise Submission Report',
     'STUDENTS',
     'CHAPTERS / TESTS',
     'CHAP. SUBMITTED',
@@ -186,23 +175,17 @@ test('Group 1 PDF shows only Group 1 subjects and systematic submitted/pending d
     'STUDENTS PENDING',
     'QUESTIONS SOLVED',
     'SHEETS UPLOADED',
-    'Student-wise Submission Details',
     'Submission Sheet Details',
   ]));
   expect(textCalls.some((text) => String(text).includes('Search: UMP'))).toBe(true);
-  expect(textCalls.some((text) => String(text).includes('Page 1 of 3'))).toBe(true);
+  expect(textCalls.some((text) => String(text).includes('Page 1 of 4'))).toBe(true);
 
   const statusCell = { raw: 'Not Submitted\nPartially exempt', styles: {} };
-  reportTable.didParseCell({ section: 'body', column: { index: 4 }, cell: statusCell });
+  studentTable.didParseCell({ section: 'body', column: { index: 2 }, cell: statusCell });
   expect(statusCell.styles.fillColor).toEqual([255, 228, 230]);
   expect(statusCell.styles.textColor).toEqual([190, 18, 60]);
 
-  const exemptCell = { raw: 'E', styles: {} };
-  reportTable.didParseCell({ section: 'body', column: { index: 6 }, cell: exemptCell });
-  expect(exemptCell.styles.fillColor).toEqual([237, 233, 254]);
-  expect(exemptCell.styles.textColor).toEqual([109, 40, 217]);
-
-  const sheetTable = autoTable.mock.calls[2][1];
+  const sheetTable = autoTable.mock.calls[1][1];
   expect(sheetTable.head[0]).toEqual(['#', 'Student', 'Student ID', 'Date', 'Subject', 'Qs', 'Sheet / Topic', 'Proof']);
   expect(sheetTable.body[0][1]).toBe('Submitter');
   expect(sheetTable.body[0][2]).toBe('UMP1003');
@@ -222,7 +205,7 @@ test('Group 1 PDF shows only Group 1 subjects and systematic submitted/pending d
   });
 });
 
-test('Group 2 PDF derives submitted and pending subjects from sheet data when arrays are absent', () => {
+test('Group 2 student-wise PDF derives submitted and pending subjects from sheet data when arrays are absent', () => {
   downloadSolvedQuestionsPdf([
     {
       studentId: 'UMP2002',
@@ -249,27 +232,20 @@ test('Group 2 PDF derives submitted and pending subjects from sheet data when ar
     group: 'Group 2',
   });
 
-  const reportTable = autoTable.mock.calls[0][1];
-  expect(reportTable.head[0].slice(5, 9)).toEqual(['Cost', 'Audit', 'FM', 'SM']);
-  expect(reportTable.head[0]).not.toEqual(expect.arrayContaining(['Acc', 'Law', 'DT', 'GST']));
-  const row = reportTable.body[0];
-  expect(row[4]).toBe('Submitted\nPartially exempt');
-  expect(row.slice(5, 9)).toEqual(['P', 'E', 'S', 'P']);
-  expect(row[9]).toBe('FM');
-  expect(row[10]).toBe('Costing, SM');
-  expect(row[11]).toBe('Audit');
-
-  const detailTable = autoTable.mock.calls[1][1];
-  expect(detailTable.body[0][3]).toBe([
+  const studentTable = autoTable.mock.calls[0][1];
+  const row = studentTable.body[0];
+  expect(row[2]).toBe('Submitted\nPartially exempt');
+  expect(row[3]).toBe([
     'TOTAL: 1 subject | 5 Qs | 1 sheet',
     'FM | 5 Qs | 1 sheet',
     '  - FM Practice Sheet: 5 Qs (10 Dec 2026)',
   ].join('\n'));
-  expect(detailTable.body[0][4]).toBe(['PENDING: 2 subjects', '  - Costing', '  - SM'].join('\n'));
-  expect(detailTable.body[0][5]).toBe(['EXEMPT: 1 subject', '  - Audit'].join('\n'));
+  expect(row[4]).toBe('PENDING SUBJECTS: 2\n  - Costing\n  - SM');
+  expect(row[5]).toBe('EXEMPT: 1 subject\n  - Audit');
+  expect(row.join(' ')).not.toMatch(/Accounts|Law|DT|GST/);
 });
 
-test('PDF groups multiple submitted sheets by subject with a clear total and one line per sheet', () => {
+test('PDF groups multiple submitted sheets by subject and includes chapter records without double-counting', () => {
   downloadSolvedQuestionsPdf([
     {
       studentId: 'UMP3001',
@@ -282,9 +258,27 @@ test('PDF groups multiple submitted sheets by subject with a clear total and one
       totalSolved: 32,
       bySubject: { DT: 24, GST: 8 },
       sheets: [
-        { date: '2026-12-10', subject: 'DT', count: 14, sheetName: 'Ch 4 — PGBP' },
-        { date: '2026-12-10', subject: 'DT', count: 10, sheetName: 'Ch 5 — Capital Gains' },
+        { date: '2026-12-10', subject: 'DT', chapterId: 'DT4', count: 14, sheetName: 'Ch 4 — PGBP' },
+        { date: '2026-12-10', subject: 'DT', chapterId: 'DT5', count: 10, sheetName: 'Ch 5 — Capital Gains' },
         { date: '2026-12-11', subject: 'GST', count: 8, sheetName: 'ITC Practice' },
+      ],
+      chapterRecords: [
+        { chapterId: 'DT4', subject: 'DT', chapterName: 'Ch 4 — PGBP', status: 'submitted', submitted: true, questionsSolved: 14, submittedDate: '2026-12-10' },
+      ],
+    },
+    {
+      studentId: 'UMP3002',
+      studentName: 'Chapter Only Student',
+      batch: 'After Result Batch 1',
+      group: 'Group 1',
+      status: 'submitted',
+      applicableSubjects: ['Accounts', 'Law', 'DT', 'GST'],
+      exemptSubjects: [],
+      totalSolved: 12,
+      bySubject: { DT: 12 },
+      sheets: [],
+      chapterRecords: [
+        { chapterId: 'DT6', subject: 'DT', chapterName: 'Ch 6 — Advance Tax', status: 'submitted', submitted: true, questionsSolved: 12, submittedDate: '2026-12-11' },
       ],
     },
   ], {
@@ -293,12 +287,11 @@ test('PDF groups multiple submitted sheets by subject with a clear total and one
     group: 'Group 1',
   });
 
-  const reportTable = autoTable.mock.calls[0][1];
-  expect(reportTable.body[0][9]).toBe('DT, GST');
-  expect(reportTable.body[0][10]).toBe('Accounts, Law');
-
-  const detailTable = autoTable.mock.calls[1][1];
-  expect(detailTable.body[0][3]).toBe([
+  expect(autoTable).toHaveBeenCalledTimes(2);
+  const studentTable = autoTable.mock.calls[0][1];
+  const multiSheet = studentTable.body.find((row) => String(row[1]).includes('UMP3001'));
+  const chapterOnly = studentTable.body.find((row) => String(row[1]).includes('UMP3002'));
+  expect(multiSheet[3]).toBe([
     'TOTAL: 2 subjects | 32 Qs | 3 sheets',
     'DT | 24 Qs | 2 sheets',
     '  - Ch 4 — PGBP: 14 Qs (10 Dec 2026)',
@@ -306,10 +299,15 @@ test('PDF groups multiple submitted sheets by subject with a clear total and one
     'GST | 8 Qs | 1 sheet',
     '  - ITC Practice: 8 Qs (11 Dec 2026)',
   ].join('\n'));
-  expect(detailTable.body[0][4]).toBe(['PENDING: 2 subjects', '  - Accounts', '  - Law'].join('\n'));
+  expect(multiSheet[4]).toBe('PENDING SUBJECTS: 2\n  - Accounts\n  - Law');
+  expect(chapterOnly[3]).toBe([
+    'TOTAL: 1 subject | 12 Qs | 1 sheet',
+    'DT | 12 Qs | 1 sheet',
+    '  - Ch 6 — Advance Tax: 12 Qs (11 Dec 2026)',
+  ].join('\n'));
 });
 
-test('Chapter summary shows total, submitted and pending records and respects Group 1 scope', () => {
+test('Chapter summary follows the student-wise table and respects Group 1 scope', () => {
   downloadSolvedQuestionsPdf([
     {
       studentId: 'UMP4001',
@@ -366,7 +364,8 @@ test('Chapter summary shows total, submitted and pending records and respects Gr
     ],
   });
 
-  expect(autoTable).toHaveBeenCalledTimes(4);
+  expect(autoTable).toHaveBeenCalledTimes(3);
+  expect(autoTable.mock.calls[0][1].head[0][1]).toBe('Student / ID / cohort');
   const chapterTable = autoTable.mock.calls[1][1];
   expect(chapterTable.head[0]).toEqual([
     '#',
@@ -386,10 +385,9 @@ test('Chapter summary shows total, submitted and pending records and respects Gr
   expect(textCalls).toContain('Chapter / Test Summary');
   expect(textCalls.some((text) => String(text).includes('Submitted records: 3/6'))).toBe(true);
   expect(textCalls.some((text) => String(text).includes('Pending records: 3'))).toBe(true);
-  expect(textCalls).toContain('3/6');
 });
 
-test('Both Groups PDF shows all 8 subjects and all scoped chapters', () => {
+test('Both Groups student-wise PDF includes all eight pending subjects and all scoped chapters', () => {
   downloadSolvedQuestionsPdf([
     {
       studentId: 'UMP5001',
@@ -415,9 +413,18 @@ test('Both Groups PDF shows all 8 subjects and all scoped chapters', () => {
     ],
   });
 
-  const reportTable = autoTable.mock.calls[0][1];
-  expect(reportTable.head[0].slice(5, 13)).toEqual(['Acc', 'Law', 'DT', 'GST', 'Cost', 'Audit', 'FM', 'SM']);
-  expect(reportTable.body[0].slice(5, 13)).toEqual(['P', 'P', 'P', 'P', 'P', 'P', 'P', 'P']);
+  const studentTable = autoTable.mock.calls[0][1];
+  expect(studentTable.body[0][4]).toBe([
+    'PENDING SUBJECTS: 8',
+    '  - Accounts',
+    '  - Law',
+    '  - DT',
+    '  - GST',
+    '  - Costing',
+    '  - Audit',
+    '  - FM',
+    '  - SM',
+  ].join('\n'));
 
   const chapterTable = autoTable.mock.calls[1][1];
   expect(chapterTable.body).toHaveLength(2);

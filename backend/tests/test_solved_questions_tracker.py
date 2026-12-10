@@ -429,6 +429,27 @@ def test_mentor_chapter_creation_and_per_chapter_submission_tracking(client, men
     assert by_sid["UMP1003"]["status"] == "not_submitted"
     assert by_sid["UMP1004"]["status"] == "not_submitted"
 
+    # Student-wise PDF data: every applicable chapter keeps its exact name and status.
+    rep_all = client.get(
+        f"/api/student-dashboard/solved-questions-report?from={today.isoformat()}&to={today.isoformat()}",
+        headers=mentor_headers,
+    )
+    assert rep_all.status_code == 200, rep_all.text
+    all_by_sid = {row["studentId"]: row for row in rep_all.json()["items"]}
+    ump1001_records = {row["chapterId"]: row for row in all_by_sid["UMP1001"]["chapterRecords"]}
+    assert ump1001_records[dt_ch1["chapterId"]]["status"] == "submitted"
+    assert ump1001_records[dt_ch1["chapterId"]]["chapterName"] == "Ch 4: Income under Head PGBP"
+    assert ump1001_records[dt_ch1["chapterId"]]["questionsSolved"] == 26
+    assert ump1001_records[dt_ch2["chapterId"]]["status"] == "submitted"
+    assert ump1001_records[gst_ch["chapterId"]]["status"] == "pending"
+    assert all_by_sid["UMP1002"]["chapterRecords"] == []
+    assert {row["status"] for row in all_by_sid["UMP1003"]["chapterRecords"]} == {"pending"}
+    assert {row["chapterName"] for row in all_by_sid["UMP1003"]["chapterRecords"]} == {
+        "Ch 4: Income under Head PGBP",
+        "Ch 5: Capital Gains",
+        "Ch 6: Input Tax Credit",
+    }
+
     # 5. Mentor deletes GST chapter
     del_res = client.delete(
         f"/api/student-dashboard/solved-question-chapters/{gst_ch['chapterId']}",

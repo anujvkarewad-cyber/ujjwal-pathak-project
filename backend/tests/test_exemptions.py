@@ -228,7 +228,7 @@ def test_solved_report_exports_pending_and_exempt_subjects(client, mentor_header
                     joinedOn=joined_on,
                 )
             )
-        await save_exemption(db, "UMP7709", ["DT"], updated_by="mentor")
+        await save_exemption(db, "UMP7709", ["DT", "Costing"], updated_by="mentor")
         await save_exemption(
             db,
             "UMP7710",

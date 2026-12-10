@@ -99,12 +99,11 @@ else
                 "Export PDF" \
                 "Chapter / Test Summary" \
                 "Chap. submitted" \
-                "Student-wise Submission Details" \
+                "Student-wise Submission Report" \
                 "Submitted work" \
                 "Submission Sheet Details" \
                 "Status / exemption" \
-                "Submitted subjects" \
-                "Pending subjects" \
+                "Pending / not submitted" \
                 "Exempt subjects"; do
     if [[ "$js" == *"$marker"* ]]; then ok "bundle includes '$marker'"; else bad "bundle is missing '$marker' — stale frontend is still serving"; fi
   done
