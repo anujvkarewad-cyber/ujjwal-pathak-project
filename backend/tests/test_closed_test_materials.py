@@ -36,7 +36,7 @@ def _test(test_id, title, now, *, start_delta=-2, end_delta=-1, batch=BATCH, gro
     }
 
 
-def test_closed_tests_stay_listed_but_only_their_paper_pair_enters_materials(client, mentor_headers):
+def test_closed_tests_stay_listed_but_only_their_paper_pair_enters_materials(client, mentor_headers, monkeypatch):
     imported = client.post(
         "/api/student-auth/import",
         headers=mentor_headers,
@@ -135,6 +135,35 @@ def test_closed_tests_stay_listed_but_only_their_paper_pair_enters_materials(cli
         assert {row["category"] for row in pair} == {"Mentor Tests"}
     answer_key = next(row for row in rows if row["testId"] == "CLOSED-SUBMITTED" and row["materialType"] == "answer-paper")
     assert answer_key["textContent"] == "Answer key: debit the asset account."
+
+    class DriveResponse:
+        status_code = 200
+        headers = {"Content-Type": "application/pdf"}
+
+        def iter_content(self, chunk_size=0):
+            yield b"%PDF-1.7\\nmock test paper\\n%%EOF"
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("routers.notes_inbox._drive_headers", lambda: {"Authorization": "Bearer test"})
+    monkeypatch.setattr("routers.student_dashboard.requests.get", lambda *args, **kwargs: DriveResponse())
+
+    # The closed QP has to be present in the visible virtual material rows and
+    # can then be streamed by the protected PDF endpoint.
+    closed_pdf = client.get("/api/student-dashboard/notes/file/qp-submitted", headers=student_headers)
+    assert closed_pdf.status_code == 200, closed_pdf.text
+    assert closed_pdf.content.startswith(b"%PDF-")
+
+    # Tests screen QPs must also open during an active window, before they are
+    # added to the closed-test Materials list.
+    active_pdf = client.get("/api/student-dashboard/notes/file/qp-open", headers=student_headers)
+    assert active_pdf.status_code == 200, active_pdf.text
+    assert active_pdf.content.startswith(b"%PDF-")
+
+    # An attachment from another group remains hidden.
+    hidden_pdf = client.get("/api/student-dashboard/notes/file/qp-other-group", headers=student_headers)
+    assert hidden_pdf.status_code == 404
 
 
 def test_materials_respects_the_student_makeup_shift_before_releasing_papers(client, mentor_headers):
