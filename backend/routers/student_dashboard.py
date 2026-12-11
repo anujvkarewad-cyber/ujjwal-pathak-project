@@ -4619,9 +4619,16 @@ async def _closed_test_materials_for_student(db, student_id: str, account: Optio
         description = f"Closed mentor test · {test_id}" if test_id else "Closed mentor test"
         for chapter_index, chapter in enumerate(chapters):
             for kind, label, url, text_content in resources:
+                # Include the Drive ID on these virtual rows. The protected PDF
+                # endpoint authorizes a file only when it belongs to a visible
+                # note/test material; without this field a closed-test paper
+                # rendered in the Tests/Materials viewer was always rejected.
+                drive_match = re.search(r"(?:/d/|[?&]id=)([A-Za-z0-9_-]{5,200})", url or "")
+                file_id = drive_match.group(1) if drive_match else ""
                 row = {
                     "id": f"mentor-test:{test_id}:{chapter_index}:{kind}",
                     "testId": test_id,
+                    "fileId": file_id,
                     "title": f"{title} — {label}",
                     "description": description,
                     "date": date,
