@@ -3394,7 +3394,37 @@ async def get_student_note_file(
 
     visible_notes = _notes_for_student(await _visible_materials(db, source_notes), account)
     visible_tests = await _closed_test_materials_for_student(db, sid, account)
-    if not any(str(row.get("fileId") or "").strip() == fid for row in visible_notes + visible_tests):
+    authorized_ids = {
+        str(row.get("fileId") or "").strip()
+        for row in visible_notes + visible_tests
+        if str(row.get("fileId") or "").strip()
+    }
+
+    # The Tests screen opens a paper while its test window is still open. Those
+    # QPs are not part of closed-test Materials yet, so checking only notes and
+    # closed materials incorrectly returned 404 (the viewer showed "Missing PDF").
+    # Authorize only published tests assigned to this student's batch/group and
+    # only their question paper while its normal, makeup-adjusted window is live.
+    if fid not in authorized_ids:
+        from routers.student_tests import matches_target, window_state
+
+        now = datetime.now(timezone.utc)
+        now_ms = int(now.timestamp() * 1000)
+        lockouts = await access_lib.off_intervals(db, sid, account)
+        async for test in db[MENTOR_TESTS].find({"published": True}).sort("createdAt", -1).limit(500):
+            if not matches_target(test, account):
+                continue
+            extra_minutes = access_lib.credit_for(lockouts, test, now)
+            student_view = access_lib.shifted_view(test, extra_minutes)
+            if window_state(student_view, now_ms) == "closed":
+                continue
+            paper_url = str(test.get("paper_url") or "").strip()
+            paper_id = re.search(r"(?:/d/|[?&]id=)([A-Za-z0-9_-]{5,200})", paper_url)
+            if paper_id and paper_id.group(1) == fid:
+                authorized_ids.add(fid)
+                break
+
+    if fid not in authorized_ids:
         raise HTTPException(status_code=404, detail="Document not found.")
 
     from routers.notes_inbox import DRIVE, _drive_headers
@@ -5079,16 +5109,13 @@ async def _closed_test_materials_for_student(db, student_id: str, account: Optio
         description = f"Closed mentor test · {test_id}" if test_id else "Closed mentor test"
         for chapter_index, chapter in enumerate(chapters):
             for kind, label, url, text_content in resources:
-                # Include the Drive ID on these virtual rows. The protected PDF
-                # endpoint authorizes a file only when it belongs to a visible
-                # note/test material; without this field a closed-test paper
-                # rendered in the Tests/Materials viewer was always rejected.
+                # Keep the Drive ID on virtual rows so protected PDF reads can
+                # verify the attachment against this student's visible materials.
                 drive_match = re.search(r"(?:/d/|[?&]id=)([A-Za-z0-9_-]{5,200})", url or "")
-                file_id = drive_match.group(1) if drive_match else ""
                 row = {
                     "id": f"mentor-test:{test_id}:{chapter_index}:{kind}",
                     "testId": test_id,
-                    "fileId": file_id,
+                    "fileId": drive_match.group(1) if drive_match else "",
                     "title": f"{title} — {label}",
                     "description": description,
                     "date": date,

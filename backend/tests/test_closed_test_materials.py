@@ -151,10 +151,20 @@ def test_closed_tests_stay_listed_but_only_their_paper_pair_enters_materials(cli
 
     monkeypatch.setattr("routers.notes_inbox._drive_headers", lambda: {"Authorization": "Bearer test"})
     monkeypatch.setattr("routers.student_dashboard.requests.get", lambda *args, **kwargs: DriveResponse())
-    pdf = client.get("/api/student-dashboard/notes/file/qp-submitted", headers=student_headers)
-    assert pdf.status_code == 200, pdf.text
-    assert pdf.content.startswith(b"%PDF-")
-    # The same endpoint still rejects files outside this student's batch/group.
+
+    # The closed QP has to be present in the visible virtual material rows and
+    # can then be streamed by the protected PDF endpoint.
+    closed_pdf = client.get("/api/student-dashboard/notes/file/qp-submitted", headers=student_headers)
+    assert closed_pdf.status_code == 200, closed_pdf.text
+    assert closed_pdf.content.startswith(b"%PDF-")
+
+    # Tests screen QPs must also open during an active window, before they are
+    # added to the closed-test Materials list.
+    active_pdf = client.get("/api/student-dashboard/notes/file/qp-open", headers=student_headers)
+    assert active_pdf.status_code == 200, active_pdf.text
+    assert active_pdf.content.startswith(b"%PDF-")
+
+    # An attachment from another group remains hidden.
     hidden_pdf = client.get("/api/student-dashboard/notes/file/qp-other-group", headers=student_headers)
     assert hidden_pdf.status_code == 404
 
