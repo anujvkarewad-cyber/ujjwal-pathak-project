@@ -136,12 +136,15 @@ def test_closed_tests_stay_listed_but_only_their_paper_pair_enters_materials(cli
     answer_key = next(row for row in rows if row["testId"] == "CLOSED-SUBMITTED" and row["materialType"] == "answer-paper")
     assert answer_key["textContent"] == "Answer key: debit the asset account."
 
+    question_paper = next(row for row in rows if row["testId"] == "CLOSED-SUBMITTED" and row["materialType"] == "question-paper")
+    assert question_paper["fileId"] == "qp-submitted"
+
     class DriveResponse:
         status_code = 200
         headers = {"Content-Type": "application/pdf"}
 
         def iter_content(self, chunk_size=0):
-            yield b"%PDF-1.7\\nmock test paper\\n%%EOF"
+            yield b"%PDF-1.7\nclosed test paper\n%%EOF"
 
         def close(self):
             pass
