@@ -345,8 +345,9 @@ function AttendanceCell({ status, day, reason, onOpen }) {
   );
 }
 
-export default function MissedTrackerReport({ scopedBatch, scopedGroup } = {}) {
+export default function MissedTrackerReport({ scopedBatch, scopedGroup, scopedStudentIds } = {}) {
   const today = isoDayInIndia();
+  const scopedIdSet = useMemo(() => scopedStudentIds ? new Set(scopedStudentIds.map(id => String(id || '').trim().toUpperCase())) : null, [scopedStudentIds]);
   const [mode, setMode] = useState('full');
   const [weekAnchor, setWeekAnchor] = useState(today);
   const [month, setMonth] = useState(today.slice(0, 7));
@@ -397,11 +398,11 @@ export default function MissedTrackerReport({ scopedBatch, scopedGroup } = {}) {
   const blockedInScope = useMemo(
     () =>
       filterTrackerItems(
-        (rosterData?.students || []).filter((s) => s.mongoReady && s.accessEnabled === false),
+        (rosterData?.students || []).filter((s) => s.mongoReady && s.accessEnabled === false && (!scopedIdSet || scopedIdSet.has(String(s.id || '').trim().toUpperCase()))),
         batchFilter,
         groupFilter,
       ),
-    [rosterData, batchFilter, groupFilter],
+    [rosterData, batchFilter, groupFilter, scopedIdSet],
   );
   const { data: removedData, isFetching: removedFetching } = useQuery({
     queryKey: ['tracker-removed-students'],
@@ -454,8 +455,9 @@ export default function MissedTrackerReport({ scopedBatch, scopedGroup } = {}) {
     : batchOptions.find((option) => option.value === batchFilter)?.label || 'Selected Batch';
   const selectedGroupLabel = TRACKER_GROUP_OPTIONS.find((option) => option.value === groupFilter)?.label || 'All Groups';
   const cohortItems = useMemo(
-    () => filterTrackerItems(data?.items || [], batchFilter, groupFilter),
-    [data?.items, batchFilter, groupFilter],
+    () => filterTrackerItems(data?.items || [], batchFilter, groupFilter)
+      .filter(item => !scopedIdSet || scopedIdSet.has(String(item.studentId || '').trim().toUpperCase())),
+    [data?.items, batchFilter, groupFilter, scopedIdSet],
   );
   const cohortReport = useMemo(
     () => reportWithTrackerItems(data, cohortItems),
