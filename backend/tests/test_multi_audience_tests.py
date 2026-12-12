@@ -64,3 +64,29 @@ def test_create_and_edit_endpoints_persist_multi_audience(client, mentor_headers
     assert updated.status_code == 200, updated.text
     assert updated.json()["test"]["batches"] == ["After Result Batch 1"]
     assert updated.json()["test"]["groups"] == ["Group 2"]
+
+
+def test_editing_legacy_exclusive_test_to_multiple_groups_clears_stale_flag(client, mentor_headers):
+    created = client.post("/api/mentor/tests", headers=mentor_headers, json={
+        "title": "Legacy exclusive test",
+        "kind": "paper-test",
+        "chapters": ["Chapter 1"],
+        "batch": "Before Result Batch 1",
+        "group": "Group 1",
+        "exclusiveGroup": True,
+    })
+    assert created.status_code == 201, created.text
+    test_id = created.json()["test"]["testId"]
+    assert created.json()["test"]["exclusiveGroup"] is True
+
+    updated = client.patch(f"/api/mentor/tests/{test_id}", headers=mentor_headers, json={
+        "batches": ["Before Result Batch 1"],
+        "groups": ["Group 1", "Group 2"],
+        "exclusiveGroup": True,
+    })
+    assert updated.status_code == 200, updated.text
+    test = updated.json()["test"]
+    assert test["groups"] == ["Group 1", "Group 2"]
+    assert test["exclusiveGroup"] is False
+    assert matches_target(test, {"batch": "Before Result Batch 1", "group": "Group 1"})
+    assert matches_target(test, {"batch": "Before Result Batch 1", "group": "Group 2"})

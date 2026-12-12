@@ -130,3 +130,31 @@ test('batch and group audiences use checkboxes and save multiple selections', as
     groups: ['Group 1', 'Group 2'],
   }));
 });
+
+test('editing a legacy exclusive-group test allows multi-group save and clears exclusivity', async () => {
+  listMentorTests.mockResolvedValue({ items: [{
+    testId: 'MT-OLD',
+    title: 'Old scoped test',
+    kind: 'paper-test',
+    subject: 'Costing',
+    chapters: [COST_CHAPTER],
+    batch: 'Before Result Batch 1',
+    batches: ['Before Result Batch 1'],
+    group: 'Group 1',
+    groups: ['Group 1'],
+    exclusiveGroup: true,
+    published: false,
+  }] });
+  await renderAuthoring();
+  await click(host.querySelector('[data-testid="edit-test-MT-OLD"]'));
+  const groupTwo = [...host.querySelectorAll('[data-testid="test-group"] input[type="checkbox"]')]
+    .find((input) => input.parentElement.textContent.trim() === 'Group 2');
+  await click(groupTwo);
+  await click(host.querySelector('[data-testid="save-test"]'));
+
+  expect(updateMentorTest).toHaveBeenCalledWith('MT-OLD', expect.objectContaining({
+    groups: ['Group 1', 'Group 2'],
+    exclusiveGroup: false,
+  }));
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+});

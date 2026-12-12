@@ -214,13 +214,41 @@ def audience_values(payload: dict, plural: str, singular: str, all_value: str) -
     return cleaned or [all_value]
 
 
+def normalize_exclusive_audience(payload: dict) -> dict:
+    """Drop the legacy exclusive flag when modern audience arrays widen scope.
+
+    Older tests created from a single-cohort workspace may carry
+    ``exclusiveGroup=True``. When the editor changes those audiences to multiple
+    batches/groups (or an all/both sentinel), the explicit arrays are the source
+    of truth and the stale exclusivity flag must not block the save.
+    """
+    normalized = dict(payload)
+    if not normalized.get("exclusiveGroup"):
+        return normalized
+    if not isinstance(normalized.get("batches"), list) and not isinstance(normalized.get("groups"), list):
+        return normalized
+
+    from routers.mentor_workspace import group_key
+
+    batches = audience_values(normalized, "batches", "batch", "All Batches")
+    groups = audience_values(normalized, "groups", "group", "Both Groups")
+    all_batches = {"all", "all batches", "allbatches"}
+    if (
+        len(batches) != 1
+        or batches[0].strip().lower() in all_batches
+        or len(groups) != 1
+        or group_key(groups[0]) in ("unknown", "both")
+    ):
+        normalized["exclusiveGroup"] = False
+    return normalized
+
+
 def validate_exclusive_audience(payload: dict) -> str | None:
     if not payload.get("exclusiveGroup"):
         return None
     from routers.mentor_workspace import group_key
-    batches = audience_values(payload, "batches", "batch", "All Batches")
-    groups = audience_values(payload, "groups", "group", "Both Groups")
-    if len(batches) != 1 or batches[0].strip().lower() in ("all", "all batches", "allbatches") or len(groups) != 1 or group_key(groups[0]) == "unknown":
+    batch = str(payload.get("batch") or "").strip().lower()
+    if batch in ("", "all", "all batches", "allbatches") or group_key(payload.get("group")) == "unknown":
         return "An exclusive-group test needs one concrete batch and one existing group."
     return None
 
@@ -340,7 +368,7 @@ async def list_tests(
 async def create_test(body: TestCreate, claims: dict = Depends(require_mentor)):
     """Create a test. It stays unpublished until the mentor publishes it."""
     db = get_db()
-    payload = body.model_dump()
+    payload = normalize_exclusive_audience(body.model_dump())
     err = validate_required_chapter(payload) or validate_window(payload) or validate_paper_fields(payload) or validate_exclusive_audience(payload)
     if err:
         raise HTTPException(status_code=422, detail=err)
@@ -361,7 +389,9 @@ async def update_test(test_id: str, body: TestPatch, claims: dict = Depends(requ
     if not doc:
         raise HTTPException(status_code=404, detail="Test nahi mila")
     patch = {k: v for k, v in body.model_dump().items() if v is not None}
-    merged = {**doc, **patch}
+    merged = normalize_exclusive_audience({**doc, **patch})
+    if merged.get("exclusiveGroup") != bool(doc.get("exclusiveGroup")):
+        patch["exclusiveGroup"] = merged.get("exclusiveGroup", False)
     err = validate_required_chapter(merged) or validate_window(merged) or validate_paper_fields(merged) or validate_exclusive_audience(merged)
     if err:
         raise HTTPException(status_code=422, detail=err)
