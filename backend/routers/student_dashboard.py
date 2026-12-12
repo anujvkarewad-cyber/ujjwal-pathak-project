@@ -3400,11 +3400,11 @@ async def get_student_note_file(
         if str(row.get("fileId") or "").strip()
     }
 
-    # The Tests screen opens a paper while its test window is still open. Those
-    # QPs are not part of closed-test Materials yet, so checking only notes and
-    # closed materials incorrectly returned 404 (the viewer showed "Missing PDF").
+    # The Tests screen opens test attachments while the window is available.
+    # Those files are not necessarily in closed-test Materials yet, so checking
+    # only notes and closed materials incorrectly returned 404 ("Missing PDF").
     # Authorize only published tests assigned to this student's batch/group and
-    # only their question paper while its normal, makeup-adjusted window is live.
+    # only the QP/answer-sheet URLs the paper endpoint exposes for that window.
     if fid not in authorized_ids:
         from routers.student_tests import matches_target, window_state
 
@@ -3418,9 +3418,15 @@ async def get_student_note_file(
             student_view = access_lib.shifted_view(test, extra_minutes)
             if window_state(student_view, now_ms) == "closed":
                 continue
-            paper_url = str(test.get("paper_url") or "").strip()
-            paper_id = re.search(r"(?:/d/|[?&]id=)([A-Za-z0-9_-]{5,200})", paper_url)
-            if paper_id and paper_id.group(1) == fid:
+            attachment_urls = (
+                str(test.get("paper_url") or "").strip(),
+                str(test.get("answer_sheet_url") or "").strip(),
+            )
+            if any(
+                (match := re.search(r"(?:/d/|[?&]id=)([A-Za-z0-9_-]{5,200})", url))
+                and match.group(1) == fid
+                for url in attachment_urls
+            ):
                 authorized_ids.add(fid)
                 break
 

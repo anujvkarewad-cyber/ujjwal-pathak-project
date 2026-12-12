@@ -163,6 +163,9 @@ def test_closed_tests_stay_listed_but_only_their_paper_pair_enters_materials(cli
     active_pdf = client.get("/api/student-dashboard/notes/file/qp-open", headers=student_headers)
     assert active_pdf.status_code == 200, active_pdf.text
     assert active_pdf.content.startswith(b"%PDF-")
+    active_answer_sheet = client.get("/api/student-dashboard/notes/file/as-open", headers=student_headers)
+    assert active_answer_sheet.status_code == 200, active_answer_sheet.text
+    assert active_answer_sheet.content.startswith(b"%PDF-")
 
     # An attachment from another group remains hidden.
     hidden_pdf = client.get("/api/student-dashboard/notes/file/qp-other-group", headers=student_headers)
