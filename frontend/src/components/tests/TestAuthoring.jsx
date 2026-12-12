@@ -288,16 +288,22 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
     setFormError('');
     setNotice('');
     try {
+      const selectedBatches = scopedBatch ? [scopedBatch] : form.batches;
+      const selectedGroups = scopedGroup ? [scopedGroup] : form.groups;
+      const isSingleConcreteAudience = selectedBatches.length === 1
+        && selectedBatches[0] !== ALL_BATCHES
+        && selectedGroups.length === 1
+        && selectedGroups[0] !== GROUP_ALL;
       const payload = {
         title: form.title.trim(),
         kind: form.kind,
         subject: form.subject,
         chapters: selectedChapters,
-        batches: scopedBatch ? [scopedBatch] : form.batches,
-        batch: scopedBatch || (form.batches.length === 1 ? form.batches[0] : ALL_BATCHES),
-        exclusiveGroup: editing ? !!form.exclusiveGroup : !!scopedGroup,
-        groups: scopedGroup ? [scopedGroup] : form.groups,
-        group: scopedGroup || (form.groups.length === 1 ? form.groups[0] : GROUP_ALL),
+        batches: selectedBatches,
+        batch: selectedBatches.length === 1 ? selectedBatches[0] : ALL_BATCHES,
+        exclusiveGroup: isSingleConcreteAudience && (editing ? !!form.exclusiveGroup : !!scopedGroup),
+        groups: selectedGroups,
+        group: selectedGroups.length === 1 ? selectedGroups[0] : GROUP_ALL,
         test_date: form.test_date || null,
         window_start: form.window_start || null,
         window_end: form.window_end || null,
