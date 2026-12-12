@@ -40,13 +40,17 @@ def test_group_one_audience_excludes_group_two_and_both_sentinel():
         assert not matcher(doc, {"batch": "Before Result Batch 1", "group": "Both"})
 
 
-def test_both_group_aliases_collapse_to_all_groups_sentinel():
+def test_both_alias_does_not_widen_an_explicit_two_group_audience():
     doc = build_document({
         "chapters": ["Chapter 1"],
-        "groups": ["Group 1", "Group 2", "Both Groups"],
-    }, test_id="MT-all-groups", now_ms=1)
-    assert doc["groups"] == ["All Groups"]
+        "groups": ["Group 1", "Group 2", "Both"],
+    }, test_id="MT-two-groups", now_ms=1)
+    assert doc["groups"] == ["Group 1", "Group 2"]
     assert doc["group"] == "All Groups"
+    for matcher in (matches_target, matches_audience):
+        assert matcher(doc, {"group": "Group 1"})
+        assert matcher(doc, {"group": "Group 2"})
+        assert not matcher(doc, {"group": "Both"})
 
 
 def test_editing_multi_audience_replaces_both_arrays_and_legacy_fields():

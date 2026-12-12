@@ -58,9 +58,9 @@ const audienceGroupValue = (value) => ['both', 'both groups', 'all', 'all groups
 
 const normalizeStoredGroups = (values, legacyValue) => {
   if (Array.isArray(values)) {
-    const normalized = [...new Set(values.map(audienceGroupValue))];
-    if (normalized.includes(GROUP_ALL)) return [GROUP_ALL];
-    return normalized.length ? normalized : [GROUP_ALL];
+    const aliases = new Set(['both', 'both groups', 'all', 'all groups']);
+    const concrete = [...new Set(values.filter((value) => !aliases.has(String(value || '').trim().toLowerCase())))];
+    return concrete.length ? concrete : [GROUP_ALL];
   }
   const legacy = String(legacyValue || '').trim();
   return !legacy ? [GROUP_ALL] : [audienceGroupValue(legacy)];

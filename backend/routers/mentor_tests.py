@@ -213,8 +213,10 @@ def audience_values(payload: dict, plural: str, singular: str, all_value: str) -
             text = all_value
         if text and text not in cleaned:
             cleaned.append(text)
-    if plural == "groups" and all_value in cleaned:
-        return [all_value]
+    if plural == "groups":
+        aliases = {"both", "both groups", "all", "all groups"}
+        concrete = [value for value in cleaned if value.strip().lower() not in aliases]
+        return concrete or [all_value]
     return cleaned or [all_value]
 
 

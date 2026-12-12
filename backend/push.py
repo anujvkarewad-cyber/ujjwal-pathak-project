@@ -241,9 +241,10 @@ def matches_audience(doc: dict, account: dict) -> bool:
     want_batches = {str(value).strip().lower() for value in batches if value}
     all_group_tokens = {"all", "all groups", "both", "both groups"}
     raw_groups = {str(value).strip().lower() for value in groups if value}
+    concrete_groups = raw_groups - all_group_tokens
     want_groups = {group_key(value) for value in groups if value and str(value).strip().lower() not in all_group_tokens}
     all_batches = not want_batches or bool(want_batches & {"all", "all batches", "both"})
-    all_groups = not raw_groups or bool(raw_groups & all_group_tokens)
+    all_groups = not concrete_groups
 
     have_batch = str(account.get("batch") or "").strip().lower()
     have_group = group_key(account.get("group"))
