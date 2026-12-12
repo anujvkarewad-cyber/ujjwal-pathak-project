@@ -45,8 +45,21 @@ const SUBJECT_GROUP_MAP = {
 };
 
 const SUBJECTS = Object.keys(SUBJECT_GROUP_MAP);
-const GROUP_OPTIONS = ['Both Groups', 'Group 1', 'Group 2'];
-const BATCH_OPTIONS = [ALL_BATCHES, ...ENROLLMENT_BATCHES];
+const GROUP_OPTIONS = ['Group 1', 'Group 2'];
+const GROUP_ALL = 'Both Groups';
+const BATCH_OPTIONS = [...ENROLLMENT_BATCHES];
+
+const asSelection = (values, legacyValue, allValue) => {
+  if (Array.isArray(values)) return values.length ? values : [allValue];
+  return legacyValue ? [legacyValue] : [allValue];
+};
+
+function toggleAudienceSelection(current, value, allValue, checked) {
+  if (value === allValue) return checked ? [allValue] : [];
+  const concrete = current.filter((item) => item !== allValue);
+  const next = checked ? [...new Set([...concrete, value])] : concrete.filter((item) => item !== value);
+  return next.length ? next : [allValue];
+}
 const KINDS = [
   { key: 'paper-test', label: 'Paper test', hint: 'Student solves the paper, then self-checks with the answer sheet.' },
   { key: 'mcq-test', label: 'MCQ test', hint: 'Questions come from the question bank; answers are auto-checked.' },
@@ -58,8 +71,8 @@ const emptyForm = () => ({
   kind: 'paper-test',
   subject: SUBJECTS[0],
   chapters: [],
-  batch: BATCH_OPTIONS[0],
-  group: GROUP_OPTIONS[0],
+  batches: [ALL_BATCHES],
+  groups: [GROUP_ALL],
   test_date: '',
   window_start: '',
   window_end: '',
@@ -188,7 +201,7 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState('');
   const [confirmId, setConfirmId] = useState(''); // inline confirm: 'publish:<id>' | 'delete:<id>'
-  const [form, setForm] = useState({ ...emptyForm(), ...(scopedBatch ? { batch: scopedBatch, group: scopedGroup } : {}) });
+  const [form, setForm] = useState({ ...emptyForm(), ...(scopedBatch ? { batches: [scopedBatch], ...(scopedGroup ? { groups: [scopedGroup] } : {}) } : {}) });
   const [uploads, setUploads] = useState({ qp: null, as: null });
   const [uploadBusy, setUploadBusy] = useState('');
   const [uploadError, setUploadError] = useState({ qp: '', as: '' });
@@ -202,7 +215,7 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
     setLoadError('');
     try {
       const data = await listMentorTests();
-      setTests((data?.items || []).filter(t => !scopedBatch || (t.batch === scopedBatch && normalizeStudentGroup(t.group) === normalizeStudentGroup(scopedGroup))));
+      setTests((data?.items || []).filter((t) => !scopedBatch || (asSelection(t.batches, t.batch, ALL_BATCHES).includes(scopedBatch) && asSelection(t.groups, t.group, GROUP_ALL).some((group) => normalizeStudentGroup(group) === normalizeStudentGroup(scopedGroup) || group === GROUP_ALL))));
     } catch (e) {
       setLoadError(e?.message || 'Could not load your tests.');
     } finally {
@@ -215,7 +228,7 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
   const set = (key, value) => setForm((f) => ({ ...f, [key]: value }));
 
   const startCreate = () => {
-    setForm({ ...emptyForm(), ...(scopedBatch ? { batch: scopedBatch, group: scopedGroup } : {}) });
+    setForm({ ...emptyForm(), ...(scopedBatch ? { batches: [scopedBatch], ...(scopedGroup ? { groups: [scopedGroup] } : {}) } : {}) });
     setUploads({ qp: null, as: null });
     setUploadError({ qp: '', as: '' });
     setFormError('');
@@ -231,8 +244,8 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
       kind: test.kind || 'paper-test',
       subject: test.subject || SUBJECTS[0],
       chapters: Array.isArray(test.chapters) ? [...test.chapters] : [],
-      batch: test.batch || ALL_BATCHES,
-      group: test.group || 'Both Groups',
+      batches: asSelection(test.batches, test.batch, ALL_BATCHES),
+      groups: asSelection(test.groups, test.group, GROUP_ALL),
       test_date: test.test_date || '',
       window_start: test.window_start || '',
       window_end: test.window_end || '',
@@ -280,9 +293,11 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
         kind: form.kind,
         subject: form.subject,
         chapters: selectedChapters,
-        batch: scopedBatch || form.batch,
+        batches: scopedBatch ? [scopedBatch] : form.batches,
+        batch: scopedBatch || (form.batches.length === 1 ? form.batches[0] : ALL_BATCHES),
         exclusiveGroup: editing ? !!form.exclusiveGroup : !!scopedGroup,
-        group: scopedGroup || form.group,
+        groups: scopedGroup ? [scopedGroup] : form.groups,
+        group: scopedGroup || (form.groups.length === 1 ? form.groups[0] : GROUP_ALL),
         test_date: form.test_date || null,
         window_start: form.window_start || null,
         window_end: form.window_end || null,
@@ -303,7 +318,7 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
         setNotice(`"${res?.test?.title || payload.title}" saved as a draft. Publish it when you are ready.`);
       }
       setOpen(false);
-      setForm({ ...emptyForm(), ...(scopedBatch ? { batch: scopedBatch, group: scopedGroup } : {}) });
+      setForm({ ...emptyForm(), ...(scopedBatch ? { batches: [scopedBatch], ...(scopedGroup ? { groups: [scopedGroup] } : {}) } : {}) });
       await load();
     } catch (e) {
       setFormError(e?.message || 'Could not save the test.');
@@ -395,7 +410,7 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
             </h2>
             <button
               type="button"
-              onClick={() => { setOpen(false); setForm({ ...emptyForm(), ...(scopedBatch ? { batch: scopedBatch, group: scopedGroup } : {}) }); setFormError(''); }}
+              onClick={() => { setOpen(false); setForm({ ...emptyForm(), ...(scopedBatch ? { batches: [scopedBatch], ...(scopedGroup ? { groups: [scopedGroup] } : {}) } : {}) }); setFormError(''); }}
               className="ml-auto inline-flex items-center gap-1 text-xs font-semibold text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
             >
               <X className="w-3.5 h-3.5" /> Close
@@ -445,7 +460,7 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
                   const subject = e.target.value;
                   set('subject', subject);
                   set('chapters', []);
-                  if (!scopedGroup) set('group', SUBJECT_GROUP_MAP[subject] || 'Both Groups');
+                  // Audience selection is independent of subject defaults.
                 }}
                 data-testid="test-subject"
               >
@@ -481,17 +496,31 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
               </Field>
             </div>
 
-            <Field label="Batch">
-              <select className={inputCls} disabled={!!scopedBatch} value={form.batch} onChange={(e) => set('batch', e.target.value)} data-testid="test-batch">
-                {BATCH_OPTIONS.map((b) => <option key={b} value={b}>{b}</option>)}
-              </select>
-            </Field>
+            <div className="block">
+              <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Batch</span>
+              <div className="mt-1.5" role="group" aria-label="Test batches" data-testid="test-batch" className="max-h-40 overflow-y-auto rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2 space-y-1">
+                {[ALL_BATCHES, ...BATCH_OPTIONS].map((batch) => (
+                  <label key={batch} className="flex items-center gap-2 rounded-md px-2 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
+                    <input type="checkbox" disabled={!!scopedBatch} checked={form.batches.includes(batch)} onChange={(e) => { const checked = e.target.checked; setForm((current) => ({ ...current, batches: toggleAudienceSelection(current.batches, batch, ALL_BATCHES, checked) })); }} className="accent-[#2563EB]" />
+                    {batch}
+                  </label>
+                ))}
+              </div>
+              <span className="mt-1 block text-[11px] text-slate-400">Select one or more batches, or choose All Batches.</span>
+            </div>
 
-            <Field label="Group">
-              <select className={inputCls} disabled={!!scopedGroup} value={form.group} onChange={(e) => set('group', e.target.value)} data-testid="test-group">
-                {GROUP_OPTIONS.map((g) => <option key={g} value={g}>{g}</option>)}
-              </select>
-            </Field>
+            <div className="block">
+              <span className="text-xs font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">Group</span>
+              <div className="mt-1.5" role="group" aria-label="Test groups" data-testid="test-group" className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-2 space-y-1">
+                {[GROUP_ALL, ...GROUP_OPTIONS].map((group) => (
+                  <label key={group} className="flex items-center gap-2 rounded-md px-2 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer">
+                    <input type="checkbox" disabled={!!scopedGroup} checked={form.groups.includes(group)} onChange={(e) => { const checked = e.target.checked; setForm((current) => ({ ...current, groups: toggleAudienceSelection(current.groups, group, GROUP_ALL, checked) })); }} className="accent-[#2563EB]" />
+                    {group}
+                  </label>
+                ))}
+              </div>
+              <span className="mt-1 block text-[11px] text-slate-400">Select one or both groups, or choose Both Groups.</span>
+            </div>
 
             <Field label="Test date">
               <input type="date" className={inputCls} value={form.test_date} onChange={(e) => set('test_date', e.target.value)} />
@@ -626,8 +655,8 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
             <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
               {t.subject ? <span>{t.subject}</span> : null}
               {Array.isArray(t.chapters) && t.chapters.length ? <span>Materials: {t.chapters.join('; ')}</span> : null}
-              <span>{t.batch || ALL_BATCHES}</span>
-              <span>{t.group || 'Both Groups'}</span>
+              <span>{(Array.isArray(t.batches) ? t.batches : [t.batch || ALL_BATCHES]).join(', ')}</span>
+              <span>{(Array.isArray(t.groups) ? t.groups : [t.group || GROUP_ALL]).join(', ')}</span>
               {t.test_date ? (
                 <span className="inline-flex items-center gap-1"><CalendarDays className="w-3.5 h-3.5" />{fmtDay(t.test_date)}</span>
               ) : null}
@@ -716,7 +745,7 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
 
             {confirmId === `publish:${t.testId}` && !t.published ? (
               <p className="mt-2 text-[11px] text-slate-500">
-                Publishing makes the test visible to {t.batch || ALL_BATCHES} · {t.group || 'Both Groups'} and sends them a push notification.
+                Publishing makes the test visible to {(Array.isArray(t.batches) ? t.batches : [t.batch || ALL_BATCHES]).join(', ')} · {(Array.isArray(t.groups) ? t.groups : [t.group || GROUP_ALL]).join(', ')} and sends them a push notification.
               </p>
             ) : null}
             {confirmId === `delete:${t.testId}` ? (

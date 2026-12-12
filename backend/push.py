@@ -220,22 +220,31 @@ async def _student_unreachable_reason(db, student_id: str) -> Optional[str]:
 # audience helpers
 # --------------------------------------------------------------------------- #
 def matches_audience(doc: dict, account: dict) -> bool:
-    """Batch/group targeting — blank or 'All'/'Both' on the doc means everyone."""
-    if doc.get("exclusiveGroup"):
-        from routers.mentor_workspace import group_key
-        wanted = group_key(doc.get("group"))
-        return bool(doc.get("batch") and doc.get("batch") == account.get("batch") and wanted != "unknown" and wanted == group_key(account.get("group")))
-    want_batch = str(doc.get("batch") or doc.get("audience") or "").strip().lower()
-    want_group = str(doc.get("group") or "").strip().lower()
+    """Match legacy scalar or multi-select batch/group audiences."""
+    from routers.mentor_workspace import group_key
+
+    batches = doc.get("batches")
+    groups = doc.get("groups")
+    if doc.get("exclusiveGroup") and not isinstance(groups, list):
+        legacy_batch = str(doc.get("batch") or "").strip().lower()
+        legacy_group = group_key(doc.get("group"))
+        return (
+            legacy_batch == str(account.get("batch") or "").strip().lower()
+            and legacy_group != "unknown"
+            and legacy_group == group_key(account.get("group"))
+        )
+    if not isinstance(batches, list):
+        batches = [doc.get("batch") or doc.get("audience")]
+    if not isinstance(groups, list):
+        groups = [doc.get("group")]
+    want_batches = {str(value).strip().lower() for value in batches if value}
+    want_groups = {group_key(value) for value in groups if value}
+    all_batches = not want_batches or bool(want_batches & {"all", "all batches", "both"})
+    all_groups = not want_groups or bool(want_groups & {"all", "both", "both groups"})
+
     have_batch = str(account.get("batch") or "").strip().lower()
-    have_group = str(account.get("group") or "").strip().lower()
-    if want_batch and want_batch not in ("all batches", "all", "both"):
-        if want_batch != have_batch:
-            return False
-    if want_group and want_group not in ("both", "both groups", "all"):
-        if have_group and have_group not in ("both", "both groups") and want_group != have_group:
-            return False
-    return True
+    have_group = group_key(account.get("group"))
+    return (all_batches or have_batch in want_batches) and (all_groups or have_group in want_groups)
 
 
 async def audience_student_ids(batch: str = "", group: str = "") -> list[str]:

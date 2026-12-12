@@ -231,23 +231,34 @@ def direct_download_url(url) -> str:
 
 
 def matches_target(test: dict, account: dict) -> bool:
-    """Batch/group targeting — blank on the test means 'everyone'."""
-    if test.get("exclusiveGroup"):
-        from routers.mentor_workspace import group_key
-        if not test.get("batch") or test.get("batch") != account.get("batch"):
-            return False
-        wanted = group_key(test.get("group"))
-        return wanted != "unknown" and wanted == group_key(account.get("group"))
-    want_batch = (test.get("batch") or "").strip().lower()
-    want_group = (test.get("group") or "").strip().lower()
+    """A blank/all target means everyone; arrays match any selected audience."""
+    from routers.mentor_workspace import group_key
+
+    batches = test.get("batches")
+    groups = test.get("groups")
+    if test.get("exclusiveGroup") and not isinstance(groups, list):
+        legacy_batch = str(test.get("batch") or "").strip().lower()
+        legacy_group = group_key(test.get("group"))
+        return (
+            legacy_batch == str(account.get("batch") or "").strip().lower()
+            and legacy_group != "unknown"
+            and legacy_group == group_key(account.get("group"))
+        )
+    if not isinstance(batches, list):
+        batches = [test.get("batch")] if test.get("batch") else []
+    if not isinstance(groups, list):
+        groups = [test.get("group")] if test.get("group") else []
+    want_batches = {str(value).strip().lower() for value in batches if value}
+    want_groups = {group_key(value) for value in groups if value}
+    all_batches = not want_batches or bool(want_batches & {"all", "all batches", "both"})
+    all_groups = not want_groups or bool(want_groups & {"all", "both", "both groups"})
+
     have_batch = str(account.get("batch") or "").strip().lower()
-    have_group = str(account.get("group") or "").strip().lower()
-    if want_batch and want_batch not in ("all batches", "all", "both"):
-        if want_batch != have_batch:
-            return False
-    if want_group and want_group not in ("both", "both groups", "all"):
-        if want_group != have_group:
-            return False
+    have_group = group_key(account.get("group"))
+    if not all_batches and have_batch not in want_batches:
+        return False
+    if not all_groups and have_group not in want_groups:
+        return False
     return True
 
 
@@ -329,7 +340,9 @@ async def list_tests(body: StudentLogin):
             "kind": test.get("kind") or "mcq-test",
             "subject": test.get("subject") or "",
             "group": test.get("group") or "",
+            "groups": test.get("groups") or [test.get("group") or "Both Groups"],
             "batch": test.get("batch") or "",
+            "batches": test.get("batches") or [test.get("batch") or "All Batches"],
             "test_date": test.get("test_date") or "",
             "window_start": view.get("window_start") or "",
             "window_end": view.get("window_end") or "",
