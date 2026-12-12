@@ -106,3 +106,27 @@ test('saving with a blank manual name stores the selected chapter and derives a 
   }));
   expect(host.textContent).toContain(`Practice test — ${COST_CHAPTER}`);
 });
+
+test('batch and group audiences use checkboxes and save multiple selections', async () => {
+  await renderAuthoring();
+  await click(host.querySelector('[data-testid="create-test"]'));
+
+  const batchChecks = [...host.querySelectorAll('[data-testid="test-batch"] input[type="checkbox"]')];
+  const groupChecks = [...host.querySelectorAll('[data-testid="test-group"] input[type="checkbox"]')];
+  expect(host.querySelector('[data-testid="test-batch"] select')).toBeNull();
+  expect(host.querySelector('[data-testid="test-group"] select')).toBeNull();
+  expect(batchChecks.length).toBeGreaterThan(2);
+  expect(groupChecks.map((input) => input.parentElement.textContent.trim())).toEqual(['Both Groups', 'Group 1', 'Group 2']);
+
+  await click(chapterCheckbox(COST_CHAPTER));
+  await click(batchChecks[1]);
+  await click(batchChecks[2]);
+  await click(groupChecks[1]);
+  await click(groupChecks[2]);
+  await click(host.querySelector('[data-testid="save-test"]'));
+
+  expect(createMentorTest).toHaveBeenCalledWith(expect.objectContaining({
+    batches: expect.arrayContaining([batchChecks[1].parentElement.textContent.trim(), batchChecks[2].parentElement.textContent.trim()]),
+    groups: ['Group 1', 'Group 2'],
+  }));
+});

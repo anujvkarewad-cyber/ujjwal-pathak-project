@@ -34,20 +34,28 @@ import BatchWorkspace from './BatchWorkspace';
 
 global.IS_REACT_ACT_ENVIRONMENT = true;
 
-test('batch and group checkboxes combine multiple cohorts and filter roster rows', async () => {
+async function selectValue(select, value) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, value);
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+  });
+}
+
+test('workspace uses single-cohort controls instead of top-level multi-select checkboxes', async () => {
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
   try {
     await act(async () => root.render(<BatchWorkspace />));
     expect([...host.querySelectorAll('[data-testid="selected-roster"] li')].map(item => item.textContent)).toEqual(['A1 Student']);
+    expect(host.querySelectorAll('input[type="checkbox"]')).toHaveLength(0);
 
-    await act(async () => host.querySelector('input[aria-label="Batch Batch B"]').click());
-    expect([...host.querySelectorAll('[data-testid="selected-roster"] li')].map(item => item.textContent)).toEqual(['A1 Student', 'B1 Student']);
+    await selectValue(host.querySelector('select[aria-label="Workspace batch"]'), 'Batch B');
+    expect([...host.querySelectorAll('[data-testid="selected-roster"] li')].map(item => item.textContent)).toEqual(['B1 Student']);
 
-    await act(async () => host.querySelector('input[aria-label="Group Group 2"]').click());
-    expect([...host.querySelectorAll('[data-testid="selected-roster"] li')].map(item => item.textContent)).toEqual(['A1 Student', 'A2 Student', 'B1 Student', 'B2 Student']);
-    expect(host.textContent).toContain('4 selected cohorts · 4 current students');
+    await act(async () => host.querySelector('button:not([aria-pressed="true"])').click());
+    expect([...host.querySelectorAll('[data-testid="selected-roster"] li')].map(item => item.textContent)).toEqual(['B2 Student']);
+    expect(host.textContent).toContain('1 current students · Exclusive membership');
   } finally {
     await act(async () => root.unmount());
     host.remove();

@@ -77,6 +77,8 @@ class TestCreate(BaseModel):
     chapters: list[str] = Field(min_length=1, max_length=40)
     batch: Optional[str] = Field(default=None, max_length=TARGET_MAX)
     group: Optional[str] = Field(default=None, max_length=TARGET_MAX)
+    batches: Optional[list[str]] = Field(default=None, max_length=50)
+    groups: Optional[list[str]] = Field(default=None, max_length=3)
     exclusiveGroup: bool = False
     test_date: Optional[str] = Field(default=None, max_length=10)      # YYYY-MM-DD
     window_start: Optional[str] = Field(default=None, max_length=32)   # ISO
@@ -102,6 +104,8 @@ class TestPatch(BaseModel):
     chapters: Optional[list[str]] = Field(default=None, min_length=1, max_length=40)
     batch: Optional[str] = Field(default=None, max_length=TARGET_MAX)
     group: Optional[str] = Field(default=None, max_length=TARGET_MAX)
+    batches: Optional[list[str]] = Field(default=None, max_length=50)
+    groups: Optional[list[str]] = Field(default=None, max_length=3)
     exclusiveGroup: Optional[bool] = None
     test_date: Optional[str] = Field(default=None, max_length=10)
     window_start: Optional[str] = Field(default=None, max_length=32)
@@ -198,12 +202,25 @@ def validate_paper_fields(payload: dict) -> Optional[str]:
     return None
 
 
+def audience_values(payload: dict, plural: str, singular: str, all_value: str) -> list[str]:
+    values = payload.get(plural)
+    if values is None:
+        values = [payload.get(singular)] if payload.get(singular) else []
+    cleaned = []
+    for value in values:
+        text = clean_text(str(value), TARGET_MAX)
+        if text and text not in cleaned:
+            cleaned.append(text)
+    return cleaned or [all_value]
+
+
 def validate_exclusive_audience(payload: dict) -> str | None:
     if not payload.get("exclusiveGroup"):
         return None
     from routers.mentor_workspace import group_key
-    batch = str(payload.get("batch") or "").strip().lower()
-    if batch in ("", "all", "all batches", "allbatches") or group_key(payload.get("group")) == "unknown":
+    batches = audience_values(payload, "batches", "batch", "All Batches")
+    groups = audience_values(payload, "groups", "group", "Both Groups")
+    if len(batches) != 1 or batches[0].strip().lower() in ("all", "all batches", "allbatches") or len(groups) != 1 or group_key(groups[0]) == "unknown":
         return "An exclusive-group test needs one concrete batch and one existing group."
     return None
 
@@ -220,6 +237,8 @@ def validate_window(payload: dict) -> Optional[str]:
 def build_document(payload: dict, *, test_id: str, now_ms: int, created_by: str = "mentor") -> dict:
     """Normalised mentor_tests document. Pure — safe to unit test."""
     chapters = clean_chapters(payload.get("chapters"))
+    batches = audience_values(payload, "batches", "batch", "All Batches")
+    groups = audience_values(payload, "groups", "group", "Both Groups")
     title = clean_text(payload.get("title"), TITLE_MAX) or generated_test_title({**payload, "chapters": chapters})
     doc = {
         "testId": test_id,
@@ -227,8 +246,10 @@ def build_document(payload: dict, *, test_id: str, now_ms: int, created_by: str 
         "kind": payload.get("kind") or "mcq-test",
         "subject": clean_text(payload.get("subject"), SUBJECT_MAX),
         "chapters": chapters,
-        "batch": clean_text(payload.get("batch"), TARGET_MAX),
-        "group": clean_text(payload.get("group"), TARGET_MAX),
+        "batches": batches,
+        "groups": groups,
+        "batch": batches[0] if len(batches) == 1 else "All Batches",
+        "group": groups[0] if len(groups) == 1 else "Both Groups",
         "exclusiveGroup": bool(payload.get("exclusiveGroup")),
         "test_date": clean_text(payload.get("test_date"), 10),
         "window_start": clean_text(payload.get("window_start"), 32),
@@ -263,6 +284,16 @@ def apply_patch(doc: dict, patch: dict, *, now_ms: int) -> dict:
                    "window_end", "instructions", "paper_url", "answer_sheet_url",
                    "answer_sheet_text", "marking_scheme"):
             updated[key] = clean_text(value, limits.get(key, TITLE_MAX))
+            if key in ("batch", "group"):
+                plural = "batches" if key == "batch" else "groups"
+                all_value = "All Batches" if key == "batch" else "Both Groups"
+                updated[plural] = [updated[key] or all_value]
+        elif key in ("batches", "groups"):
+            all_value = "All Batches" if key == "batches" else "Both Groups"
+            singular = "batch" if key == "batches" else "group"
+            cleaned = audience_values({key: value}, key, singular, all_value)
+            updated[key] = cleaned
+            updated[singular] = cleaned[0] if len(cleaned) == 1 else all_value
         elif key == "chapters":
             updated[key] = clean_chapters(value)
         else:
@@ -292,7 +323,7 @@ async def list_tests(
     if published is not None:
         query["published"] = bool(published)
     if batch:
-        query["batch"] = batch
+        query["$or"] = [{"batch": batch}, {"batches": batch}, {"batches": {"$in": [batch]}}]
 
     items: list[dict] = []
     async for doc in db[MENTOR_TESTS].find(query).sort("createdAt", -1).limit(500):
