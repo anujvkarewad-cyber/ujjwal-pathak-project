@@ -78,7 +78,7 @@ else
                 "test-chapter-group" "Choose at least one chapter for this subject." \
                 "Test batches" "Test groups" \
                 "Select one or more batches, or choose All Batches." \
-                "Select one or both groups, or choose Both Groups." \
+                "Select Group 1, Group 2, both groups, or All Groups." \
                 "Choose at least one chapter for this test." \
                 "After this test window closes, any uploaded question paper and answer sheet will appear in student Materials under" \
                 "This chapter selection filters the MCQ question bank for" \
