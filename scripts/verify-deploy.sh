@@ -85,10 +85,32 @@ else
                 "live-quiz-studio" \
                 "UMP0000 Live Test Gate Active" \
                 "upload-answer-key-pdf-label" \
-                "question-timer-select"; do
+                "question-timer-select" \
+                "student-tracker-history" \
+                "student-tests-summary" \
+                "student-solved-summary" \
+                "tracker-load-more" \
+                "solved-load-more" \
+                "Daily Tracker submissions" \
+                "Given tests" \
+                "Pending tests" \
+                "Solved Questions & Chapters" \
+                "sq-export-pdf" \
+                "Export PDF" \
+                "Chapter Summary" \
+                "Chap. submitted" \
+                "Student-wise Submission Report" \
+                "Submitted work" \
+                "Submission Sheet Details" \
+                "Status / chapter progress" \
+                "Chapters:" \
+                "Pending / not submitted" \
+                "Exempt subjects"; do
     if [[ "$js" == *"$marker"* ]]; then ok "bundle includes '$marker'"; else bad "bundle is missing '$marker' — stale frontend is still serving"; fi
   done
-  # 2f. advisory only: the old batch-wide pill must not come back
+  # 2f. the solved-questions CSV export was replaced by the designed PDF report
+  if [[ "$js" == *"sq-export-csv"* ]]; then bad "old solved-questions CSV export is still in the bundle"; else ok "solved-questions CSV export removed"; fi
+  # 2g. advisory only: the old batch-wide pill must not come back
   if [[ "$js" == *"ON/OFF"* ]]; then echo "  ! advisory: a batch-wide 'ON/OFF' control appears in this bundle — confirm it is not the removed batch access switch"; fi
 fi
 
@@ -100,6 +122,9 @@ else
   for path in /api/mentor-workspace/send /api/mentor-workspace/review /api/notes-inbox \
               /api/notes-inbox/skip /api/notes-inbox/unskip /api/messages/send /api/messages/reply \
               /api/student-targets/all-progress /api/student-dashboard/solved-question-chapters \
+              /api/student-dashboard/students/{student_id}/activity \
+              /api/student-dashboard/students/{student_id}/history/{kind} \
+              /api/test-history/{student_id}/summary \
               /api/student-auth/ump9999-status /api/live-quiz/pdf-health \
               /api/live-quiz/mentor/quizzes /api/live-quiz/mentor/parse-pdf \
               /api/live-quiz/mentor/parse-answer-pdf /api/live-quiz/student/list; do
@@ -112,10 +137,17 @@ else
     bad "Live Quiz PDF parser self-test failed: ${lq_pdf_health:-no response}"
   fi
   ump9999_status=$(curl -fsS --max-time 30 "$URL/api/student-auth/ump9999-status" 2>/dev/null) || ump9999_status=""
-  if [[ -n "$ump9999_status" ]] && printf '%s' "$ump9999_status" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("exists") and d.get("accessEnabled") and not d.get("master") and d.get("hasPasswordHash") and d.get("resetApplied") and d.get("loginSelfTestOk") else 1)'; then
-    ok "UMP9999 complete reset verified live: $ump9999_status"
+  # Reset integrity is a release invariant. Current access state is not: mentors
+  # can intentionally disable a student (or an attempt window can close) without
+  # invalidating the completed reset. Keep that mutable state advisory so it does
+  # not roll back an otherwise healthy deployment.
+  if [[ -n "$ump9999_status" ]] && printf '%s' "$ump9999_status" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("exists") and not d.get("master") and d.get("hasPasswordHash") and d.get("resetApplied") and d.get("loginSelfTestOk") else 1)'; then
+    ok "UMP9999 reset integrity verified live: $ump9999_status"
+    if ! printf '%s' "$ump9999_status" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if d.get("accessEnabled") else 1)'; then
+      echo "  ! advisory: UMP9999 access is currently OFF; reset integrity is intact and this does not block deployment"
+    fi
   else
-    bad "UMP9999 complete reset check failed: ${ump9999_status:-no response}"
+    bad "UMP9999 reset integrity check failed: ${ump9999_status:-no response}"
   fi
   if printf '%s' "$spec" | python3 -c 'import json,sys; schema=json.load(sys.stdin)["components"]["schemas"]["CreateSolvedQuestionChapterBody"]; props=schema.get("properties", {}); sys.exit(0 if "exclusiveGroup" in props else 1)'; then
     ok "CreateSolvedQuestionChapterBody includes exclusiveGroup cohort scoping"

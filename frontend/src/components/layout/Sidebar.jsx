@@ -6,6 +6,7 @@ import {
   MessageSquare,
   Users,
   ClipboardCheck,
+  UsersRound,
   Settings,
   GraduationCap,
   Sparkles,
@@ -51,6 +52,12 @@ const NAV = [
     label: "Tests",
     icon: ClipboardCheck,
     testid: "nav-tests",
+  },
+  {
+    to: "/students",
+    label: "Students",
+    icon: UsersRound,
+    testid: "nav-students",
   },
   {
     to: "/target-plans",

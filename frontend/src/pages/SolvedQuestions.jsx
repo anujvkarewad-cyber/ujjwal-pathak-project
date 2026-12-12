@@ -6,7 +6,6 @@ import {
   CalendarOff,
   CheckCircle2,
   Clock,
-  Download,
   ExternalLink,
   FileText,
   Filter,
@@ -18,6 +17,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  ShieldOff,
   Trash2,
   X,
   XCircle,
@@ -35,6 +35,7 @@ import { Skeleton } from '@/components/common/Skeleton';
 import StudentAccessToggle from '@/components/students/StudentAccessToggle';
 import { cn } from '@/utils/format';
 import { TRACKER_GROUP_FILTERS } from '@/utils/studentGroup';
+import { downloadSolvedQuestionsPdf } from '@/utils/solvedQuestionsPdf';
 
 const {
   useCreateSolvedQuestionChapter,
@@ -107,12 +108,6 @@ function shiftIsoDay(iso, deltaDays) {
   const dt = new Date(Date.UTC(y, m - 1, d));
   dt.setUTCDate(dt.getUTCDate() + deltaDays);
   return dt.toISOString().slice(0, 10);
-}
-
-function csvEscape(value) {
-  let text = String(value ?? '');
-  if (/^[=+\-@]/.test(text)) text = `'${text}`;
-  return `"${text.replace(/"/g, '""')}"`;
 }
 
 const SUBJECT_BADGE_STYLE = {
@@ -194,6 +189,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
   const [chapterId, setChapterId] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [search, setSearch] = useState('');
+  const [exportingPdf, setExportingPdf] = useState(false);
 
   const defaultSelectedBatches = useMemo(
     () => (scopedBatch && scopedBatch !== 'All Batches' ? [scopedBatch] : ['All Batches']),
@@ -569,7 +565,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
     return expectedRows.filter((row) => {
       if (statusFilter === 'submitted' && row.status !== 'submitted') return false;
       if (statusFilter === 'not_submitted' && row.status !== 'not_submitted' && row.status !== 'logged_other') return false;
-      if (statusFilter === 'excused' && row.status !== 'leave' && row.status !== 'absent') {
+      if (statusFilter === 'excused' && !['leave', 'absent', 'exempt'].includes(row.status)) {
         return false;
       }
       if (q) {
@@ -587,6 +583,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
     loggedOnlyCount: 0,
     notSubmittedCount: 0,
     excusedCount: 0,
+    exemptCount: 0,
     submissionRate: 0,
     totalQuestionsSolved: 0,
     totalSheetsUploaded: 0,
@@ -633,57 +630,30 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
     }
   };
 
-  const exportCsv = () => {
+  const exportPdf = () => {
     if (!visibleRows.length) {
       toast.info('No rows to export.');
       return;
     }
-    const headers = [
-      'Student ID',
-      'Student Name',
-      'Batch',
-      'Group',
-      'Status',
-      'Total Solved',
-      ...SOLVED_QUESTION_SUBJECTS,
-      'Sheet / Topics',
-      'Practice Sheet Links',
-    ];
-    const lines = [headers.map(csvEscape).join(',')];
-    visibleRows.forEach((row) => {
-      const sheetNotes = (row.sheets || [])
-        .filter((s) => s.sheetName)
-        .map((s) => `${s.subject}: ${s.sheetName}`)
-        .join(' | ');
-      const proofLinks = Array.from(
-        new Set(
-          (row.sheets || [])
-            .map((s) => resolveMentorProofUrl(s.mentorProofUrl || s.proofUrl))
-            .filter(Boolean),
-        ),
-      ).join(' | ');
-      const vals = [
-        row.studentId,
-        row.studentName,
-        row.batch,
-        row.group,
-        row.status,
-        row.totalSolved,
-        ...SOLVED_QUESTION_SUBJECTS.map((subj) => row.bySubject?.[subj] ?? 0),
-        sheetNotes,
-        proofLinks,
-      ];
-      lines.push(vals.map(csvEscape).join(','));
-    });
-    const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `solved-questions-${fromDate}-to-${toDate}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
+    setExportingPdf(true);
+    try {
+      downloadSolvedQuestionsPdf(visibleRows, {
+        fromDate,
+        toDate,
+        batch: effectiveBatch,
+        group: effectiveGroup,
+        subject,
+        chapterName: selectedChapter?.chapterName || '',
+        statusFilter,
+        search: search.trim(),
+        subjects: SOLVED_QUESTION_SUBJECTS,
+        chapters: data?.chapters || [],
+      });
+    } catch (err) {
+      toast.error(err?.message || 'Could not generate PDF report.');
+    } finally {
+      setExportingPdf(false);
+    }
   };
 
   const hasCustomFilters =
@@ -1442,12 +1412,14 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
           )}
         >
           <div className="text-[11px] uppercase tracking-[0.18em] font-semibold text-slate-500 dark:text-slate-400">
-            Leave / Absent
+            Leave / Exempt
           </div>
           <div className="mt-2 font-heading text-3xl font-bold text-amber-600 dark:text-amber-400">
             {isLoading ? '—' : summary.excusedCount}
           </div>
-          <div className="mt-1 text-[11px] text-slate-400">Excluded from defaulters</div>
+          <div className="mt-1 text-[11px] text-slate-400">
+            {isLoading ? '' : `${summary.exemptCount || 0} exempt · `}Excluded from defaulters
+          </div>
         </button>
       </div>
 
@@ -1588,12 +1560,13 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
               </button>
               <button
                 type="button"
-                onClick={exportCsv}
-                disabled={isLoading || visibleRows.length === 0}
+                data-testid="sq-export-pdf"
+                onClick={exportPdf}
+                disabled={isLoading || exportingPdf || visibleRows.length === 0}
                 className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
               >
-                <Download className="w-3.5 h-3.5" />
-                Export CSV
+                <FileText className="w-3.5 h-3.5" />
+                {exportingPdf ? 'Generating PDF...' : 'Export PDF'}
               </button>
               <button
                 type="button"
@@ -1804,6 +1777,17 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                             <CalendarOff className="w-3.5 h-3.5" />
                             Absent
                           </span>
+                        )}
+                        {row.status === 'exempt' && (
+                          <span className="inline-flex items-center gap-1.5 rounded-full bg-violet-50 dark:bg-violet-500/10 px-2.5 py-1 text-xs font-semibold text-violet-700 dark:text-violet-300">
+                            <ShieldOff className="w-3.5 h-3.5" />
+                            Exempt
+                          </span>
+                        )}
+                        {(row.exemptSubjects || []).length > 0 && (
+                          <div className="mt-1 max-w-[180px] text-[11px] text-violet-600 dark:text-violet-300">
+                            Exempt: {row.exemptSubjects.join(', ')}
+                          </div>
                         )}
                         {fromDate !== toDate && (
                           <div className="mt-1 text-[11px] text-slate-400">

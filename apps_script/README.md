@@ -60,7 +60,7 @@ Script. Both apps use that same server-side path; no APK-only setting is needed.
    Deploy**. Keep **Execute as: Me** and **Who has access: Anyone**; the upload
    key protects the upload action.
 
-The handler accepts PDF/JPEG/PNG/WebP up to 10 MB, creates the file privately,
+The handler accepts PDF/JPEG/PNG/WebP up to 30 MB, creates the file privately,
 and does not add public sharing. The gateway validates the resulting Drive
 permissions and only then acknowledges the upload. If you see a failure, the
 student gateway now reports the Apps Script's safe error message (for example,

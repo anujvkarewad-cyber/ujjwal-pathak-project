@@ -2,9 +2,18 @@
 and the solved-questions remind filter."""
 import asyncio
 
+from datetime import datetime, timedelta
+
 from db import STUDENT_EXEMPTIONS, get_db
-from exemptions_store import EXEMPTION_SUBJECTS, canonical_subject, normalize_subjects
+from exemptions_store import (
+    EXEMPTION_SUBJECTS,
+    canonical_subject,
+    normalize_subjects,
+    save_exemption,
+)
 from routers import student_dashboard
+from routers.student_auth import StudentImportItem, upsert_student_account
+from routers.student_dashboard import IST
 
 
 def seed_student_auth(client, mentor_headers, student_id="UMP0001", password="exempt-pass"):
@@ -196,3 +205,91 @@ def test_storage_roundtrip(client, mentor_headers):
     doc = run(read())
     assert doc and doc["subjects"] == ["FM"]
     assert doc["updatedBy"] == "student"
+
+
+def test_solved_report_exports_pending_and_exempt_subjects(client, mentor_headers, monkeypatch):
+    today_day = datetime.now(IST).date()
+    today = today_day.isoformat()
+    joined_on = (today_day - timedelta(days=1)).isoformat()
+    monkeypatch.setattr(student_dashboard, "_fetch_tracker_submissions_sync", lambda: [])
+    monkeypatch.setattr(student_dashboard, "_fetch_tracker_roster_sync", lambda: [])
+
+    async def seed():
+        db = get_db()
+        for sid, name in (("UMP7709", "Partial Exempt"), ("UMP7710", "Group Exempt")):
+            await upsert_student_account(
+                StudentImportItem(
+                    studentId=sid,
+                    studentName=name,
+                    password="Pass@7709",
+                    attempt="Jan 2027",
+                    batch="Fixture",
+                    group="Group 1",
+                    joinedOn=joined_on,
+                )
+            )
+        await save_exemption(db, "UMP7709", ["DT", "Costing"], updated_by="mentor")
+        await save_exemption(
+            db,
+            "UMP7710",
+            ["Accounts", "Law", "DT", "GST"],
+            updated_by="mentor",
+        )
+
+    asyncio.run(seed())
+
+    response = client.get(
+        f"/api/student-dashboard/solved-questions-report?from={today}&to={today}",
+        headers=mentor_headers,
+    )
+    assert response.status_code == 200, response.text
+    report = response.json()
+    rows = {row["studentId"]: row for row in report["items"]}
+
+    assert rows["UMP7709"]["status"] == "not_submitted"
+    assert rows["UMP7709"]["exemptionStatus"] == "Partially exempt"
+    assert rows["UMP7709"]["exemptSubjects"] == ["DT"]
+    assert rows["UMP7709"]["applicableSubjects"] == ["Accounts", "Law", "DT", "GST"]
+    assert rows["UMP7709"]["pendingSubjects"] == ["Accounts", "Law", "GST"]
+    assert rows["UMP7710"]["status"] == "exempt"
+    assert rows["UMP7710"]["exemptionStatus"] == "Fully exempt"
+    assert rows["UMP7710"]["pendingSubjects"] == []
+    assert report["summary"]["notSubmittedCount"] == 1
+    assert report["summary"]["excusedCount"] == 1
+    assert report["summary"]["exemptCount"] == 1
+
+    dt_response = client.get(
+        f"/api/student-dashboard/solved-questions-report?from={today}&to={today}&subject=DT",
+        headers=mentor_headers,
+    )
+    assert dt_response.status_code == 200, dt_response.text
+    dt_report = dt_response.json()
+    dt_rows = {row["studentId"]: row for row in dt_report["items"]}
+    assert dt_rows["UMP7709"]["status"] == "exempt"
+    assert dt_rows["UMP7709"]["pendingSubjects"] == []
+    assert dt_rows["UMP7710"]["status"] == "exempt"
+    assert dt_report["summary"]["notSubmittedCount"] == 0
+    assert dt_report["summary"]["exemptCount"] == 2
+
+    chapter_response = client.post(
+        "/api/student-dashboard/solved-question-chapters",
+        headers=mentor_headers,
+        json={
+            "subject": "DT",
+            "chapterName": "Exempt chapter must not create defaulters",
+            "batch": "All Batches",
+            "group": "Group 1",
+            "targetQuestions": 25,
+        },
+    )
+    assert chapter_response.status_code == 200, chapter_response.text
+    chapter_id = chapter_response.json()["chapter"]["chapterId"]
+    chapter_report_response = client.get(
+        f"/api/student-dashboard/solved-questions-report?from={today}&to={today}&chapterId={chapter_id}",
+        headers=mentor_headers,
+    )
+    assert chapter_report_response.status_code == 200, chapter_report_response.text
+    chapter_report = chapter_report_response.json()
+    assert chapter_report["selectedChapter"]["expectedCount"] == 0
+    assert chapter_report["selectedChapter"]["notSubmittedCount"] == 0
+    assert all(row["status"] == "exempt" for row in chapter_report["items"])
