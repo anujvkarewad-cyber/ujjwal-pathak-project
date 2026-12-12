@@ -16,7 +16,7 @@ import { cn } from '@/utils/format';
 import { matchesStudentGroup, TRACKER_GROUP_FILTERS } from '@/utils/studentGroup';
 
 
-export default function DailyTracker({ scopedBatch, scopedGroup, providedStudents, hideGrid = false } = {}) {
+export default function DailyTracker({ scopedBatch, scopedGroup, scopedStudentIds, providedStudents, hideGrid = false } = {}) {
   const [batch, setBatch] = useState(scopedBatch || 'All Batches');
   const [group, setGroup] = useState(scopedGroup || 'All Groups');
   const [dayIndex, setDayIndex] = useState(13);
@@ -43,6 +43,7 @@ export default function DailyTracker({ scopedBatch, scopedGroup, providedStudent
   }, [data?.list, sData?.options?.batchOptions]);
   const days = data?.days || [];
   const last7Start = Math.max(0, days.length - 7);
+  const scopedIdSet = useMemo(() => scopedStudentIds ? new Set(scopedStudentIds.map(id => String(id || '').trim().toUpperCase())) : null, [scopedStudentIds]);
   const visibleRows = useMemo(() => {
     const groupByStudent = new Map(
       (sData?.students || []).map((student) => [String(student.id || '').trim().toUpperCase(), student.group || ''])
@@ -52,8 +53,9 @@ export default function DailyTracker({ scopedBatch, scopedGroup, providedStudent
         ...student,
         group: student.group || groupByStudent.get(String(student.id || '').trim().toUpperCase()) || 'Unassigned',
       }))
-      .filter((student) => matchesStudentGroup(student.group, group));
-  }, [data?.list, group, sData?.students]);
+      .filter((student) => matchesStudentGroup(student.group, group)
+        && (!scopedIdSet || scopedIdSet.has(String(student.id || '').trim().toUpperCase())));
+  }, [data?.list, group, sData?.students, scopedIdSet]);
   // Students whose own start date (joining / batch start / mentor override) is
   // after this day are not expected to have submitted — excluded from totals.
   const expectedRows = visibleRows.filter((student) => !student.notExpected);
