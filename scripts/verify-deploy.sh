@@ -76,6 +76,9 @@ else
   for marker in "Published files" "Edit audience" \
                 "Optional. Leave blank to use an automatic chapter-based name." \
                 "test-chapter-group" "Choose at least one chapter for this subject." \
+                "Test batches" "Test groups" \
+                "Select one or more batches, or choose All Batches." \
+                "Select one or both groups, or choose Both Groups." \
                 "Choose at least one chapter for this test." \
                 "After this test window closes, any uploaded question paper and answer sheet will appear in student Materials under" \
                 "This chapter selection filters the MCQ question bank for" \
