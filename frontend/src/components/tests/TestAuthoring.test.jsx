@@ -116,7 +116,7 @@ test('batch and group audiences use checkboxes and save multiple selections', as
   expect(host.querySelector('[data-testid="test-batch"] select')).toBeNull();
   expect(host.querySelector('[data-testid="test-group"] select')).toBeNull();
   expect(batchChecks.length).toBeGreaterThan(2);
-  expect(groupChecks.map((input) => input.parentElement.textContent.trim())).toEqual(['Both Groups', 'Group 1', 'Group 2']);
+  expect(groupChecks.map((input) => input.parentElement.textContent.trim())).toEqual(['All Groups', 'Group 1', 'Group 2']);
 
   await click(chapterCheckbox(COST_CHAPTER));
   await click(batchChecks[1]);
@@ -128,6 +128,22 @@ test('batch and group audiences use checkboxes and save multiple selections', as
   expect(createMentorTest).toHaveBeenCalledWith(expect.objectContaining({
     batches: expect.arrayContaining([batchChecks[1].parentElement.textContent.trim(), batchChecks[2].parentElement.textContent.trim()]),
     groups: ['Group 1', 'Group 2'],
+    group: 'All Groups',
+  }));
+});
+
+test('selecting Group 1 alone saves only Group 1', async () => {
+  await renderAuthoring();
+  await click(host.querySelector('[data-testid="create-test"]'));
+  await click(chapterCheckbox(COST_CHAPTER));
+  const groupOne = [...host.querySelectorAll('[data-testid="test-group"] input[type="checkbox"]')]
+    .find((input) => input.parentElement.textContent.trim() === 'Group 1');
+  await click(groupOne);
+  await click(host.querySelector('[data-testid="save-test"]'));
+
+  expect(createMentorTest).toHaveBeenCalledWith(expect.objectContaining({
+    groups: ['Group 1'],
+    group: 'Group 1',
   }));
 });
 

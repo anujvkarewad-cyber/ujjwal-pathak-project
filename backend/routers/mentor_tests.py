@@ -209,8 +209,12 @@ def audience_values(payload: dict, plural: str, singular: str, all_value: str) -
     cleaned = []
     for value in values:
         text = clean_text(str(value), TARGET_MAX)
+        if plural == "groups" and text.strip().lower() in {"both", "both groups", "all", "all groups"}:
+            text = all_value
         if text and text not in cleaned:
             cleaned.append(text)
+    if plural == "groups" and all_value in cleaned:
+        return [all_value]
     return cleaned or [all_value]
 
 
@@ -231,13 +235,15 @@ def normalize_exclusive_audience(payload: dict) -> dict:
     from routers.mentor_workspace import group_key
 
     batches = audience_values(normalized, "batches", "batch", "All Batches")
-    groups = audience_values(normalized, "groups", "group", "Both Groups")
+    groups = audience_values(normalized, "groups", "group", "All Groups")
     all_batches = {"all", "all batches", "allbatches"}
+    all_groups = {"all", "all groups", "both groups"}
     if (
         len(batches) != 1
         or batches[0].strip().lower() in all_batches
         or len(groups) != 1
-        or group_key(groups[0]) in ("unknown", "both")
+        or groups[0].strip().lower() in all_groups
+        or group_key(groups[0]) == "unknown"
     ):
         normalized["exclusiveGroup"] = False
     return normalized
@@ -266,7 +272,7 @@ def build_document(payload: dict, *, test_id: str, now_ms: int, created_by: str 
     """Normalised mentor_tests document. Pure — safe to unit test."""
     chapters = clean_chapters(payload.get("chapters"))
     batches = audience_values(payload, "batches", "batch", "All Batches")
-    groups = audience_values(payload, "groups", "group", "Both Groups")
+    groups = audience_values(payload, "groups", "group", "All Groups")
     title = clean_text(payload.get("title"), TITLE_MAX) or generated_test_title({**payload, "chapters": chapters})
     doc = {
         "testId": test_id,
@@ -277,7 +283,7 @@ def build_document(payload: dict, *, test_id: str, now_ms: int, created_by: str 
         "batches": batches,
         "groups": groups,
         "batch": batches[0] if len(batches) == 1 else "All Batches",
-        "group": groups[0] if len(groups) == 1 else "Both Groups",
+        "group": groups[0] if len(groups) == 1 else "All Groups",
         "exclusiveGroup": bool(payload.get("exclusiveGroup")),
         "test_date": clean_text(payload.get("test_date"), 10),
         "window_start": clean_text(payload.get("window_start"), 32),
@@ -314,10 +320,10 @@ def apply_patch(doc: dict, patch: dict, *, now_ms: int) -> dict:
             updated[key] = clean_text(value, limits.get(key, TITLE_MAX))
             if key in ("batch", "group"):
                 plural = "batches" if key == "batch" else "groups"
-                all_value = "All Batches" if key == "batch" else "Both Groups"
+                all_value = "All Batches" if key == "batch" else "All Groups"
                 updated[plural] = [updated[key] or all_value]
         elif key in ("batches", "groups"):
-            all_value = "All Batches" if key == "batches" else "Both Groups"
+            all_value = "All Batches" if key == "batches" else "All Groups"
             singular = "batch" if key == "batches" else "group"
             cleaned = audience_values({key: value}, key, singular, all_value)
             updated[key] = cleaned
