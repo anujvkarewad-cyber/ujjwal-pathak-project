@@ -78,6 +78,22 @@ test('the test name is optional while at least one subject chapter is required',
   expect(createMentorTest).not.toHaveBeenCalled();
 });
 
+test('selecting Both targets the dedicated Both cohort only', async () => {
+  await renderAuthoring();
+  await click(host.querySelector('[data-testid="create-test"]'));
+  await click(chapterCheckbox(COST_CHAPTER));
+  const both = [...host.querySelectorAll('[data-testid="test-group"] input[type="checkbox"]')]
+    .find((input) => input.parentElement.textContent.trim() === 'Both');
+  expect(both).not.toBeNull();
+  await click(both);
+  await click(host.querySelector('[data-testid="save-test"]'));
+
+  expect(createMentorTest).toHaveBeenCalledWith(expect.objectContaining({
+    groups: ['Both'],
+    group: 'Both',
+  }));
+});
+
 test('changing the subject filters its chapters and clears the previous selection', async () => {
   await renderAuthoring();
   await click(host.querySelector('[data-testid="create-test"]'));
@@ -116,7 +132,7 @@ test('batch and group audiences use checkboxes and save multiple selections', as
   expect(host.querySelector('[data-testid="test-batch"] select')).toBeNull();
   expect(host.querySelector('[data-testid="test-group"] select')).toBeNull();
   expect(batchChecks.length).toBeGreaterThan(2);
-  expect(groupChecks.map((input) => input.parentElement.textContent.trim())).toEqual(['All Groups', 'Group 1', 'Group 2']);
+  expect(groupChecks.map((input) => input.parentElement.textContent.trim())).toEqual(['All Groups', 'Group 1', 'Group 2', 'Both']);
 
   await click(chapterCheckbox(COST_CHAPTER));
   await click(batchChecks[1]);

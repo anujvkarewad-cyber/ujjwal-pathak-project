@@ -209,14 +209,16 @@ def audience_values(payload: dict, plural: str, singular: str, all_value: str) -
     cleaned = []
     for value in values:
         text = clean_text(str(value), TARGET_MAX)
-        if plural == "groups" and text.strip().lower() in {"both", "both groups", "all", "all groups"}:
-            text = all_value
+        if plural == "groups":
+            normalized_group = text.strip().lower()
+            if normalized_group in {"both", "both groups"}:
+                text = "Both"
+            elif normalized_group in {"all", "all groups"}:
+                text = all_value
         if text and text not in cleaned:
             cleaned.append(text)
-    if plural == "groups":
-        aliases = {"both", "both groups", "all", "all groups"}
-        concrete = [value for value in cleaned if value.strip().lower() not in aliases]
-        return concrete or [all_value]
+    if plural == "groups" and all_value in cleaned:
+        return [all_value]
     return cleaned or [all_value]
 
 
@@ -239,7 +241,7 @@ def normalize_exclusive_audience(payload: dict) -> dict:
     batches = audience_values(normalized, "batches", "batch", "All Batches")
     groups = audience_values(normalized, "groups", "group", "All Groups")
     all_batches = {"all", "all batches", "allbatches"}
-    all_groups = {"all", "all groups", "both groups"}
+    all_groups = {"all", "all groups"}
     if (
         len(batches) != 1
         or batches[0].strip().lower() in all_batches

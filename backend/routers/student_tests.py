@@ -231,7 +231,7 @@ def direct_download_url(url) -> str:
 
 
 def matches_target(test: dict, account: dict) -> bool:
-    """A blank/all target means everyone; arrays match any selected audience."""
+    """A blank/all target means everyone; explicit groups match exactly."""
     from routers.mentor_workspace import group_key
 
     batches = test.get("batches")
@@ -247,23 +247,22 @@ def matches_target(test: dict, account: dict) -> bool:
     if not isinstance(batches, list):
         batches = [test.get("batch")] if test.get("batch") else []
     if not isinstance(groups, list):
-        legacy_group = str(test.get("group") or "").strip()
-        groups = ["All Groups"] if legacy_group.lower() in {"both", "both groups", "all", "all groups"} else ([legacy_group] if legacy_group else [])
+        groups = [test.get("group")] if test.get("group") else []
+
     want_batches = {str(value).strip().lower() for value in batches if value}
-    all_group_tokens = {"all", "all groups", "both", "both groups"}
+    all_group_tokens = {"all", "all groups"}
     raw_groups = {str(value).strip().lower() for value in groups if value}
-    concrete_groups = raw_groups - all_group_tokens
-    want_groups = {group_key(value) for value in groups if value and str(value).strip().lower() not in all_group_tokens}
+    want_groups = {
+        group_key(value)
+        for value in groups
+        if value and str(value).strip().lower() not in all_group_tokens
+    }
     all_batches = not want_batches or bool(want_batches & {"all", "all batches", "both"})
-    all_groups = not concrete_groups
+    all_groups = not raw_groups or bool(raw_groups & all_group_tokens)
 
     have_batch = str(account.get("batch") or "").strip().lower()
     have_group = group_key(account.get("group"))
-    if not all_batches and have_batch not in want_batches:
-        return False
-    if not all_groups and have_group not in want_groups:
-        return False
-    return True
+    return (all_batches or have_batch in want_batches) and (all_groups or have_group in want_groups)
 
 
 # --------------------------------------------------------------------------- #

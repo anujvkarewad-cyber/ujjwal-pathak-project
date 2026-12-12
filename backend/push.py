@@ -220,7 +220,7 @@ async def _student_unreachable_reason(db, student_id: str) -> Optional[str]:
 # audience helpers
 # --------------------------------------------------------------------------- #
 def matches_audience(doc: dict, account: dict) -> bool:
-    """Match legacy scalar or multi-select batch/group audiences."""
+    """Match legacy scalar or multi-select batch/group audiences exactly."""
     from routers.mentor_workspace import group_key
 
     batches = doc.get("batches")
@@ -236,15 +236,18 @@ def matches_audience(doc: dict, account: dict) -> bool:
     if not isinstance(batches, list):
         batches = [doc.get("batch") or doc.get("audience")]
     if not isinstance(groups, list):
-        legacy_group = str(doc.get("group") or "").strip()
-        groups = ["All Groups"] if legacy_group.lower() in {"both", "both groups", "all", "all groups"} else ([legacy_group] if legacy_group else [])
+        groups = [doc.get("group")] if doc.get("group") else []
+
     want_batches = {str(value).strip().lower() for value in batches if value}
-    all_group_tokens = {"all", "all groups", "both", "both groups"}
+    all_group_tokens = {"all", "all groups"}
     raw_groups = {str(value).strip().lower() for value in groups if value}
-    concrete_groups = raw_groups - all_group_tokens
-    want_groups = {group_key(value) for value in groups if value and str(value).strip().lower() not in all_group_tokens}
+    want_groups = {
+        group_key(value)
+        for value in groups
+        if value and str(value).strip().lower() not in all_group_tokens
+    }
     all_batches = not want_batches or bool(want_batches & {"all", "all batches", "both"})
-    all_groups = not concrete_groups
+    all_groups = not raw_groups or bool(raw_groups & all_group_tokens)
 
     have_batch = str(account.get("batch") or "").strip().lower()
     have_group = group_key(account.get("group"))
