@@ -13,7 +13,7 @@ def test_created_multi_audience_is_persisted_and_matches_student_and_push():
     assert doc["batches"] == ["Before Result Batch 1", "After Result Batch 1"]
     assert doc["groups"] == ["Group 1", "Group 2"]
     assert doc["batch"] == "All Batches"
-    assert doc["group"] == "Both Groups"
+    assert doc["group"] == "All Groups"
     for batch in doc["batches"]:
         for group in doc["groups"]:
             student = {"batch": batch, "group": group}
@@ -21,6 +21,32 @@ def test_created_multi_audience_is_persisted_and_matches_student_and_push():
             assert matches_audience(doc, student)
     assert not matches_target(doc, {"batch": "Unselected Batch", "group": "Group 1"})
     assert not matches_audience(doc, {"batch": "Before Result Batch 1", "group": "Unselected Group"})
+    assert not matches_target(doc, {"batch": "Before Result Batch 1", "group": "Both"})
+    assert not matches_audience(doc, {"batch": "Before Result Batch 1", "group": "Both"})
+
+
+def test_group_one_audience_excludes_group_two_and_both_sentinel():
+    doc = build_document({
+        "chapters": ["Chapter 1"],
+        "batch": "Before Result Batch 1",
+        "group": "Group 1",
+    }, test_id="MT-group-one", now_ms=1)
+
+    assert doc["groups"] == ["Group 1"]
+    assert doc["group"] == "Group 1"
+    for matcher in (matches_target, matches_audience):
+        assert matcher(doc, {"batch": "Before Result Batch 1", "group": "Group 1"})
+        assert not matcher(doc, {"batch": "Before Result Batch 1", "group": "Group 2"})
+        assert not matcher(doc, {"batch": "Before Result Batch 1", "group": "Both"})
+
+
+def test_both_group_aliases_collapse_to_all_groups_sentinel():
+    doc = build_document({
+        "chapters": ["Chapter 1"],
+        "groups": ["Group 1", "Group 2", "Both Groups"],
+    }, test_id="MT-all-groups", now_ms=1)
+    assert doc["groups"] == ["All Groups"]
+    assert doc["group"] == "All Groups"
 
 
 def test_editing_multi_audience_replaces_both_arrays_and_legacy_fields():

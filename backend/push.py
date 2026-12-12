@@ -236,11 +236,14 @@ def matches_audience(doc: dict, account: dict) -> bool:
     if not isinstance(batches, list):
         batches = [doc.get("batch") or doc.get("audience")]
     if not isinstance(groups, list):
-        groups = [doc.get("group")]
+        legacy_group = str(doc.get("group") or "").strip()
+        groups = ["All Groups"] if legacy_group.lower() in {"both", "both groups", "all", "all groups"} else ([legacy_group] if legacy_group else [])
     want_batches = {str(value).strip().lower() for value in batches if value}
-    want_groups = {group_key(value) for value in groups if value}
+    all_group_tokens = {"all", "all groups", "both", "both groups"}
+    raw_groups = {str(value).strip().lower() for value in groups if value}
+    want_groups = {group_key(value) for value in groups if value and str(value).strip().lower() not in all_group_tokens}
     all_batches = not want_batches or bool(want_batches & {"all", "all batches", "both"})
-    all_groups = not want_groups or bool(want_groups & {"all", "both", "both groups"})
+    all_groups = not raw_groups or bool(raw_groups & all_group_tokens)
 
     have_batch = str(account.get("batch") or "").strip().lower()
     have_group = group_key(account.get("group"))
