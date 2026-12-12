@@ -43,9 +43,13 @@ export default function BatchWorkspace() {
   const batches = currentBatchNames(students);
   const [searchParams] = useSearchParams();
   const focused = students.find(s => s.id === searchParams.get('studentId'));
-  const [chosenBatch, setBatch] = useState('');
-  const [chosenGroup, setGroup] = useState('');
-  const group = chosenGroup || (focused?.groupKey !== 'unknown' && focused?.groupKey) || 'group1';
+  const [scope, setScope] = useState({ batch: '', group: '' });
+  const fallbackGroup = WORKSPACE_GROUPS.some(g => g.key === focused?.groupKey) ? focused.groupKey : 'group1';
+  const group = WORKSPACE_GROUPS.some(g => g.key === scope.group) ? scope.group : fallbackGroup;
+  const batch = batches.includes(scope.batch)
+    ? scope.batch
+    : (batches.includes(focused?.batch) ? focused.batch : batches[0] || '');
+  const scopeValue = JSON.stringify([batch, group]);
   const [tab, setTab] = useState('students');
   const [replyDraft, setReplyDraft] = useState(null);
   const metrics = useQuery({
@@ -54,7 +58,6 @@ export default function BatchWorkspace() {
     enabled: tab === 'students' && students.length > 0, staleTime: 60000, retry: false,
   });
   const displayStudents = mergeWorkspaceStudentMetrics(students, metrics.data);
-  const batch = batches.includes(chosenBatch) ? chosenBatch : focused?.batch || batches[0] || '';
   const groupSpec = WORKSPACE_GROUPS.find(g => g.key === group);
   const rows = workspaceStudents(students, batch, group);
   const mappedCount = WORKSPACE_GROUPS.reduce((n, g) => n + workspaceStudents(students, batch, g.key).length, 0);
@@ -66,8 +69,32 @@ export default function BatchWorkspace() {
   if (!batch) return <div className="rounded-xl border border-slate-200 p-5">No populated batches found in the current roster. No new batch has been created.</div>;
   return <div className="space-y-5" data-testid="batch-workspace">
     <div className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 flex flex-wrap items-center gap-5">
-      <label className="text-xs text-slate-500">Batch<select aria-label="Workspace batch" className="ml-3 rounded-lg border border-slate-200 bg-transparent px-3 py-2 text-sm" value={batch} onChange={e => setBatch(e.target.value)}>{batches.map(b => <option key={b}>{b}</option>)}</select></label>
-      <div className="flex rounded-lg bg-slate-100 p-1 dark:bg-slate-800">{WORKSPACE_GROUPS.map(g => <button key={g.key} aria-pressed={group === g.key} onClick={() => setGroup(g.key)} className={`rounded-md px-4 py-2 text-xs ${group === g.key ? 'bg-white text-blue-600 shadow-sm dark:bg-slate-900' : 'text-slate-500'}`}>{g.label}<span className="ml-2 text-slate-400">{workspaceStudents(students, batch, g.key).length}</span></button>)}</div>
+      <label className="flex items-center gap-3 text-xs text-slate-500">
+        Batch · group
+        <select
+          aria-label="Batch and group"
+          className="min-w-64 rounded-lg border border-slate-200 bg-transparent px-3 py-2 text-sm text-slate-800 dark:text-slate-100"
+          value={scopeValue}
+          onChange={e => {
+            try {
+              const [nextBatch, nextGroup] = JSON.parse(e.target.value);
+              if (batches.includes(nextBatch) && WORKSPACE_GROUPS.some(g => g.key === nextGroup)) {
+                setScope({ batch: nextBatch, group: nextGroup });
+              }
+            } catch { /* ignore invalid option values */ }
+          }}
+        >
+          {batches.map(b => (
+            <optgroup key={b} label={b}>
+              {WORKSPACE_GROUPS.map(g => (
+                <option key={`${b}:${g.key}`} value={JSON.stringify([b, g.key])}>
+                  {g.label} · {workspaceStudents(students, b, g.key).length} students
+                </option>
+              ))}
+            </optgroup>
+          ))}
+        </select>
+      </label>
       <span className="text-xs text-slate-500 md:ml-auto">{rows.length} current students · Exclusive membership</span>
     </div>
     {unassignedCount > 0 && <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">{unassignedCount} current student(s) have an unknown/unassigned group. They are not assigned automatically. Review them in the original Students page.</p>}

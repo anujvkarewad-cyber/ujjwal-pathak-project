@@ -5,6 +5,7 @@ import {
   LayoutDashboard,
   MessageSquare,
   Users,
+  ClipboardCheck,
   UsersRound,
   Settings,
   GraduationCap,
@@ -45,6 +46,12 @@ const NAV = [
     label: "Batches & groups",
     icon: Users,
     testid: "nav-batches",
+  },
+  {
+    to: "/tests",
+    label: "Tests",
+    icon: ClipboardCheck,
+    testid: "nav-tests",
   },
   {
     to: "/students",

@@ -11,9 +11,10 @@ test('main navigation exposes the student roster without duplicating cohort tool
   try {
     await act(async () => root.render(<Sidebar open={false} onClose={() => {}} />));
     const groups = host.querySelectorAll('nav details');
-    expect([...groups[0].querySelectorAll('a')].map(a => a.getAttribute('href'))).toEqual(['/', '/batches', '/students', '/target-plans', '/access-off-students', '/exemptions', '/messages', '/notes-inbox', '/daily-live-quiz', '/sheet-sources', '/settings']);
+    expect([...groups[0].querySelectorAll('a')].map(a => a.getAttribute('href'))).toEqual(['/', '/batches', '/tests', '/students', '/target-plans', '/access-off-students', '/exemptions', '/messages', '/notes-inbox', '/daily-live-quiz', '/sheet-sources', '/settings']);
+    expect(host.querySelector('[data-testid="nav-tests"]')?.textContent).toBe('Tests');
     expect(host.querySelector('[data-testid="nav-students"]').getAttribute('href')).toBe('/students');
-    for (const name of ['daily-tracker', 'tests', 'notes', 'announcements', 'leaderboard', 'password-reset', 'live-quiz']) expect(host.querySelector(`[data-testid="nav-${name}"]`)).toBeNull();
+    for (const name of ['daily-tracker', 'notes', 'announcements', 'leaderboard', 'password-reset', 'live-quiz']) expect(host.querySelector(`[data-testid="nav-${name}"]`)).toBeNull();
     expect(groups[1].open).toBe(false); expect(groups[2].open).toBe(false);
     const paths = [...host.querySelectorAll('nav a')].map(a => a.getAttribute('href'));
     expect(new Set(paths).size).toBe(paths.length);
