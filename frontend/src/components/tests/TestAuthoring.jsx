@@ -45,7 +45,7 @@ const SUBJECT_GROUP_MAP = {
 };
 
 const SUBJECTS = Object.keys(SUBJECT_GROUP_MAP);
-const GROUP_OPTIONS = ['Group 1', 'Group 2'];
+const GROUP_OPTIONS = ['Group 1', 'Group 2', 'Both'];
 const GROUP_ALL = 'All Groups';
 const BATCH_OPTIONS = [...ENROLLMENT_BATCHES];
 
@@ -54,13 +54,18 @@ const asSelection = (values, legacyValue, allValue) => {
   return legacyValue ? [legacyValue] : [allValue];
 };
 
-const audienceGroupValue = (value) => ['both', 'both groups', 'all', 'all groups'].includes(String(value || '').trim().toLowerCase()) ? GROUP_ALL : value;
+const audienceGroupValue = (value) => {
+  const normalized = String(value || '').trim().toLowerCase();
+  if (normalized === 'both' || normalized === 'both groups') return 'Both';
+  if (normalized === 'all' || normalized === 'all groups') return GROUP_ALL;
+  return value;
+};
 
 const normalizeStoredGroups = (values, legacyValue) => {
   if (Array.isArray(values)) {
-    const aliases = new Set(['both', 'both groups', 'all', 'all groups']);
-    const concrete = [...new Set(values.filter((value) => !aliases.has(String(value || '').trim().toLowerCase())))];
-    return concrete.length ? concrete : [GROUP_ALL];
+    const normalized = [...new Set(values.map(audienceGroupValue))];
+    if (normalized.includes(GROUP_ALL)) return [GROUP_ALL];
+    return normalized.length ? normalized : [GROUP_ALL];
   }
   const legacy = String(legacyValue || '').trim();
   return !legacy ? [GROUP_ALL] : [audienceGroupValue(legacy)];
@@ -537,7 +542,7 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
                   </label>
                 ))}
               </div>
-              <span className="mt-1 block text-[11px] text-slate-400">Select Group 1, Group 2, both groups, or All Groups.</span>
+              <span className="mt-1 block text-[11px] text-slate-400">Select Group 1, Group 2, or Both. All Groups includes everyone.</span>
             </div>
 
             <Field label="Test date">

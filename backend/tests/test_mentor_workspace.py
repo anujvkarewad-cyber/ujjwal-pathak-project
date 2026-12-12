@@ -170,6 +170,24 @@ def test_new_exclusive_test_and_push_targets_match():
     assert not matches_target(doc,{'batch':B2,'group':'Both'})
 
 
+def test_regular_test_targeting_keeps_both_group_distinct():
+    from routers.student_tests import matches_target
+    import push
+
+    for group_label in ('Both', 'Both Groups'):
+        doc = {'batch': B1, 'group': group_label}
+        for matcher in (matches_target, push.matches_audience):
+            assert matcher(doc, {'batch': B1, 'group': 'Both'})
+            assert not matcher(doc, {'batch': B1, 'group': 'Group 1'})
+            assert not matcher(doc, {'batch': B1, 'group': 'Group 2'})
+            assert not matcher(doc, {'batch': B2, 'group': 'Both'})
+
+    group_one_doc = {'batch': B1, 'group': 'Group 1'}
+    for matcher in (matches_target, push.matches_audience):
+        assert matcher(group_one_doc, {'batch': B1, 'group': 'Group 1'})
+        assert not matcher(group_one_doc, {'batch': B1, 'group': 'Both'})
+
+
 def test_student_announcement_read_uses_backend_filter(client,mentor_headers,current):
     p=review(client,mentor_headers,kind='announcement',scopes=[{'batch':B1,'group':'group1'}],title='Private group',text='Only group1').json()['planId']
     commit(client,mentor_headers,p)
