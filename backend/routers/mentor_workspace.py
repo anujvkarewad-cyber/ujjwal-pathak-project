@@ -90,7 +90,7 @@ async def roster():
     pi = next((header.index(n) for n in ("whatsapp number", "whatsapp", "phone number", "mobile number", "phone", "mobile") if n in header), None)
     account_rows = await get_db()[STUDENT_ACCOUNTS].find(
         {},
-        {"studentId": 1, "batch": 1, "group": 1, "phone": 1, "whatsapp": 1,
+        {"studentId": 1, "studentName": 1, "batch": 1, "group": 1, "phone": 1, "whatsapp": 1,
          "removedAt": 1, "status": 1, "accessEnabled": 1},
     ).to_list(length=5000)
     accounts = {str(x.get("studentId") or "").strip().upper(): x for x in account_rows}
@@ -108,6 +108,7 @@ async def roster():
         if account and (account.get("removedAt") or str(account.get("status") or "").lower() == "removed"):
             continue
         batch, raw_group = cell(bi), cell(gi)
+        # Contact fallback is resolved by exact Student ID, never by name.
         phone = (
             str((account or {}).get("phone") or "").strip()
             or str((account or {}).get("whatsapp") or "").strip()

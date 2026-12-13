@@ -37,6 +37,31 @@ def test_student_directory_uses_contact_response_fallback(client, mentor_headers
     assert by_id["UMP1202"]["phone"] == ""
 
 
+def test_student_directory_uses_account_phone_and_whatsapp_fallback(client, mentor_headers):
+    import asyncio
+    from db import STUDENT_ACCOUNTS, get_db
+
+    async def seed():
+        db = get_db()
+        await db[STUDENT_ACCOUNTS].insert_many([
+            {"studentId": "UMP1001", "studentName": "Phone Field Student", "phone": "+91 90000 11111"},
+            {"studentId": "UMP1002", "studentName": "WhatsApp Field Student", "whatsapp": "+91 90000 22222"},
+        ])
+
+    asyncio.run(seed())
+    response = client.get("/api/student-dashboard/students/directory", headers=mentor_headers)
+    assert response.status_code == 200, response.text
+    by_id = {student["studentId"]: student for student in response.json()["students"]}
+    assert by_id["UMP1001"]["name"] == "Phone Field Student"
+    assert by_id["UMP1001"]["phone"] == "+91 90000 11111"
+    assert by_id["UMP1002"]["name"] == "WhatsApp Field Student"
+    assert by_id["UMP1002"]["phone"] == "+91 90000 22222"
+    profile = client.get("/api/student-dashboard/students/UMP1002/profile", headers=mentor_headers)
+    assert profile.status_code == 200, profile.text
+    assert profile.json()["name"] == "WhatsApp Field Student"
+    assert profile.json()["phone"] == "+91 90000 22222"
+
+
 def test_batch_announcement_never_reaches_another_batch(client, mentor_headers):
     """A batch-targeted announcement must not appear in another batch's app."""
     actor = seed_student_auth(client, mentor_headers, student_id="UMP0007")
