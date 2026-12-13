@@ -886,6 +886,130 @@ async def _sheet_students_rows() -> list:
     return resp.json().get("values") or []
 
 
+CONTACT_RESPONSES_SHEET_ID = os.environ.get(
+    "STUDENT_CONTACT_RESPONSES_SHEET_ID",
+    "1eeJdeNHdTMWF2vLy65f1cCMhZ469Y_kJ3RnY32DbKA0",
+).strip()
+CONTACT_RESPONSES_TAB = os.environ.get("STUDENT_CONTACT_RESPONSES_TAB", "Form responses 1").strip()
+CONTACT_RESPONSES_ROW_LIMIT = 2000
+_CONTACT_PHONE_CACHE: dict = {"at": 0.0, "phones": None}
+_CONTACT_PHONE_CACHE_TTL = 300
+
+
+def _parse_contact_timestamp(raw: str, row_index: int) -> tuple:
+    """Order form submissions by timestamp, falling back to their sheet row order."""
+    text = str(raw or "").strip()
+    parsed = None
+    if text:
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            for pattern in (
+                "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%d/%m/%Y",
+                "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m/%d/%Y",
+            ):
+                try:
+                    parsed = datetime.strptime(text, pattern)
+                    break
+                except ValueError:
+                    continue
+    if parsed is None:
+        return (0, row_index)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return (parsed.timestamp(), 0)
+
+
+def _valid_contact_phone(raw: str) -> bool:
+    """Reject blank/obviously malformed form entries instead of guessing digits."""
+    digits = re.sub(r"\D", "", str(raw or ""))
+    national = digits
+    if len(digits) == 11 and digits.startswith("0"):
+        national = digits[1:]
+    elif len(digits) == 12 and digits.startswith("91"):
+        national = digits[2:]
+    elif len(digits) == 14 and digits.startswith("0091"):
+        national = digits[4:]
+    return len(national) == 10 and national[0] in "6789"
+
+
+def _contact_phones_from_rows(rows: list) -> dict[str, str]:
+    """Latest valid WhatsApp number per exact Student ID from contact responses."""
+    if not rows:
+        return {}
+    headers = [" ".join(str(value or "").strip().lower().split()) for value in rows[0]]
+
+    def column(*names):
+        return next((headers.index(name) for name in names if name in headers), None)
+
+    sid_col = column("student id", "studentid")
+    phone_col = column("whatsapp number", "whatsapp", "phone number", "mobile number", "phone", "mobile")
+    timestamp_col = column("timestamp")
+    if sid_col is None or phone_col is None:
+        return {}
+
+    latest = {}
+    for row_index, row in enumerate(rows[1:], start=1):
+        sid = normalize_student_id(str(row[sid_col] if sid_col < len(row) else ""))
+        if not re.fullmatch(r"UMP\d{4,}", sid):
+            continue
+        phone = str(row[phone_col] if phone_col < len(row) else "").strip()
+        timestamp = str(row[timestamp_col] if timestamp_col is not None and timestamp_col < len(row) else "")
+        order = _parse_contact_timestamp(timestamp, row_index)
+        current = latest.get(sid)
+        if current is None or order > current[0]:
+            latest[sid] = (order, phone)
+        elif order == current[0] and phone != current[1]:
+            # Same-time conflicting submissions are ambiguous: hide, do not pick.
+            latest[sid] = (order, "")
+    return {
+        sid: phone for sid, (_order, phone) in latest.items()
+        if phone and _valid_contact_phone(phone)
+    }
+
+
+async def lookup_contact_phones(student_ids: list[str]) -> dict[str, str]:
+    """Fallback contact lookup by Student ID; never matches on name.
+
+    Contact responses are a fallback for missing account/Students-sheet fields.
+    A short cache avoids rereading the form-response tab for every dashboard load.
+    """
+    wanted = {normalize_student_id(sid) for sid in student_ids if normalize_student_id(sid)}
+    if not wanted:
+        return {}
+    now = datetime.now(timezone.utc).timestamp()
+    cached = _CONTACT_PHONE_CACHE.get("phones")
+    if cached is None or now - _CONTACT_PHONE_CACHE.get("at", 0) >= _CONTACT_PHONE_CACHE_TTL:
+        try:
+            from routers.notes_inbox import _google_token
+
+            token = _google_token()
+            url = f"https://sheets.googleapis.com/v4/spreadsheets/{CONTACT_RESPONSES_SHEET_ID}/values:batchGet"
+            async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+                response = await client.get(
+                    url,
+                    headers={"Authorization": f"Bearer {token}"},
+                    params={
+                        "ranges": f"'{CONTACT_RESPONSES_TAB}'!A1:G{CONTACT_RESPONSES_ROW_LIMIT}",
+                        "valueRenderOption": "FORMATTED_VALUE",
+                    },
+                )
+            if response.status_code >= 400:
+                logger.warning("Contact response sheet read failed (HTTP %s).", response.status_code)
+                return {}
+            ranges = response.json().get("valueRanges") or []
+            rows = (ranges[0].get("values") or []) if ranges else []
+            if len(rows) >= CONTACT_RESPONSES_ROW_LIMIT:
+                logger.warning("Contact response sheet exceeded the bounded read; ignoring fallback phones.")
+                return {}
+            cached = _contact_phones_from_rows(rows)
+            _CONTACT_PHONE_CACHE.update(at=now, phones=cached)
+        except Exception:
+            logger.exception("Contact response sheet could not be read; using stored phone fields only.")
+            return {}
+    return {sid: cached[sid] for sid in wanted if sid in cached}
+
+
 async def _accounts_lite() -> list:
     db = get_db()
     cursor = db[STUDENT_ACCOUNTS].find(

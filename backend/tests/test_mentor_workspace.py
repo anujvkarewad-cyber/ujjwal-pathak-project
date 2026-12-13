@@ -51,6 +51,35 @@ def test_group_keys(value, key):
     assert ws.group_key(value) == key
 
 
+def test_roster_uses_contact_response_fallback_by_id_only(client, mentor_headers, monkeypatch):
+    async def sheet_rows():
+        return [
+            ["Student ID", "Student Name", "Batch", "Group"],
+            ["UMP1201", "Duplicate Name", B1, "Group 1"],
+            ["UMP1202", "Duplicate Name", B1, "Group 2"],
+        ]
+
+    async def contact_phones(student_ids):
+        assert set(student_ids) == {"UMP1201", "UMP1202"}
+        return {"UMP1201": "9000012001"}
+
+    monkeypatch.setattr(ws, "_sheet_students_rows", sheet_rows)
+    monkeypatch.setattr(ws, "lookup_contact_phones", contact_phones)
+    async def seed():
+        db = get_db()
+        await db[STUDENT_ACCOUNTS].insert_many([
+            {"studentId": "UMP1201", "batch": B1, "group": "Group 1"},
+            {"studentId": "UMP1202", "batch": B1, "group": "Group 2"},
+        ])
+    run(seed())
+
+    response = client.get("/api/mentor-workspace/roster", headers=mentor_headers)
+    assert response.status_code == 200, response.text
+    by_id = {row["studentId"]: row for row in response.json()["students"]}
+    assert by_id["UMP1201"]["phone"] == "9000012001"
+    assert by_id["UMP1202"]["phone"] == ""
+
+
 def test_new_endpoints_require_mentor(client):
     assert client.get('/api/mentor-workspace/roster').status_code in (401,403)
     assert client.post('/api/mentor-workspace/review', json={'kind':'message'}).status_code in (401,403)

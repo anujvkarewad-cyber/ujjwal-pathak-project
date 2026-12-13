@@ -9,6 +9,12 @@ let host,root;
 beforeEach(()=>{useStudents.mockReturnValue({isLoading:false});host=document.createElement('div');document.body.appendChild(host);root=createRoot(host);});
 afterEach(async()=>{await act(async()=>root.unmount());host.remove();});
 const student={id:'UMP0001',name:'Current student',batch:'Current batch',group:'Group 1'};
+test('provided roster displays the phone beside the matching student name',async()=>{
+ await act(async()=>root.render(<StudentTable providedStudents={[{...student,phone:'9000012001'}]} />));
+ const row=host.querySelector('[data-testid="row-UMP0001"]');
+ expect(row.textContent).toContain('Current student');
+ expect(row.querySelector('[data-testid="phone-UMP0001"]').textContent).toContain('9000012001');
+});
 test('provided roster displays joined attendance/status/risk without enabling legacy enrichment',async()=>{
  await act(async()=>root.render(<StudentTable providedStudents={[{...student,attendance:85,status:'Active',risk:'Healthy'}]} showMetricsSource />));
  expect(useStudents).toHaveBeenLastCalledWith({enabled:false});
