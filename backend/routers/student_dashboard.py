@@ -611,7 +611,7 @@ async def mentor_student_directory(_mentor=Depends(require_mentor)):
     db = get_db()
     accounts = await db[STUDENT_ACCOUNTS].find(
         {},
-        {"_id": 0, "studentId": 1, "studentName": 1, "email": 1, "phone": 1,
+        {"_id": 0, "studentId": 1, "studentName": 1, "email": 1, "phone": 1, "whatsapp": 1,
          "address": 1, "batch": 1, "group": 1, "attempt": 1, "caLevel": 1,
          "joinedOn": 1, "master": 1, "status": 1, "removedAt": 1,
          "accessEnabled": 1, "accessReason": 1},
@@ -639,7 +639,7 @@ async def mentor_student_directory(_mentor=Depends(require_mentor)):
             "studentId": sid,
             "name": acc.get("studentName") or sid,
             "email": acc.get("email") or "",
-            "phone": acc.get("phone") or "",
+            "phone": str(acc.get("phone") or "").strip() or str(acc.get("whatsapp") or "").strip(),
             "city": acc.get("address") or "",
             "batch": acc.get("batch") or "",
             "group": acc.get("group") or "",
@@ -726,7 +726,7 @@ async def mentor_student_profile(student_id: str, _mentor=Depends(require_mentor
         "name": name,
         "avatar": _slug_avatar(name, sid),
         "email": acc.get("email") or "",
-        "phone": acc.get("phone") or "",
+        "phone": str(acc.get("phone") or "").strip() or str(acc.get("whatsapp") or "").strip(),
         "city": acc.get("address") or "",
         "joinedOn": str(acc.get("joinedOn") or "")[:10],
         "batch": acc.get("batch") or "",

@@ -9,8 +9,14 @@ let host,root;
 beforeEach(()=>{useStudents.mockReturnValue({isLoading:false});host=document.createElement('div');document.body.appendChild(host);root=createRoot(host);});
 afterEach(async()=>{await act(async()=>root.unmount());host.remove();});
 const student={id:'UMP0001',name:'Current student',batch:'Current batch',group:'Group 1'};
+test('provided roster displays the phone beside the correct student name',async()=>{
+ await act(async()=>root.render(<StudentTable providedStudents={[{...student,phone:'+91 98765 43210'}]} />));
+ const row=host.querySelector('[data-testid="row-UMP0001"]');
+ expect(row.textContent).toContain('Current student');
+ expect(row.querySelector('[data-testid="phone-UMP0001"]').textContent).toContain('+91 98765 43210');
+});
 test('provided roster displays joined attendance/status/risk without enabling legacy enrichment',async()=>{
- await act(async()=>root.render(<StudentTable providedStudents={[{...student,attendance:85,status:'Active',risk:'Healthy'}]} showMetricsSource />));
+ await act(async()=>root.render(<StudentTable providedStudents={[{...student,phone:'9876543210',attendance:85,status:'Active',risk:'Healthy'}]} showMetricsSource />));
  expect(useStudents).toHaveBeenLastCalledWith({enabled:false});
  const row=host.querySelector('[data-testid="row-UMP0001"]');
  expect(row.textContent).toContain('85%');expect(row.textContent).toContain('Active');expect(row.textContent).toContain('Healthy');
