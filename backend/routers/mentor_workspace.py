@@ -22,6 +22,7 @@ from db import STUDENT_ACCOUNTS, STUDENT_MESSAGES, get_db
 from routers.student_auth import (
     _drift_cache,
     _sheet_students_rows,
+    lookup_contact_phones,
     ALLOWED_STUDENT_BATCHES,
     STUDENTS_SHEET_ID,
     STUDENTS_SHEET_ROW_LIMIT,
@@ -89,7 +90,7 @@ async def roster():
     pi = next((header.index(n) for n in ("whatsapp number", "whatsapp", "phone number", "mobile number", "phone", "mobile") if n in header), None)
     account_rows = await get_db()[STUDENT_ACCOUNTS].find(
         {},
-        {"studentId": 1, "studentName": 1, "phone": 1, "whatsapp": 1, "batch": 1, "group": 1,
+        {"studentId": 1, "studentName": 1, "batch": 1, "group": 1, "phone": 1, "whatsapp": 1,
          "removedAt": 1, "status": 1, "accessEnabled": 1},
     ).to_list(length=5000)
     accounts = {str(x.get("studentId") or "").strip().upper(): x for x in account_rows}
@@ -107,9 +108,7 @@ async def roster():
         if account and (account.get("removedAt") or str(account.get("status") or "").lower() == "removed"):
             continue
         batch, raw_group = cell(bi), cell(gi)
-        # Match contact data by the exact Student ID, never by name. Account
-        # phone/WhatsApp can be student-updated; the sheet value fills legacy
-        # accounts that do not yet carry a contact field.
+        # Contact fallback is resolved by exact Student ID, never by name.
         phone = (
             str((account or {}).get("phone") or "").strip()
             or str((account or {}).get("whatsapp") or "").strip()
@@ -119,6 +118,10 @@ async def roster():
                        "groupKey": group_key(raw_group), "mongoReady": bool(account),
                        "membershipConsistent": bool(account and account.get("batch") == batch and group_key(account.get("group")) == group_key(raw_group)),
                        "accessEnabled": bool(account and account.get("accessEnabled") is not False)})
+    missing_phone_ids = [row["studentId"] for row in result if not row["phone"]]
+    contact_phones = await lookup_contact_phones(missing_phone_ids)
+    for row in result:
+        row["phone"] = row["phone"] or contact_phones.get(row["studentId"], "")
     return result
 
 

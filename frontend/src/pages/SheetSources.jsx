@@ -2,6 +2,7 @@ const CENTRE = 'https://docs.google.com/spreadsheets/d/1hMm8bGen63fMq8dLXgsPVhbV
 const SOURCES = [
   { title: 'Primary tracker & roster', status: 'Code default · schema verified', description: 'Students: authoritative membership, group and batch. Form responses 1: tracker submissions, combined with app study logs. Column order must stay unchanged.', key: 'primary' },
   { title: 'Enrollment responses', status: 'Student gateway code default', description: 'Enrollment and re-enrollment details. Do not replace the authoritative Students roster with raw intake rows.', key: 'enrollment' },
+  { title: 'Contact information responses', status: 'Runtime phone fallback · exact Student ID', description: 'For mentor rosters only: supplies the latest valid WhatsApp number when the student account and Students row have no phone. It does not change roster membership or match students by name.', key: 'contact-phone' },
   { title: 'Notification catalog', status: 'Reference · runtime connection unverified', description: 'Catalog text is not proof of a live push schedule. Editing this workbook is not an instruction to send notifications.', key: 'notifications' },
   { title: 'Resource catalog', status: 'Reference · runtime connection unverified', description: 'Subject, type, title and link directory. No new automatic student import has been enabled.', key: 'resources' },
 ];

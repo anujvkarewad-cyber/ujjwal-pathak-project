@@ -42,7 +42,7 @@ from routers import ranking as ranking_lib
 # Sunday..Saturday calendar week; `week_start_of` (not `week_start`) because several
 # functions here keep a local `week_start` for their rolling 7-day window.
 from week_window import week_start as week_start_of
-from routers.student_auth import _attempt_access_allowed
+from routers.student_auth import _attempt_access_allowed, lookup_contact_phones
 from routers.student_auth import normalize_student_id, _attempt_ym
 import exemptions_store as exemptions_lib
 
@@ -620,6 +620,12 @@ async def mentor_student_directory(_mentor=Depends(require_mentor)):
     async for doc in db[DASHBOARD_STUDENTS].find({}, {"_id": 0, "studentId": 1, "stats": 1}):
         stats_by_id[str(doc.get("studentId") or "").upper()] = doc.get("stats") or {}
 
+    missing_phone_ids = [
+        str(acc.get("studentId") or "").strip().upper()
+        for acc in accounts
+        if not str(acc.get("phone") or "").strip() and not str(acc.get("whatsapp") or "").strip()
+    ]
+    contact_phones = await lookup_contact_phones(missing_phone_ids)
     students = []
     batch_options, group_options, attempt_options = set(), set(), set()
     for acc in accounts:
@@ -639,7 +645,11 @@ async def mentor_student_directory(_mentor=Depends(require_mentor)):
             "studentId": sid,
             "name": acc.get("studentName") or sid,
             "email": acc.get("email") or "",
-            "phone": str(acc.get("phone") or "").strip() or str(acc.get("whatsapp") or "").strip(),
+            "phone": (
+                str(acc.get("phone") or "").strip()
+                or str(acc.get("whatsapp") or "").strip()
+                or contact_phones.get(sid, "")
+            ),
             "city": acc.get("address") or "",
             "batch": acc.get("batch") or "",
             "group": acc.get("group") or "",
@@ -720,13 +730,16 @@ async def mentor_student_profile(student_id: str, _mentor=Depends(require_mentor
     ]
     removed = bool(acc.get("removedAt")) or str(acc.get("status") or "").lower() == "removed"
     name = acc.get("studentName") or sid
+    phone = str(acc.get("phone") or "").strip() or str(acc.get("whatsapp") or "").strip()
+    if not phone:
+        phone = (await lookup_contact_phones([sid])).get(sid, "")
     return {
         "id": sid,
         "studentId": sid,
         "name": name,
         "avatar": _slug_avatar(name, sid),
         "email": acc.get("email") or "",
-        "phone": str(acc.get("phone") or "").strip() or str(acc.get("whatsapp") or "").strip(),
+        "phone": phone,
         "city": acc.get("address") or "",
         "joinedOn": str(acc.get("joinedOn") or "")[:10],
         "batch": acc.get("batch") or "",

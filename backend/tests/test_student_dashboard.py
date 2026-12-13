@@ -13,6 +13,30 @@ def seed_student_auth(client, mentor_headers, student_id="UMP0001"):
     return {"X-Student-Id":student_id,"X-Session-Password":"synthetic-dashboard"}
 
 
+def test_student_directory_uses_contact_response_fallback(client, mentor_headers, monkeypatch):
+    import asyncio
+    from db import STUDENT_ACCOUNTS, get_db
+    from routers import student_dashboard
+
+    async def seed():
+        await get_db()[STUDENT_ACCOUNTS].insert_many([
+            {"studentId": "UMP1201", "studentName": "Contact Source Student"},
+            {"studentId": "UMP1202", "studentName": "No Contact Student"},
+        ])
+
+    async def contact_phones(student_ids):
+        assert set(student_ids) == {"UMP1201", "UMP1202"}
+        return {"UMP1201": "9000012001"}
+
+    asyncio.run(seed())
+    monkeypatch.setattr(student_dashboard, "lookup_contact_phones", contact_phones)
+    response = client.get("/api/student-dashboard/students/directory", headers=mentor_headers)
+    assert response.status_code == 200, response.text
+    by_id = {student["studentId"]: student for student in response.json()["students"]}
+    assert by_id["UMP1201"]["phone"] == "9000012001"
+    assert by_id["UMP1202"]["phone"] == ""
+
+
 def test_student_directory_uses_account_phone_and_whatsapp_fallback(client, mentor_headers):
     import asyncio
     from db import STUDENT_ACCOUNTS, get_db
