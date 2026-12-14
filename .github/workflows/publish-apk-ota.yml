@@ -49,6 +49,8 @@ jobs:
           fi
           git apply "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-live-quiz.patch"
           echo "Applied student-live-quiz.patch"
+          git apply "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/gst-test-paper-errors.patch"
+          echo "Applied gst-test-paper-errors.patch"
 
       - uses: actions/setup-node@v4
         with:
@@ -72,6 +74,7 @@ jobs:
           test -s src/services/liveQuiz.ts
           npm ci --ignore-scripts --no-audit --no-fund
           npm test
+          node --test ../test/mentor-test-paper-errors.test.mjs
           npm run typecheck
           node tools/ota-preflight.cjs --publish
           npx --yes eas-cli@25.2.0 update --channel production --platform android --non-interactive --message "${{ inputs.message || 'Upload progress bars with uploaded MB, total MB and percentage' }}"
