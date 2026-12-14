@@ -46,8 +46,8 @@ const cohort = (batch, bucket, submitted = [], pending = []) => ({
   notSubmitted: pending,
 });
 
-const student = (studentId, studentName, scorePct = 80) => ({
-  studentId, studentName, scorePct, score: scorePct, total: 100,
+const student = (studentId, studentName, scorePct = 80, phone = '') => ({
+  studentId, studentName, scorePct, score: scorePct, total: 100, phone,
 });
 
 // Exactly the payload the fixed backend sends for GST Test 1.
@@ -72,15 +72,15 @@ const GST_GROUP = {
   published: true,
   totalStudents: 2,
   audienceSize: 6,
-  submitted: [student('UMP1001', 'G1 Student'), student('UMP1006', 'Both Student', 60)],
-  notSubmitted: [student('UMP1004', 'Missing One', null)],
+  submitted: [student('UMP1001', 'G1 Student', 80, '9876543210'), student('UMP1006', 'Both Student', 60)],
+  notSubmitted: [student('UMP1004', 'Missing One', null, '9812345678')],
   unknownScope: [],
   noAccess: [],
   outsideAudience: [],
   breakdown: [
     cohort('After Result Batch 1', 'Group 1', [student('UMP1001', 'G1 Student')], [student('UMP1003', 'Missing G1', null)]),
     cohort('After Result Batch 1', 'Both', [student('UMP1002', 'Both Student', 60)], []),
-    cohort('After Result Batch 2', 'Group 1', [], [student('UMP1004', 'Missing One', null)]),
+    cohort('After Result Batch 2', 'Group 1', [], [student('UMP1004', 'Missing One', null, '9812345678')]),
     cohort('After Result Batch 2', 'Both', [], [student('UMP1005', 'Missing Both', null)]),
   ],
   entryCount: 3,
@@ -175,4 +175,42 @@ test('a single-group test still reads as one group', async () => {
   const matrix = host.querySelector('[data-testid="breakdown-MT-LAW"]');
   const headers = [...matrix.querySelectorAll('th')].map((th) => th.textContent);
   expect(headers).toEqual(['Batch', 'Group 1', 'Total']);
+});
+
+
+test('the contact number sits under the student name and id', async () => {
+  await renderSubmissions(GST_GROUP);
+  await act(async () => host.querySelector('[data-testid="test-group-MT-GST1"]').click());
+
+  const submittedPhone = host.querySelector('[data-testid="phone-UMP1001"]');
+  expect(submittedPhone).not.toBeNull();
+  expect(submittedPhone.textContent).toBe('9876543210');
+  expect(submittedPhone.getAttribute('href')).toBe('tel:+919876543210');
+
+  // a student who has not submitted still shows the number to call
+  const pendingPhone = host.querySelector('[data-testid="phone-UMP1004"]');
+  expect(pendingPhone).not.toBeNull();
+  expect(pendingPhone.textContent).toBe('9812345678');
+
+  // the number appears under the ID, not inline with the name
+  const row = submittedPhone.closest('div').parentElement;
+  expect(row.textContent).toContain('UMP1001');
+});
+
+test('a student with no contact number renders without a phone line', async () => {
+  await renderSubmissions(GST_GROUP);
+  await act(async () => host.querySelector('[data-testid="test-group-MT-GST1"]').click());
+  // UMP1006 has no phone in the fixture
+  expect(host.querySelector('[data-testid="phone-UMP1006"]')).toBeNull();
+  expect(host.textContent).toContain('Both Student');
+});
+
+test('breakdown cells show the id and number for each student', async () => {
+  await renderSubmissions(GST_GROUP);
+  await act(async () => host.querySelector('[data-testid="test-group-MT-GST1"]').click());
+  const button = host.querySelector('[data-testid="cohort-MT-GST1|After Result Batch 2|Group 1"]');
+  await act(async () => button.click());
+  const td = button.closest('td');
+  expect(td.textContent).toContain('UMP1004');
+  expect(td.textContent).toContain('9812345678');
 });

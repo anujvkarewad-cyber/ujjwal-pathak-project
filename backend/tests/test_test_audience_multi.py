@@ -224,3 +224,64 @@ def test_unreadable_group_value_is_flagged_not_widened(db):
     assert g["audienceGroupUnreadable"] is True
     assert g["audienceUnreadable"] == ["Sr. Team"]
     assert g["audienceSize"] == 9  # cannot place it: the batch is listed, flagged in the UI
+
+
+# --------------------------------------------------------------------------- #
+# contact numbers on the roster (owner, 14-Dec-2026)
+# --------------------------------------------------------------------------- #
+def test_roster_rows_carry_the_contact_number(db, monkeypatch):
+    """Every name in a submissions list carries the number to call.
+
+    The mentor reads these rows to chase submissions. The number lives in the account's
+    phone/whatsapp cell, else in the contact information form (Student ID -> latest valid
+    WhatsApp number). Falling back by Student ID only - never by name - is the existing
+    rule in student_auth.lookup_contact_phones.
+    """
+    db.seed(
+        accounts=[
+            {"studentId": "UMP1001", "studentName": "G1 A1", "batch": BATCH_A, "group": "Group 1",
+             "removedAt": None, "accessEnabled": True, "phone": "9876543210"},
+            {"studentId": "UMP1003", "studentName": "Both A1", "batch": BATCH_A, "group": "Both",
+             "removedAt": None, "accessEnabled": True, "whatsapp": "9812345678"},
+        ] + [a for a in _accounts() if a["studentId"] not in ("UMP1001", "UMP1003")],
+        tests=[_gst_test()],
+        entries=[_entry("UMP1001", name="G1 A1", pct=9)],
+    )
+
+    async def fake_lookup(ids):
+        return {"UMP1004": "9765432100"}  # only the contact form knows this one
+
+    monkeypatch.setattr(student_auth, "lookup_contact_phones", fake_lookup)
+    g = _one()
+
+    by_id = {r["studentId"]: r["phone"] for r in g["submitted"] + g["notSubmitted"]}
+    assert by_id["UMP1001"] == "9876543210"   # account phone wins
+    assert by_id["UMP1003"] == "9812345678"   # whatsapp cell counts as a phone
+    assert by_id["UMP1004"] == "9765432100"   # contact information form fallback
+    assert by_id["UMP1006"] == ""             # nothing anywhere: blank, never guessed
+    assert "UMP1002" not in by_id             # Group 2 was never in this test
+
+
+def test_breakdown_cells_carry_the_same_numbers(db, monkeypatch):
+    db.seed(accounts=_accounts(), tests=[_gst_test()])
+
+    async def fake_lookup(ids):
+        return {"UMP1009": "9000011111"}
+
+    monkeypatch.setattr(student_auth, "lookup_contact_phones", fake_lookup)
+    g = _one()
+    cell = next(c for c in g["breakdown"] if c["batch"] == BATCH_C and c["bucket"] == "Both")
+    assert cell["notSubmitted"][0]["phone"] == "9000011111"
+
+
+def test_a_slow_contact_sheet_never_blanks_the_roster(db, monkeypatch):
+    """A Google hiccup must degrade to 'no number', not to an empty submissions page."""
+    db.seed(accounts=_accounts(), tests=[_gst_test()])
+
+    async def boom(ids):
+        raise RuntimeError("Sheets is down")
+
+    monkeypatch.setattr(student_auth, "lookup_contact_phones", boom)
+    g = _one()
+    assert g["audienceSize"] == 6
+    assert all(r["phone"] == "" for r in g["notSubmitted"])

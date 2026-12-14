@@ -403,7 +403,8 @@ async def build_test_groups(db) -> list[dict]:
             tests[tid] = doc
     accounts: dict[str, dict] = {}
     async for acc in db[STUDENT_ACCOUNTS].find(
-        {}, {"_id": 0, "studentId": 1, "studentName": 1, "batch": 1, "group": 1, "removedAt": 1, "accessEnabled": 1}
+        {}, {"_id": 0, "studentId": 1, "studentName": 1, "batch": 1, "group": 1,
+             "phone": 1, "whatsapp": 1, "removedAt": 1, "accessEnabled": 1}
     ):
         sid = _clean_sid(acc.get("studentId"))
         if not sid:
@@ -417,6 +418,28 @@ async def build_test_groups(db) -> list[dict]:
         acc["scopeFrom"] = "sheet" if (from_sheet.get("bucket") or from_sheet.get("batch") or from_sheet.get("groupText")) else (
             "accounts" if acc["bucket"] else "")
         accounts[sid] = acc
+
+    # Contact numbers: the account's own phone/whatsapp first, then the contact
+    # information form (Student ID -> latest valid WhatsApp number). Read once for the
+    # whole roster so a name in the submissions list carries the same number the
+    # Students page shows, instead of the mentor having to jump between two screens
+    # (owner, 14-Dec-2026).
+    missing_phone = [
+        sid for sid, acc in accounts.items()
+        if not str(acc.get("phone") or "").strip() and not str(acc.get("whatsapp") or "").strip()
+    ]
+    try:
+        from routers.student_auth import lookup_contact_phones
+
+        contact_phones = await lookup_contact_phones(missing_phone)
+    except Exception:  # noqa: BLE001 - a contact lookup must never blank the roster
+        contact_phones = {}
+    for sid, acc in accounts.items():
+        acc["phone"] = (
+            str(acc.get("phone") or "").strip()
+            or str(acc.get("whatsapp") or "").strip()
+            or contact_phones.get(sid, "")
+        )
 
     groups: dict[str, dict] = {}
     for e in entries:
@@ -447,6 +470,7 @@ async def build_test_groups(db) -> list[dict]:
                 row["groupText"] = acc.get("groupText") or ""
                 row["bucket"] = acc.get("bucket") or ""
                 row["scopeFrom"] = acc.get("scopeFrom") or ""
+                row["phone"] = acc.get("phone") or ""
         audience_sids: list[str] = []
         unknown_scope: list[dict] = []
         no_access: list[str] = []
@@ -476,6 +500,7 @@ async def build_test_groups(db) -> list[dict]:
                         "studentName": acc.get("studentName") or sid,
                         "batch": acc.get("batch") or "",
                         "groupText": acc.get("groupText") or "",
+                        "phone": acc.get("phone") or "",
                     })
                     continue
                 if want_buckets and acc["bucket"] not in want_buckets:
@@ -492,6 +517,7 @@ async def build_test_groups(db) -> list[dict]:
                 "groupText": accounts[sid].get("groupText") or "",
                 "bucket": accounts[sid].get("bucket") or "",
                 "scopeFrom": accounts[sid].get("scopeFrom") or "",
+                "phone": accounts[sid].get("phone") or "",
             }
             for sid in sorted(audience_sids)
             if sid not in by_sid
@@ -507,6 +533,7 @@ async def build_test_groups(db) -> list[dict]:
                 "groupText": row.get("groupText") or "",
                 "bucket": row.get("bucket") or "",
                 "scopeFrom": row.get("scopeFrom") or "",
+                "phone": row.get("phone") or "",
                 "attempts": len(attempts),
                 "lastAt": best.get("at"),
                 "score": best.get("score"),

@@ -30,6 +30,17 @@ const groupOf = (r) => (r?.groupText || (r?.groups || []).filter(Boolean).join('
 // Batch tells who is in the program, the group cell tells which class they sit in.
 const whoLabel = (r) => [r?.batch, groupOf(r)].filter(Boolean).join(' · ') || '—';
 
+// The contact information form's WhatsApp number, when the account/Students sheet has
+// none. Shown under the name+ID so the mentor can call straight from the roster.
+const phoneOf = (r) => String(r?.phone || '').trim();
+const phoneHref = (raw) => {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 10) return `tel:+91${digits}`;
+  if (digits.length === 11 && digits.startsWith('0')) return `tel:+91${digits.slice(1)}`;
+  if (digits.length === 12 && digits.startsWith('91')) return `tel:+${digits}`;
+  return digits ? `tel:${digits}` : '';
+};
+
 // The audience chip repeats the test's own wording, so it can never disagree with the
 // upload form. Empty means the test was published to the whole batch.
 const scopeLabel = (raw) => String(raw || '').trim() || 'All groups';
@@ -63,6 +74,16 @@ function RosterRow({ who, tone, right, hint }) {
             <span className="ml-1 font-semibold text-slate-400">{hint || '[no group set]'}</span>
           )}
         </div>
+        {phoneOf(who) ? (
+          <a
+            href={phoneHref(phoneOf(who))}
+            onClick={(e) => e.stopPropagation()}
+            className="text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-[#2563EB] hover:underline"
+            data-testid={`phone-${who.studentId}`}
+          >
+            {phoneOf(who)}
+          </a>
+        ) : null}
       </div>
       {right ? <div className="text-xs text-slate-500 whitespace-nowrap text-right shrink-0">{right}</div> : null}
     </div>
@@ -133,15 +154,37 @@ function CohortMatrix({ g, openCell, onToggleCell }) {
                         {isOpen ? (
                           <div className="mt-1 space-y-0.5">
                             {(cell.submitted || []).map((s) => (
-                              <div key={s.studentId} className="text-[11px] text-slate-600 dark:text-slate-300 truncate">
-                                <span className="font-semibold">{s.studentName || s.studentId}</span>
-                                <span className="text-slate-400"> · {s.scorePct != null ? `${s.scorePct}%` : 'marks due'}</span>
+                              <div key={s.studentId} className="text-[11px] text-slate-600 dark:text-slate-300">
+                                <div className="truncate">
+                                  <span className="font-semibold">{s.studentName || s.studentId}</span>
+                                  <span className="text-slate-400"> · {s.scorePct != null ? `${s.scorePct}%` : 'marks due'}</span>
+                                </div>
+                                <div className="text-slate-400 truncate">
+                                  {s.studentId}
+                                  {phoneOf(s) ? (
+                                    <>
+                                      {' · '}
+                                      <a href={phoneHref(phoneOf(s))} className="font-medium hover:text-[#2563EB] hover:underline">{phoneOf(s)}</a>
+                                    </>
+                                  ) : null}
+                                </div>
                               </div>
                             ))}
                             {(cell.notSubmitted || []).map((s) => (
-                              <div key={s.studentId} className="text-[11px] text-amber-600 dark:text-amber-400 truncate">
-                                <span className="font-semibold">{s.studentName || s.studentId}</span>
-                                <span className="text-amber-500/80"> · not submitted</span>
+                              <div key={s.studentId} className="text-[11px] text-amber-600 dark:text-amber-400">
+                                <div className="truncate">
+                                  <span className="font-semibold">{s.studentName || s.studentId}</span>
+                                  <span className="text-amber-500/80"> · not submitted</span>
+                                </div>
+                                <div className="text-amber-500/80 truncate">
+                                  {s.studentId}
+                                  {phoneOf(s) ? (
+                                    <>
+                                      {' · '}
+                                      <a href={phoneHref(phoneOf(s))} className="font-medium hover:underline">{phoneOf(s)}</a>
+                                    </>
+                                  ) : null}
+                                </div>
                               </div>
                             ))}
                           </div>
