@@ -213,14 +213,14 @@ def test_granted_time_is_tagged_so_late_is_not_read_as_on_time(client, board, lo
     mine = _run(board[ANALYTICS_TEST_HISTORY].find_one({"studentId": SID_MAKEUP}, {"_id": 0}))
     assert mine["makeup"] is True, mine
 
-    # /submit has no deadline of its own, so a clean student can still submit late -
-    # and that attempt must NOT be laundered as makeup time.
+    # A clean student must be rejected after the published window; only the
+    # shifted window granted to the locked-out student remains open.
     late = client.post("/api/student-tests/submit", json={
         "studentId": SID_CLEAN, "password": "x", "testId": TEST_ID, "selfMarks": 1,
     })
-    assert late.status_code == 200, late.text
+    assert late.status_code == 409, late.text
     theirs = _run(board[ANALYTICS_TEST_HISTORY].find_one({"studentId": SID_CLEAN}, {"_id": 0}))
-    assert theirs["makeup"] is False, theirs
+    assert theirs is None
 
 
 # ── pushes ──────────────────────────────────────────────────────────────────
