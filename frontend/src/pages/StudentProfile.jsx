@@ -229,7 +229,14 @@ export default function StudentProfile() {
               </div>
               <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
                 <Phone className="w-4 h-4 text-slate-400" />
-                {s.phone}
+                {s.phone ? (
+                  <a href={`tel:${String(s.phone).replace(/\D/g, '').replace(/^(?!91)(\d{10})$/, '91$1')}`}
+                    className="hover:text-[#2563EB] hover:underline" data-testid="profile-phone">
+                    {s.phone}
+                  </a>
+                ) : (
+                  <span className="text-slate-400">Phone not recorded</span>
+                )}
               </div>
               <div className="flex items-center gap-2 text-slate-600 dark:text-slate-300">
                 <MapPin className="w-4 h-4 text-slate-400" />
