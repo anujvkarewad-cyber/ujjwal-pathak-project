@@ -262,6 +262,23 @@ async def student_test_history(student_id: str, claims: dict = Depends(require_m
 # --------------------------------------------------------------------------- #
 
 
+def _window_finished(meta: dict, now: Optional[datetime] = None) -> bool:
+    """Has this test's window closed?
+
+    Mirrors student_tests.window_state so the mentor screen and the student app cannot
+    disagree about which tests are done. No window_end means "always open" - a test
+    without a deadline is never finished, it just keeps collecting submissions.
+    """
+    end = str(meta.get("window_end") or "").strip()
+    if not end:
+        return False
+    try:
+        moment = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M")
+    except Exception:  # noqa: BLE001 - never let a clock quirk hide tests
+        return False
+    return moment > end[:16]
+
+
 async def build_test_groups(db) -> list[dict]:
     """One item per test that has submissions (or is published), with two rosters.
 
@@ -427,6 +444,13 @@ async def build_test_groups(db) -> list[dict]:
             "audienceGroupUnreadable": group_unreadable,
             "groupLabels": group_labels,
             "published": bool(meta.get("published")),
+            # Window state drives the two-bucket view: a test whose window has closed is
+            # done and belongs in a collapsed "Finished" section, so the open tests a
+            # mentor acts on are not buried under months of history. An empty window_end
+            # means "always open" (existing rule), never "finished".
+            "windowStart": meta.get("window_start") or "",
+            "windowEnd": meta.get("window_end") or "",
+            "isFinished": _window_finished(meta),
             "knownAudience": known_audience,
             "totalStudents": len(submitted),
             "outsideAudience": outside,

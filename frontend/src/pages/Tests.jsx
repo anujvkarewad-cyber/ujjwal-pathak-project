@@ -2,7 +2,7 @@
 // MCQ tests arrive auto-graded; paper tests carry the marks the student
 // wrote himself after checking the answer key + marking scheme.
 import { useEffect, useMemo, useState } from 'react';
-import { CheckCircle2, ChevronDown, ClipboardCheck, FileSearch, PenLine, Search, ShieldAlert, Timer, Users } from 'lucide-react';
+import { Archive, CheckCircle2, ChevronDown, ClipboardCheck, FileSearch, PenLine, Search, ShieldAlert, Timer, Users } from 'lucide-react';
 import { fetchTestHistory, fetchTestHistoryGroups, notifyMissingSubmissions } from '@/api/tests';
 import TestAuthoring from '@/components/tests/TestAuthoring';
 import { Skeleton } from '@/components/common/Skeleton';
@@ -254,6 +254,7 @@ function Submissions({ scopedStudentIds } = {}) {
   const [mode, setMode] = useState('byTest');   // 'byTest' | 'flat'
   const [onlyPending, setOnlyPending] = useState(false);
   const [openKey, setOpenKey] = useState(null);
+  const [showFinished, setShowFinished] = useState(false);   // collapsed: past tests must not bury live ones
   const [scope, setScope] = useState({ source: 'sheet', note: '' });
 
   useEffect(() => {
@@ -315,6 +316,18 @@ function Submissions({ scopedStudentIds } = {}) {
   }, [groups, filter, onlyPending, query]);
 
   const pendingTotal = useMemo(() => groups.reduce((a, g) => a + (g.notSubmitted?.length || 0), 0), [groups]);
+
+  // Two buckets, not one long list. A test whose window has closed is done: it keeps
+  // its rosters (and its question paper still opens), but it must not sit between the
+  // live tests a mentor actually acts on. Collapsed by default, so the screen opens on
+  // what needs attention. The backend decides "finished" once, so the student app and
+  // this screen cannot disagree about which tests are over.
+  const { activeGroups, finishedGroups } = useMemo(() => {
+    const active = [];
+    const finished = [];
+    visibleGroups.forEach((g) => (g.isFinished ? finished : active).push(g));
+    return { activeGroups: active, finishedGroups: finished };
+  }, [visibleGroups]);
 
   const stats = useMemo(() => {
     const students = new Set(entries.map((e) => e.studentId));
@@ -427,16 +440,61 @@ function Submissions({ scopedStudentIds } = {}) {
                 : 'No test matches this filter.'}
             </div>
           ) : (
-            visibleGroups.map((g) => (
-              <GroupCard
-                key={g.key}
-                g={g}
-                open={openKey === g.key}
-                scoped={!!scopedStudentIds}
-                degraded={scope.source !== 'sheet'}
-                onToggle={() => setOpenKey((k) => (k === g.key ? null : g.key))}
-              />
-            ))
+            <>
+              {activeGroups.map((g) => (
+                <GroupCard
+                  key={g.key}
+                  g={g}
+                  open={openKey === g.key}
+                  scoped={!!scopedStudentIds}
+                  degraded={scope.source !== 'sheet'}
+                  onToggle={() => setOpenKey((k) => (k === g.key ? null : g.key))}
+                />
+              ))}
+
+              {activeGroups.length === 0 && finishedGroups.length > 0 ? (
+                <div className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 px-4 py-6 text-center text-sm text-slate-500">
+                  No live test right now — every published test’s window has closed.
+                </div>
+              ) : null}
+
+              {finishedGroups.length > 0 ? (
+                <section data-testid="finished-tests" className="pt-1">
+                  <button
+                    type="button"
+                    data-testid="toggle-finished"
+                    onClick={() => setShowFinished((v) => !v)}
+                    aria-expanded={showFinished}
+                    className="w-full flex items-center justify-between gap-3 border border-slate-200 dark:border-slate-800 rounded-xl bg-slate-50 dark:bg-slate-900/60 px-4 py-3 text-left hover:bg-slate-100 dark:hover:bg-slate-800/60 transition-colors"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <Archive className="w-4 h-4 text-slate-400 shrink-0" />
+                      <span className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+                        Finished — window closed
+                      </span>
+                      <span className="text-xs text-slate-400 truncate">
+                        {finishedGroups.length} test{finishedGroups.length === 1 ? '' : 's'} · question paper still opens
+                      </span>
+                    </span>
+                    <ChevronDown className={cn('w-4 h-4 text-slate-400 shrink-0 transition-transform', showFinished && 'rotate-180')} />
+                  </button>
+                  {showFinished ? (
+                    <div className="space-y-3 mt-3">
+                      {finishedGroups.map((g) => (
+                        <GroupCard
+                          key={g.key}
+                          g={g}
+                          open={openKey === g.key}
+                          scoped={!!scopedStudentIds}
+                          degraded={scope.source !== 'sheet'}
+                          onToggle={() => setOpenKey((k) => (k === g.key ? null : g.key))}
+                        />
+                      ))}
+                    </div>
+                  ) : null}
+                </section>
+              ) : null}
+            </>
           )}
         </div>
       ) : null}
