@@ -57,7 +57,6 @@ from group_bucket import (
     resolve_test_audience,
 )
 
-_ALL_SCOPES = ("", "all", "all batches", "everyone")
 SCOPE_TTL_SEC = 120
 _scope_cache: dict = {"at": None, "rows": {}, "ok": False}
 
@@ -401,7 +400,6 @@ async def build_test_groups(db) -> list[dict]:
     async for doc in db[MENTOR_TESTS].find({}, {"_id": 0}):
         tid = _clean_sid(doc.get("testId"))
         if tid:
-            doc["bucket"] = _bucket(doc.get("group"))
             tests[tid] = doc
     accounts: dict[str, dict] = {}
     async for acc in db[STUDENT_ACCOUNTS].find(
