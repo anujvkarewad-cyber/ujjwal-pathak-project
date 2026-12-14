@@ -1,8 +1,8 @@
 diff --git a/mobile/src/screens/MentorTestScreen.tsx b/mobile/src/screens/MentorTestScreen.tsx
-index d3ca0fa..eb864a8 100644
+index 5a2870a..3596d91 100644
 --- a/mobile/src/screens/MentorTestScreen.tsx
 +++ b/mobile/src/screens/MentorTestScreen.tsx
-@@ -82,6 +82,7 @@ export const MentorTestScreen = () => {
+@@ -83,6 +83,7 @@ export const MentorTestScreen = () => {
  
    const [meta, setMeta] = useState<PaperMeta | null>(null);
    const [loading, setLoading] = useState(true);
@@ -10,7 +10,7 @@ index d3ca0fa..eb864a8 100644
    const [error, setError] = useState('');
  
    const [viewerError, setViewerError] = useState('');
-@@ -119,6 +120,8 @@ export const MentorTestScreen = () => {
+@@ -121,6 +122,8 @@ export const MentorTestScreen = () => {
      let alive = true;
      // Never carry one test's unlocked/evaluated state into another test.
      setLoading(true);
@@ -19,7 +19,7 @@ index d3ca0fa..eb864a8 100644
      setAnswerUrl('');
      setEvaluated(null);
      setViewer(null);
-@@ -140,7 +143,7 @@ export const MentorTestScreen = () => {
+@@ -142,7 +145,7 @@ export const MentorTestScreen = () => {
        }
      })();
      return () => { alive = false; };
@@ -28,7 +28,7 @@ index d3ca0fa..eb864a8 100644
  
    const unlocked = Boolean(answerUrl) || Boolean(evaluated);
    const isPaper = (meta?.kind || 'mcq-test') === 'paper-test';
-@@ -312,6 +315,11 @@ export const MentorTestScreen = () => {
+@@ -329,6 +332,11 @@ export const MentorTestScreen = () => {
  
            {loading ? (
              <Card style={styles.card}><ActivityIndicator color={colors.primary} /></Card>
@@ -41,10 +41,10 @@ index d3ca0fa..eb864a8 100644
              <Card style={styles.evalCard}>
                <Text style={styles.evalTitle}>✅ Test Evaluated</Text>
 diff --git a/mobile/src/services/mentorTests.ts b/mobile/src/services/mentorTests.ts
-index d17368c..c6e908c 100644
+index 7aa2874..0e39475 100644
 --- a/mobile/src/services/mentorTests.ts
 +++ b/mobile/src/services/mentorTests.ts
-@@ -84,8 +84,17 @@ async function postJson(url: string, body: unknown, timeoutMs?: number): Promise
+@@ -85,8 +85,17 @@ async function postJson(url: string, body: unknown, timeoutMs?: number): Promise
        body: JSON.stringify(body),
        ...(controller ? { signal: controller.signal } : {}),
      });
@@ -110,7 +110,7 @@ index 0000000..c3f2d6c
 +});
 diff --git a/test/mentor-test-paper-errors.test.mjs b/test/mentor-test-paper-errors.test.mjs
 new file mode 100644
-index 0000000..68024c1
+index 0000000..a17b87f
 --- /dev/null
 +++ b/test/mentor-test-paper-errors.test.mjs
 @@ -0,0 +1,38 @@
@@ -143,7 +143,7 @@ index 0000000..68024c1
 +  );
 +});
 +
-+test('native mentor test flow no longer emits the generic server error for API details', () => {
++test('native mentor test flow avoids a false missing-paper error when loading fails', () => {
 +  const source = fs.readFileSync(path.join(root, 'mobile/src/services/mentorTests.ts'), 'utf8');
 +  assert.match(source, /data\?\.detail \?\? data\?\.error \?\? data\?\.message/);
 +  assert.doesNotMatch(source, /Server error \(\$\{res\.status\}\)/);

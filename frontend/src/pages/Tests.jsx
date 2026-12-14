@@ -530,8 +530,11 @@ const TABS = [
   { key: 'submissions', label: 'Student submissions' },
 ];
 
-export default function Tests({ scopedBatch, scopedGroup, scopedStudentIds } = {}) {
-  const [tab, setTab] = useState('authoring');
+export default function Tests({ scopedBatch, scopedGroup, scopedStudentIds, disableAuthoring = false } = {}) {
+  const [tab, setTab] = useState(disableAuthoring ? 'submissions' : 'authoring');
+  useEffect(() => {
+    if (disableAuthoring && tab === 'authoring') setTab('submissions');
+  }, [disableAuthoring, tab]);
 
   return (
     <div className="space-y-5">
@@ -541,9 +544,10 @@ export default function Tests({ scopedBatch, scopedGroup, scopedStudentIds } = {
             key={t.key}
             type="button"
             onClick={() => setTab(t.key)}
+            disabled={disableAuthoring && t.key === 'authoring'}
             data-testid={`tab-${t.key}`}
             className={cn(
-              'px-3.5 py-2 rounded-lg text-sm font-semibold border transition-colors',
+              'px-3.5 py-2 rounded-lg text-sm font-semibold border transition-colors disabled:cursor-not-allowed disabled:opacity-50',
               tab === t.key
                 ? 'bg-[#2563EB] text-white border-[#2563EB]'
                 : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-[#2563EB]',
@@ -554,7 +558,8 @@ export default function Tests({ scopedBatch, scopedGroup, scopedStudentIds } = {
         ))}
       </div>
 
-      {tab === 'authoring' ? (
+      {disableAuthoring && <p className="text-xs text-slate-500">Student submissions are scoped to the checked batch/group cohorts. Select exactly one batch and one group to create a test.</p>}
+      {tab === 'authoring' && !disableAuthoring ? (
         <TestAuthoring scopedBatch={scopedBatch} scopedGroup={scopedGroup} />
       ) : (
         <div className="space-y-5">
