@@ -108,9 +108,21 @@ else
                 "Status / chapter progress" \
                 "Chapters:" \
                 "Pending / not submitted" \
-                "Exempt subjects"; do
+                "Exempt subjects" \
+                "Phone not recorded" \
+                "cohort-" \
+                "Finished"; do
     if [[ "$js" == *"$marker"* ]]; then ok "bundle includes '$marker'"; else bad "bundle is missing '$marker' — stale frontend is still serving"; fi
   done
+  # 2e-bis. the Students page number column, called out separately because it
+  # shipped three times in a bundle that did not contain it. A missing marker here
+  # means the served JS predates the feature - rebuild, do not re-deploy.
+  if [[ "$js" == *"Phone not recorded"* ]]; then
+    ok "Students page carries the contact-number column"
+  else
+    bad "served bundle has no contact-number column — it predates the phone feature, so the deployed frontend is stale"
+  fi
+
   # 2f. the solved-questions CSV export was replaced by the designed PDF report
   if [[ "$js" == *"sq-export-csv"* ]]; then bad "old solved-questions CSV export is still in the bundle"; else ok "solved-questions CSV export removed"; fi
   # 2g. advisory only: the old batch-wide pill must not come back
