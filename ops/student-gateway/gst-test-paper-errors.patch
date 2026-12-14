@@ -1,0 +1,172 @@
+diff --git a/mobile/src/screens/MentorTestScreen.tsx b/mobile/src/screens/MentorTestScreen.tsx
+index d3ca0fa..eb864a8 100644
+--- a/mobile/src/screens/MentorTestScreen.tsx
++++ b/mobile/src/screens/MentorTestScreen.tsx
+@@ -82,6 +82,7 @@ export const MentorTestScreen = () => {
+ 
+   const [meta, setMeta] = useState<PaperMeta | null>(null);
+   const [loading, setLoading] = useState(true);
++  const [loadAttempt, setLoadAttempt] = useState(0);
+   const [error, setError] = useState('');
+ 
+   const [viewerError, setViewerError] = useState('');
+@@ -119,6 +120,8 @@ export const MentorTestScreen = () => {
+     let alive = true;
+     // Never carry one test's unlocked/evaluated state into another test.
+     setLoading(true);
++    setMeta(null);
++    setError('');
+     setAnswerUrl('');
+     setEvaluated(null);
+     setViewer(null);
+@@ -140,7 +143,7 @@ export const MentorTestScreen = () => {
+       }
+     })();
+     return () => { alive = false; };
+-  }, [testId]);
++  }, [testId, loadAttempt]);
+ 
+   const unlocked = Boolean(answerUrl) || Boolean(evaluated);
+   const isPaper = (meta?.kind || 'mcq-test') === 'paper-test';
+@@ -312,6 +315,11 @@ export const MentorTestScreen = () => {
+ 
+           {loading ? (
+             <Card style={styles.card}><ActivityIndicator color={colors.primary} /></Card>
++          ) : !meta ? (
++            <Card style={styles.card}>
++              <Text style={styles.instructions}>Test details could not be loaded. Check the test window or ask your mentor to verify this test, then retry.</Text>
++              <PrimaryButton label="Retry" icon="refresh-outline" onPress={() => setLoadAttempt((attempt) => attempt + 1)} />
++            </Card>
+           ) : evaluated ? (
+             <Card style={styles.evalCard}>
+               <Text style={styles.evalTitle}>✅ Test Evaluated</Text>
+diff --git a/mobile/src/services/mentorTests.ts b/mobile/src/services/mentorTests.ts
+index d17368c..c6e908c 100644
+--- a/mobile/src/services/mentorTests.ts
++++ b/mobile/src/services/mentorTests.ts
+@@ -84,8 +84,17 @@ async function postJson(url: string, body: unknown, timeoutMs?: number): Promise
+       body: JSON.stringify(body),
+       ...(controller ? { signal: controller.signal } : {}),
+     });
+-    if (!res.ok) throw new Error(`Server error (${res.status}). Try again.`);
+-    return await res.json();
++    const data = typeof res.json === 'function' ? await res.json().catch(() => null) : null;
++    if (!res.ok) {
++      const detail = data?.detail ?? data?.error ?? data?.message;
++      const message = typeof detail === 'string'
++        ? detail
++        : Array.isArray(detail)
++          ? detail.map((item: any) => String(item?.msg || '')).filter(Boolean).join(' ')
++          : '';
++      throw new Error(message || `Request failed (${res.status}). Try again.`);
++    }
++    return data;
+   } finally {
+     if (timer !== null) clearTimeout(timer);
+   }
+diff --git a/mobile/test/mentor-test-errors.test.cjs b/mobile/test/mentor-test-errors.test.cjs
+new file mode 100644
+index 0000000..c3f2d6c
+--- /dev/null
++++ b/mobile/test/mentor-test-errors.test.cjs
+@@ -0,0 +1,38 @@
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const path = require('node:path');
++const vm = require('node:vm');
++const ts = require('typescript');
++
++const root = path.resolve(__dirname, '..');
++
++test('native test screen receives backend 409 detail instead of generic status text', async () => {
++  const source = fs.readFileSync(path.join(root, 'src/services/mentorTests.ts'), 'utf8');
++  const code = ts.transpileModule(source, {
++    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 },
++  }).outputText;
++  const exports = {};
++  vm.runInNewContext(code, {
++    exports,
++    URL,
++    Uint8Array,
++    AbortController,
++    setTimeout,
++    clearTimeout,
++    require: () => ({
++      getSavedSession: async () => ({ studentId: 'SYNTHETIC', password: 'fixture' }),
++      getSessionGeneration: () => 0,
++    }),
++    fetch: async () => ({
++      ok: false,
++      status: 409,
++      json: async () => ({ detail: 'Is test ki window band ho gayi' }),
++    }),
++  });
++
++  await assert.rejects(
++    exports.getPaperMeta('GST-TEST-1'),
++    /Is test ki window band ho gayi/,
++  );
++});
+diff --git a/test/mentor-test-paper-errors.test.mjs b/test/mentor-test-paper-errors.test.mjs
+new file mode 100644
+index 0000000..68024c1
+--- /dev/null
++++ b/test/mentor-test-paper-errors.test.mjs
+@@ -0,0 +1,38 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import path from 'node:path';
++import test from 'node:test';
++import vm from 'node:vm';
++import { fileURLToPath } from 'node:url';
++
++const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
++
++test('student web test channel exposes backend paper errors instead of treating them as empty papers', async () => {
++  const session = { studentId: 'UMP0001', password: 'student-password' };
++  const sandbox = {
++    localStorage: { getItem: (key) => key === 'ump_student' ? JSON.stringify(session) : null },
++    fetch: async () => ({
++      ok: false,
++      status: 409,
++      json: async () => ({ detail: 'Is test ki window band ho gayi' }),
++    }),
++  };
++  sandbox.window = sandbox;
++  vm.createContext(sandbox);
++  vm.runInContext(fs.readFileSync(path.join(root, 'web-tests.js'), 'utf8'), sandbox);
++
++  await assert.rejects(
++    sandbox.UMP_TEST_CHANNEL.paper('GST-TEST-1'),
++    /Is test ki window band ho gayi/,
++  );
++});
++
++test('native mentor test flow no longer emits the generic server error for API details', () => {
++  const source = fs.readFileSync(path.join(root, 'mobile/src/services/mentorTests.ts'), 'utf8');
++  assert.match(source, /data\?\.detail \?\? data\?\.error \?\? data\?\.message/);
++  assert.doesNotMatch(source, /Server error \(\$\{res\.status\}\)/);
++  const screen = fs.readFileSync(path.join(root, 'mobile/src/screens/MentorTestScreen.tsx'), 'utf8');
++  assert.match(screen, /\) : !meta \? \(/);
++  assert.match(screen, /Test details could not be loaded/);
++  assert.match(screen, /No question paper attached to this test/);
++});
+diff --git a/web-tests.js b/web-tests.js
+index ca9cc32..ffd9d55 100644
+--- a/web-tests.js
++++ b/web-tests.js
+@@ -72,7 +72,12 @@
+       method: "POST",
+       headers: { "Content-Type": "application/json" },
+       body: JSON.stringify({ studentId: current.studentId, password: current.password, testId: testId })
+-    }).then(r => r.json());
++    }).then(r => r.json().then(data => {
++      if (!r.ok || (data && (data.detail || data.error))) {
++        throw new Error(String((data && (data.detail || data.error)) || `Request failed (${r.status}). Try again.`));
++      }
++      return data;
++    }));
+   }
+ 
+   function submit(testId, answers, durationSeconds) {

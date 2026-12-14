@@ -486,6 +486,13 @@ async def publish_test(test_id: str, body: PublishBody, claims: dict = Depends(r
     doc = await db[MENTOR_TESTS].find_one({"testId": test_id})
     if not doc:
         raise HTTPException(status_code=404, detail="Test nahi mila")
+    missing_paper = not str(doc.get("paper_url") or "").strip()
+    is_paper_test = (doc.get("kind") or "mcq-test") == "paper-test"
+    if body.published and is_paper_test and missing_paper:
+        raise HTTPException(
+            status_code=422,
+            detail="Attach a question paper before publishing this paper test.",
+        )
     was_published = bool(doc.get("published"))
     now = _now_ms()
     await db[MENTOR_TESTS].update_one(

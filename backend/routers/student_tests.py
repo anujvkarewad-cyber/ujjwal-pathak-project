@@ -366,12 +366,18 @@ async def paper(body: PaperRequest):
     if not matches_target(test, account):
         raise HTTPException(status_code=403, detail="Ye test aapke batch/group ke liye nahi hai")
 
+    is_paper_test = (test.get("kind") or "mcq-test") == "paper-test"
     view = access_lib.shifted_view(test, await access_lib.makeup_minutes(db, sid, test, account))
     state = window_state(view, _now_ms())
     if state == "closed":
         raise HTTPException(status_code=409, detail="Is test ki window band ho gayi")
 
-    if (test.get("kind") or "mcq-test") == "paper-test":
+    if is_paper_test:
+        if not str(test.get("paper_url") or "").strip():
+            raise HTTPException(
+                status_code=409,
+                detail="No question paper is attached to this test yet. Ask your mentor to upload the paper.",
+            )
         # Paper test: app me solve karne ke liye questions nahi hote — student
         # khud paper karta hai, phir answer sheet + marking scheme se check karke
         # apne marks bharta hai.
