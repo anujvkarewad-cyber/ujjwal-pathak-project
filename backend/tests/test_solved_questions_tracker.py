@@ -1,7 +1,13 @@
 import asyncio
 from datetime import datetime, timedelta
 
-from db import DASHBOARD_STUDENTS, STUDENT_ACCOUNTS, STUDENT_SOLVED_SHEETS, get_db
+from db import (
+    DASHBOARD_STUDENTS,
+    SOLVED_QUESTION_CHAPTERS,
+    STUDENT_ACCOUNTS,
+    STUDENT_SOLVED_SHEETS,
+    get_db,
+)
 from routers import attendance as attendance_lib
 from routers import student_dashboard
 from routers.student_auth import StudentImportItem, upsert_student_account
@@ -429,6 +435,27 @@ def test_mentor_chapter_creation_and_per_chapter_submission_tracking(client, men
     assert by_sid["UMP1003"]["status"] == "not_submitted"
     assert by_sid["UMP1004"]["status"] == "not_submitted"
 
+    # Student-wise PDF data: every applicable chapter keeps its exact name and status.
+    rep_all = client.get(
+        f"/api/student-dashboard/solved-questions-report?from={today.isoformat()}&to={today.isoformat()}",
+        headers=mentor_headers,
+    )
+    assert rep_all.status_code == 200, rep_all.text
+    all_by_sid = {row["studentId"]: row for row in rep_all.json()["items"]}
+    ump1001_records = {row["chapterId"]: row for row in all_by_sid["UMP1001"]["chapterRecords"]}
+    assert ump1001_records[dt_ch1["chapterId"]]["status"] == "submitted"
+    assert ump1001_records[dt_ch1["chapterId"]]["chapterName"] == "Ch 4: Income under Head PGBP"
+    assert ump1001_records[dt_ch1["chapterId"]]["questionsSolved"] == 26
+    assert ump1001_records[dt_ch2["chapterId"]]["status"] == "submitted"
+    assert ump1001_records[gst_ch["chapterId"]]["status"] == "pending"
+    assert all_by_sid["UMP1002"]["chapterRecords"] == []
+    assert {row["status"] for row in all_by_sid["UMP1003"]["chapterRecords"]} == {"pending"}
+    assert {row["chapterName"] for row in all_by_sid["UMP1003"]["chapterRecords"]} == {
+        "Ch 4: Income under Head PGBP",
+        "Ch 5: Capital Gains",
+        "Ch 6: Input Tax Credit",
+    }
+
     # 5. Mentor deletes GST chapter
     del_res = client.delete(
         f"/api/student-dashboard/solved-question-chapters/{gst_ch['chapterId']}",
@@ -561,6 +588,138 @@ def test_mentor_chapter_creation_is_strictly_scoped_to_target_batch_and_group(
     assert _student_chapters("UMP2002", "Pass@2002") == []
     assert _student_chapters("UMP2003", "Pass@2003") == [ch_both["chapterId"]]
     assert _student_chapters("UMP2004", "Pass@2004") == []
+
+
+def test_after_result_group1_report_counts_all_23_assigned_solved_chapters(
+    client, mentor_headers, monkeypatch
+):
+    """The student denominator and Qs totals must match the 23-chapter workspace."""
+    today = datetime.now(IST).date().isoformat()
+
+    async def _seed_23_chapters():
+        db = get_db()
+        for index, (sid, group) in enumerate((
+            ("UMP3001", "Group 1"),
+            ("UMP3002", "Group 1"),
+            ("UMP3003", "Group 2"),
+            ("UMP3004", "Both Groups"),
+        ), start=1):
+            await upsert_student_account(StudentImportItem(
+                studentId=sid,
+                studentName=f"Chapter Student {index}",
+                password=f"Pass@{index}",
+                attempt="Jan 2027",
+                batch="After Result Batch 1",
+                group=group,
+                joinedOn="2026-10-01",
+            ))
+        chapters = [
+            {
+                "chapterId": f"SQCH-ARB1-G1-{index:02d}",
+                "subject": SOLVED_QUESTION_SUBJECTS[(index - 1) % len(SOLVED_QUESTION_SUBJECTS)],
+                "chapterName": f"Solved Chapter {index:02d}",
+                "batch": "After Result Batch 1",
+                "batches": ["After Result Batch 1"],
+                "group": "Group 1",
+                "groups": ["Group 1"],
+                "exclusiveGroup": True,
+                "targetQuestions": 10,
+                "createdAt": f"2026-12-10T10:00:{index:02d}Z",
+            }
+            for index in range(1, 24)
+        ]
+        chapters.extend([
+            {
+                "chapterId": "SQCH-OTHER-BATCH",
+                "subject": "DT",
+                "chapterName": "Other batch chapter",
+                "batch": "Before Result Batch 1",
+                "group": "Group 1",
+                "exclusiveGroup": True,
+            },
+            {
+                "chapterId": "SQCH-OTHER-GROUP",
+                "subject": "DT",
+                "chapterName": "Group 2 chapter",
+                "batch": "After Result Batch 1",
+                "group": "Group 2",
+                "exclusiveGroup": True,
+            },
+            {
+                "chapterId": "SQCH-BOTH-GROUP",
+                "subject": "DT",
+                "chapterName": "Both Groups chapter",
+                "batch": "After Result Batch 1",
+                "group": "Both",
+                "exclusiveGroup": True,
+            },
+        ])
+        await db[SOLVED_QUESTION_CHAPTERS].insert_many(chapters)
+        for chapter_index, chapter in enumerate(chapters[:12]):
+            solved_count = 500 if chapter_index in {0, 8} else 5
+            await db[STUDENT_SOLVED_SHEETS].insert_one({
+                "studentId": "UMP3001",
+                "date": today,
+                "subjects": {
+                    chapter["subject"]: {
+                        "count": solved_count,
+                        "chapterId": chapter["chapterId"],
+                        "sheetName": chapter["chapterName"],
+                    },
+                },
+                "chapterSubmissions": [{
+                    "chapterId": chapter["chapterId"],
+                    "subject": chapter["subject"],
+                    "chapterName": chapter["chapterName"],
+                    "count": solved_count,
+                    "submittedAt": f"{today}T12:00:00Z",
+                }],
+                "totalSolved": solved_count,
+                "updatedAt": f"{today}T12:00:00Z",
+            })
+        await db["student_exemptions"].insert_one({
+            "studentId": "UMP3002",
+            "subjects": ["DT"],
+            "updatedAt": f"{today}T12:00:00Z",
+        })
+
+    asyncio.run(_seed_23_chapters())
+    monkeypatch.setattr(student_dashboard, "_fetch_tracker_submissions_sync", lambda: [])
+    monkeypatch.setattr(student_dashboard, "_fetch_tracker_roster_sync", lambda: [])
+
+    response = client.get(
+        "/api/student-dashboard/solved-questions-report"
+        f"?from={today}&to={today}&batch=After+Result+Batch+1&group=Group+1",
+        headers=mentor_headers,
+    )
+    assert response.status_code == 200, response.text
+    report = response.json()
+    assert len(report["chapters"]) == 23
+    assert {row["studentId"] for row in report["items"]} == {"UMP3001", "UMP3002"}
+
+    submitted = next(row for row in report["items"] if row["studentId"] == "UMP3001")
+    assert len(submitted["chapterRecords"]) == 23
+    assert sum(record["submitted"] for record in submitted["chapterRecords"]) == 12
+    assert sum(record["status"] == "pending" for record in submitted["chapterRecords"]) == 11
+    assert submitted["totalSolved"] == 1050
+    assert sum(submitted["bySubject"].values()) == 1050
+    assert submitted["bySubject"]["Accounts"] == 1000  # no legacy 500-per-subject cap
+    assert len(submitted["sheets"]) == 12
+    assert set(submitted["applicableSubjects"]) == set(SOLVED_QUESTION_SUBJECTS)
+    assert {record["questionsSolved"] for record in submitted["chapterRecords"] if record["submitted"]} == {5, 500}
+
+    exempt = next(row for row in report["items"] if row["studentId"] == "UMP3002")
+    assert len(exempt["chapterRecords"]) == 23
+    assert sum(record["exempt"] for record in exempt["chapterRecords"]) == 3
+    assert all(
+        record["status"] == "exempt"
+        for record in exempt["chapterRecords"]
+        if record["subject"] == "DT"
+    )
+    assert exempt["exemptSubjects"] == ["DT"]
+    assert report["summary"]["totalQuestionsSolved"] == 1050
+    assert report["summary"]["submittedCount"] == 1
+    assert report["summary"]["notSubmittedCount"] == 1
 
 
 def test_multi_cohort_publish_and_submission_gated_answer_key(client, mentor_headers, monkeypatch):

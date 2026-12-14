@@ -220,22 +220,72 @@ async def _student_unreachable_reason(db, student_id: str) -> Optional[str]:
 # audience helpers
 # --------------------------------------------------------------------------- #
 def matches_audience(doc: dict, account: dict) -> bool:
-    """Batch/group targeting — blank or 'All'/'Both' on the doc means everyone."""
-    if doc.get("exclusiveGroup"):
-        from routers.mentor_workspace import group_key
-        wanted = group_key(doc.get("group"))
-        return bool(doc.get("batch") and doc.get("batch") == account.get("batch") and wanted != "unknown" and wanted == group_key(account.get("group")))
-    want_batch = str(doc.get("batch") or doc.get("audience") or "").strip().lower()
-    want_group = str(doc.get("group") or "").strip().lower()
+    """Match legacy scalar or multi-select batch/group audiences exactly."""
+    from routers.mentor_workspace import group_key
+
+    batches = doc.get("batches")
+    groups = doc.get("groups")
+    if doc.get("exclusiveGroup") and not isinstance(groups, list):
+        legacy_batch = str(doc.get("batch") or "").strip().lower()
+        legacy_group = group_key(doc.get("group"))
+        return (
+            legacy_batch == str(account.get("batch") or "").strip().lower()
+            and legacy_group != "unknown"
+            and legacy_group == group_key(account.get("group"))
+        )
+    if not isinstance(batches, list):
+        batches = [doc.get("batch") or doc.get("audience")]
+    if not isinstance(groups, list):
+        groups = [doc.get("group")] if doc.get("group") else []
+
+    want_batches = {str(value).strip().lower() for value in batches if value}
+    all_group_tokens = {"all", "all groups"}
+    raw_groups = {str(value).strip().lower() for value in groups if value}
+    want_groups = {
+        group_key(value)
+        for value in groups
+        if value and str(value).strip().lower() not in all_group_tokens
+    }
+    all_batches = not want_batches or bool(want_batches & {"all", "all batches", "both"})
+    all_groups = not raw_groups or bool(raw_groups & all_group_tokens)
+
     have_batch = str(account.get("batch") or "").strip().lower()
-    have_group = str(account.get("group") or "").strip().lower()
-    if want_batch and want_batch not in ("all batches", "all", "both"):
-        if want_batch != have_batch:
-            return False
-    if want_group and want_group not in ("both", "both groups", "all"):
-        if have_group and have_group not in ("both", "both groups") and want_group != have_group:
-            return False
-    return True
+    have_group = group_key(account.get("group"))
+    return (all_batches or have_batch in want_batches) and (all_groups or have_group in want_groups)
+
+
+async def matches_test_audience(doc: dict) -> list[str]:
+    """Every student this test was published to.
+
+    Uses the same sheet-first batch/group resolution as the test list and the mentor
+    roster: the app's own group column is empty for most accounts, so reading it here
+    would quietly shrink the audience to almost nobody. The sheet wins when it is
+    readable; the account values are the fallback.
+    """
+    db = get_db()
+    sheet: dict = {}
+    try:
+        from routers.test_history import _sheet_scopes
+
+        sheet = await _sheet_scopes()
+    except Exception as exc:  # noqa: BLE001 - never block a close notice on the sheet
+        logger.warning("test close audience: sheet unreadable, using account records: %s", exc)
+
+    out: list[str] = []
+    async for acc in db[STUDENT_ACCOUNTS].find(
+        {}, {"_id": 0, "studentId": 1, "batch": 1, "group": 1, "removedAt": 1}
+    ):
+        sid = str(acc.get("studentId") or "").strip().upper()
+        if not sid or acc.get("removedAt"):
+            continue
+        scope = sheet.get(sid) or {}
+        view = {
+            "batch": scope.get("batch") or acc.get("batch") or "",
+            "group": scope.get("groupText") or acc.get("group") or "",
+        }
+        if matches_audience(doc, view):
+            out.append(sid)
+    return out
 
 
 async def audience_student_ids(batch: str = "", group: str = "") -> list[str]:
