@@ -280,6 +280,21 @@ async def _account(db, student_id: str) -> dict:
     doc = await db[STUDENT_ACCOUNTS].find_one({"studentId": student_id}) or {}
     if not doc:
         doc = await db["dashboard_students"].find_one({"studentId": student_id}) or {}
+    # The Students sheet is the authority for batch + group (Mongo's group cell is blank on
+    # many imported accounts). The mentor roster already reads it; a student asking for their
+    # own test list must be judged by the same values, or a Group 1 student with a blank Mongo
+    # cell would be told a Group 1 test is "not for your batch/group".
+    if doc and not str(doc.get("group") or "").strip():
+        try:
+            from routers.test_history import _sheet_scopes
+
+            scope = (await _sheet_scopes()).get(str(doc.get("studentId") or "").strip().upper()) or {}
+            if scope.get("groupText"):
+                doc = {**doc, "group": scope["groupText"]}
+            if scope.get("batch") and not str(doc.get("batch") or "").strip():
+                doc = {**doc, "batch": scope["batch"]}
+        except Exception:  # noqa: BLE001 - the sheet is an enhancement, never a hard dep
+            pass
     return doc
 
 
