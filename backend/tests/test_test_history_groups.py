@@ -323,3 +323,34 @@ def test_outside_box_is_empty_when_audience_is_unknown(db):
     g = _one(db, "TST_ORPHAN")
     assert g["outsideAudience"] == [] and g["outsideAudienceCount"] == 0
     assert g["totalStudents"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# finished tests are bucketed apart from live ones (owner, 14-Dec-2026)
+# --------------------------------------------------------------------------- #
+def test_finished_flag_follows_the_window_and_never_hides_an_open_test(db):
+    """The mentor screen splits on `isFinished`, so it must mirror `window_state`."""
+    from datetime import datetime, timedelta, timezone
+
+    from routers.test_history import _window_finished, build_test_groups
+
+    now = datetime.now(timezone.utc)
+    stamp = lambda delta: (now + timedelta(hours=delta)).strftime("%Y-%m-%dT%H:%M")
+
+    batch = "After Result Batch 1"
+    finished = _test("MT-OLD-1", "Old test", "2026-12-10", batch, "Group 1")
+    finished.update(window_start=stamp(-30), window_end=stamp(-2))
+    live = _test("MT-LIVE-1", "Live test", "2026-12-14", batch, "Group 1")
+    live.update(window_start=stamp(-2), window_end=stamp(6))
+    forever = _test("MT-FOREVER-1", "Always open", "2026-12-14", batch, "Group 1")
+    forever.update(window_start=stamp(-2), window_end="")
+
+    db.seed(accounts=_accounts_from_sheet(), tests=[finished, live, forever], entries=[])
+    rows = {g["testId"]: g for g in asyncio.run(build_test_groups(get_db()))}
+
+    assert rows["MT-OLD-1"]["isFinished"] is True
+    assert rows["MT-LIVE-1"]["isFinished"] is False
+    assert rows["MT-FOREVER-1"]["isFinished"] is False, "no window_end means always open"
+
+    # an unpublished-free rule check: the flag must not depend on submissions existing
+    assert all(r["isFinished"] == _window_finished({"window_end": r["windowEnd"]}) for r in rows.values())

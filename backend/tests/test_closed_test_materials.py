@@ -271,3 +271,106 @@ def test_new_test_materials_appear_under_the_chapter_selected_at_creation(client
     rows = [row for row in materials.json()["result"] if row.get("testId") == test["testId"]]
     assert {row["chapter"] for row in rows} == {chapter}
     assert {row["materialType"] for row in rows} == {"question-paper", "answer-paper"}
+
+
+# --------------------------------------------------------------------------- #
+# a closed window still shows the paper (owner, 14-Dec-2026)
+# --------------------------------------------------------------------------- #
+def test_closed_test_still_serves_its_question_paper_read_only(client, mentor_headers, monkeypatch):
+    """Closing the window stops the attempt, not the reading.
+
+    The closed test deliberately stays in the student's list. Before, that entry opened
+    a 409 wall - the list advertised a test whose paper could not be opened. Now the
+    paper is served with readOnly=true so the client can render it without an attempt
+    form, while the deadline still governs marking.
+    """
+    imported = client.post(
+        "/api/student-auth/import",
+        headers=mentor_headers,
+        json={"students": [{
+            "studentId": STUDENT_ID,
+            "password": PASSWORD,
+            "studentName": "Closed Window Fixture",
+            "attempt": "Jan 2027",
+            "batch": BATCH,
+            "group": GROUP,
+        }]},
+    )
+    assert imported.status_code == 200, imported.text
+    now = datetime.now(timezone.utc)
+
+    async def seed():
+        db = get_db()
+        await db[MENTOR_TESTS].insert_one(_test(
+            "CLOSED-PAPER-OPEN", "AS 13 closed but readable", now,
+            paper_url="https://drive.google.com/file/d/qp-closed/view",
+            answer_sheet_url="https://drive.google.com/file/d/as-closed/view",
+        ))
+
+    _run(seed())
+
+    listed = client.post("/api/student-tests/list", json={"studentId": STUDENT_ID, "password": PASSWORD})
+    assert listed.status_code == 200, listed.text
+    item = next(row for row in listed.json()["tests"] if row["testId"] == "CLOSED-PAPER-OPEN")
+    assert item["status"] == "closed"
+    # the list carries the link up front, so a closed card needs no second round trip
+    assert "qp-closed" in item["paperUrl"]
+    assert "as-closed" in item["answerSheetUrl"]
+
+    paper = client.post(
+        "/api/student-tests/paper",
+        json={"studentId": STUDENT_ID, "password": PASSWORD, "testId": "CLOSED-PAPER-OPEN"},
+    )
+    assert paper.status_code == 200, paper.text
+    body = paper.json()
+    assert body["test"]["readOnly"] is True
+    assert body["test"]["status"] == "closed"
+    assert "qp-closed" in body["test"]["paperUrl"]
+    assert "as-closed" in body["test"]["answerSheetUrl"]
+
+
+def test_open_test_paper_is_not_read_only(client, mentor_headers, monkeypatch):
+    """readOnly must mean "window closed", never leak onto a live test."""
+    imported = client.post(
+        "/api/student-auth/import",
+        headers=mentor_headers,
+        json={"students": [{
+            "studentId": STUDENT_ID,
+            "password": PASSWORD,
+            "studentName": "Closed Window Fixture",
+            "attempt": "Jan 2027",
+            "batch": BATCH,
+            "group": GROUP,
+        }]},
+    )
+    assert imported.status_code == 200, imported.text
+    now = datetime.now(timezone.utc)
+
+    async def seed():
+        db = get_db()
+        await db[MENTOR_TESTS].insert_one(_test(
+            "OPEN-PAPER", "AS 14 still live", now,
+            start_delta=-1, end_delta=5,
+            paper_url="https://drive.google.com/file/d/qp-open/view",
+        ))
+
+    _run(seed())
+
+    paper = client.post(
+        "/api/student-tests/paper",
+        json={"studentId": STUDENT_ID, "password": PASSWORD, "testId": "OPEN-PAPER"},
+    )
+    assert paper.status_code == 200, paper.text
+    assert paper.json()["test"]["readOnly"] is False
+    assert paper.json()["test"]["status"] == "open"
+
+
+def test_a_test_with_no_window_is_never_finished():
+    """No window_end means always open - it must not be filed under 'Finished'."""
+    from routers.test_history import _window_finished
+
+    now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+    assert _window_finished({"window_end": ""}, now) is False
+    assert _window_finished({}, now) is False
+    assert _window_finished({"window_end": "2026-12-13T10:00"}, now) is True
+    assert _window_finished({"window_end": "2026-12-15T10:00"}, now) is False

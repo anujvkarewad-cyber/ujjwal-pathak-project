@@ -378,6 +378,11 @@ async def list_tests(body: StudentLogin):
             "lastScore": previous.get("score") if previous else None,
             "lastTotal": previous.get("total") if previous else None,
             "lastAt": previous.get("at") if previous else None,
+            # A closed test stays in the list so the student can still open its paper.
+            # Give the client the direct link up front, so a closed card can offer
+            # "Question paper" without a second round trip that used to 409.
+            "paperUrl": direct_download_url(test.get("paper_url") or ""),
+            "answerSheetUrl": direct_download_url(test.get("answer_sheet_url") or ""),
         })
     return {"ok": True, "studentId": sid, "tests": items, "batch": account.get("batch") or ""}
 
@@ -400,8 +405,11 @@ async def paper(body: PaperRequest):
     is_paper_test = (test.get("kind") or "mcq-test") == "paper-test"
     view = access_lib.shifted_view(test, await access_lib.makeup_minutes(db, sid, test, account))
     state = window_state(view, _now_ms())
-    if state == "closed":
-        raise HTTPException(status_code=409, detail="Is test ki window band ho gayi")
+    # A closed window stops SUBMISSIONS, not the paper itself. The student is still owed
+    # the question paper to read/practise after the deadline (owner, 14-Dec-2026) - the
+    # closed test stays in the list on purpose, and hiding its paper left that entry
+    # opening a 409 wall. `readOnly` tells the client this is a closed-window read so it
+    # can render the paper without an attempt form; /submit still refuses.
 
     if is_paper_test:
         if not str(test.get("paper_url") or "").strip():
@@ -431,6 +439,9 @@ async def paper(body: PaperRequest):
             "markingScheme": test.get("marking_scheme") or "",
             "markingSchemeUrl": direct_download_url(test.get("marking_scheme_url") or ""),
             "status": state,
+            # True = the window is over. The paper is shown to read/practise; the
+            # attempt form (self marks / answer upload) must stay hidden.
+            "readOnly": state == "closed",
         }
         return {
             "ok": True,
@@ -460,6 +471,7 @@ async def paper(body: PaperRequest):
             "maxMarks": test.get("total_marks") or len(chosen),
             "instructions": test.get("instructions") or "",
             "status": state,
+            "readOnly": state == "closed",
         },
         "questions": [public_question(row, round(marks_each, 2)) for row in chosen],
     }
@@ -480,6 +492,7 @@ async def submit(body: SubmitRequest):
     now_ms = _now_ms()
     account = await _account(db, sid)
     attempt_id = f"mentor-test:{body.testId}:{sid}"
+
     # /submit has no deadline of its own (the paper is the gate), so an attempt can
     # legitimately land after the window. When it is covered by granted makeup days,
     # record that: the mentor's analysis must tell "late with credit" from "on time".

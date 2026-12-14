@@ -254,6 +254,40 @@ def matches_audience(doc: dict, account: dict) -> bool:
     return (all_batches or have_batch in want_batches) and (all_groups or have_group in want_groups)
 
 
+async def matches_test_audience(doc: dict) -> list[str]:
+    """Every student this test was published to.
+
+    Uses the same sheet-first batch/group resolution as the test list and the mentor
+    roster: the app's own group column is empty for most accounts, so reading it here
+    would quietly shrink the audience to almost nobody. The sheet wins when it is
+    readable; the account values are the fallback.
+    """
+    db = get_db()
+    sheet: dict = {}
+    try:
+        from routers.test_history import _sheet_scopes
+
+        sheet = await _sheet_scopes()
+    except Exception as exc:  # noqa: BLE001 - never block a close notice on the sheet
+        logger.warning("test close audience: sheet unreadable, using account records: %s", exc)
+
+    out: list[str] = []
+    async for acc in db[STUDENT_ACCOUNTS].find(
+        {}, {"_id": 0, "studentId": 1, "batch": 1, "group": 1, "removedAt": 1}
+    ):
+        sid = str(acc.get("studentId") or "").strip().upper()
+        if not sid or acc.get("removedAt"):
+            continue
+        scope = sheet.get(sid) or {}
+        view = {
+            "batch": scope.get("batch") or acc.get("batch") or "",
+            "group": scope.get("groupText") or acc.get("group") or "",
+        }
+        if matches_audience(doc, view):
+            out.append(sid)
+    return out
+
+
 async def audience_student_ids(batch: str = "", group: str = "") -> list[str]:
     """Students (from accounts) matching an optional batch/group filter."""
     db = get_db()

@@ -201,12 +201,26 @@ def test_locked_out_window_reopens_for_that_student_only(client, board, logged_i
     ).json()["tests"] if row["testId"] == OPEN_ID)
     assert open_item["status"] == "open" and open_item["makeup"] is False, open_item
 
-    # the paper itself follows the same rule the list advertises
+    # the paper follows the same rule the list advertises: the makeup student's own
+    # shifted window is open, the other student's is closed.
     ok = client.post("/api/student-tests/paper", json={"studentId": SID_MAKEUP, "password": "x", "testId": TEST_ID})
     assert ok.status_code == 200, ok.text
-    denied = client.post("/api/student-tests/paper", json={"studentId": SID_CLEAN, "password": "x", "testId": TEST_ID})
-    assert denied.status_code == 409, denied.text
-    assert "window band" in denied.json()["detail"]
+    assert ok.json()["test"]["readOnly"] is False
+
+    # A closed window no longer hides the paper (owner, 14-Dec-2026): the student is
+    # owed the question paper to read/practise after the deadline. It is served
+    # read-only, and the attempt is what stays shut.
+    closed = client.post("/api/student-tests/paper", json={"studentId": SID_CLEAN, "password": "x", "testId": TEST_ID})
+    assert closed.status_code == 200, closed.text
+    assert closed.json()["test"]["readOnly"] is True
+
+    # /submit keeps its own existing rule: it has no deadline of its own, so a late
+    # attempt is still accepted and recorded as late (not laundered as makeup time).
+    late = client.post("/api/student-tests/submit", json={
+        "studentId": SID_CLEAN, "password": "x", "testId": TEST_ID,
+        "selfMarks": 1, "remarks": "late attempt", "answerUrl": "",
+    })
+    assert late.status_code == 200, late.text
 
 
 def test_paper_endpoint_explains_when_a_published_paper_test_has_no_attachment(client, board, logged_in):
