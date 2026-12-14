@@ -231,24 +231,38 @@ def direct_download_url(url) -> str:
 
 
 def matches_target(test: dict, account: dict) -> bool:
-    """Batch/group targeting — blank on the test means 'everyone'."""
-    if test.get("exclusiveGroup"):
-        from routers.mentor_workspace import group_key
-        if not test.get("batch") or test.get("batch") != account.get("batch"):
-            return False
-        wanted = group_key(test.get("group"))
-        return wanted != "unknown" and wanted == group_key(account.get("group"))
-    want_batch = (test.get("batch") or "").strip().lower()
-    want_group = (test.get("group") or "").strip().lower()
+    """A blank/all target means everyone; explicit groups match exactly."""
+    from routers.mentor_workspace import group_key
+
+    batches = test.get("batches")
+    groups = test.get("groups")
+    if test.get("exclusiveGroup") and not isinstance(groups, list):
+        legacy_batch = str(test.get("batch") or "").strip().lower()
+        legacy_group = group_key(test.get("group"))
+        return (
+            legacy_batch == str(account.get("batch") or "").strip().lower()
+            and legacy_group != "unknown"
+            and legacy_group == group_key(account.get("group"))
+        )
+    if not isinstance(batches, list):
+        batches = [test.get("batch")] if test.get("batch") else []
+    if not isinstance(groups, list):
+        groups = [test.get("group")] if test.get("group") else []
+
+    want_batches = {str(value).strip().lower() for value in batches if value}
+    all_group_tokens = {"all", "all groups"}
+    raw_groups = {str(value).strip().lower() for value in groups if value}
+    want_groups = {
+        group_key(value)
+        for value in groups
+        if value and str(value).strip().lower() not in all_group_tokens
+    }
+    all_batches = not want_batches or bool(want_batches & {"all", "all batches", "both"})
+    all_groups = not raw_groups or bool(raw_groups & all_group_tokens)
+
     have_batch = str(account.get("batch") or "").strip().lower()
-    have_group = str(account.get("group") or "").strip().lower()
-    if want_batch and want_batch not in ("all batches", "all", "both"):
-        if want_batch != have_batch:
-            return False
-    if want_group and want_group not in ("both", "both groups", "all"):
-        if want_group != have_group:
-            return False
-    return True
+    have_group = group_key(account.get("group"))
+    return (all_batches or have_batch in want_batches) and (all_groups or have_group in want_groups)
 
 
 # --------------------------------------------------------------------------- #
@@ -266,6 +280,21 @@ async def _account(db, student_id: str) -> dict:
     doc = await db[STUDENT_ACCOUNTS].find_one({"studentId": student_id}) or {}
     if not doc:
         doc = await db["dashboard_students"].find_one({"studentId": student_id}) or {}
+    # The Students sheet is the authority for batch + group (Mongo's group cell is blank on
+    # many imported accounts). The mentor roster already reads it; a student asking for their
+    # own test list must be judged by the same values, or a Group 1 student with a blank Mongo
+    # cell would be told a Group 1 test is "not for your batch/group".
+    if doc and not str(doc.get("group") or "").strip():
+        try:
+            from routers.test_history import _sheet_scopes
+
+            scope = (await _sheet_scopes()).get(str(doc.get("studentId") or "").strip().upper()) or {}
+            if scope.get("groupText"):
+                doc = {**doc, "group": scope["groupText"]}
+            if scope.get("batch") and not str(doc.get("batch") or "").strip():
+                doc = {**doc, "batch": scope["batch"]}
+        except Exception:  # noqa: BLE001 - the sheet is an enhancement, never a hard dep
+            pass
     return doc
 
 
@@ -329,7 +358,9 @@ async def list_tests(body: StudentLogin):
             "kind": test.get("kind") or "mcq-test",
             "subject": test.get("subject") or "",
             "group": test.get("group") or "",
+            "groups": test.get("groups") or [test.get("group") or "All Groups"],
             "batch": test.get("batch") or "",
+            "batches": test.get("batches") or [test.get("batch") or "All Batches"],
             "test_date": test.get("test_date") or "",
             "window_start": view.get("window_start") or "",
             "window_end": view.get("window_end") or "",
@@ -371,6 +402,7 @@ async def paper(body: PaperRequest):
     if not matches_target(test, account):
         raise HTTPException(status_code=403, detail="Ye test aapke batch/group ke liye nahi hai")
 
+    is_paper_test = (test.get("kind") or "mcq-test") == "paper-test"
     view = access_lib.shifted_view(test, await access_lib.makeup_minutes(db, sid, test, account))
     state = window_state(view, _now_ms())
     # A closed window stops SUBMISSIONS, not the paper itself. The student is still owed
@@ -379,7 +411,12 @@ async def paper(body: PaperRequest):
     # opening a 409 wall. `readOnly` tells the client this is a closed-window read so it
     # can render the paper without an attempt form; /submit still refuses.
 
-    if (test.get("kind") or "mcq-test") == "paper-test":
+    if is_paper_test:
+        if not str(test.get("paper_url") or "").strip():
+            raise HTTPException(
+                status_code=409,
+                detail="No question paper is attached to this test yet. Ask your mentor to upload the paper.",
+            )
         # Paper test: app me solve karne ke liye questions nahi hote — student
         # khud paper karta hai, phir answer sheet + marking scheme se check karke
         # apne marks bharta hai.

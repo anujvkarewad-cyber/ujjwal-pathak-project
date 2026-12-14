@@ -38,7 +38,8 @@ SID_BLOCKED = "MKUP0003"  # locked out right now
 BATCH = "MKUPB1"
 TEST_ID = "T-MKUP-1"
 OPEN_ID = "T-MKUP-OPEN"   # no window_end at all: always attemptable, so nothing to credit
-TEST_IDS = [TEST_ID, OPEN_ID]
+NO_PAPER_ID = "T-MKUP-NO-PAPER"
+TEST_IDS = [TEST_ID, OPEN_ID, NO_PAPER_ID]
 
 
 def _run(coro):
@@ -68,10 +69,16 @@ async def _seed_board(db):
     await db[MENTOR_TESTS].insert_one({
         "testId": TEST_ID, "published": True, "kind": "paper-test", "title": "Oct revision test",
         "subject": "Audit", "batch": BATCH, "group": "1", "marks": 1, "total_marks": 1,
+        "paper_url": "https://drive.google.com/file/d/QUESTION-PAPER/view",
         "window_start": start, "window_end": end, "createdAt": _iso(NOW - timedelta(hours=32)),
     })
     await db[MENTOR_TESTS].insert_one({
         "testId": OPEN_ID, "published": True, "kind": "paper-test", "title": "Open book assignment",
+        "subject": "Audit", "batch": BATCH, "group": "1", "marks": 10,
+        "createdAt": _iso(NOW - timedelta(hours=32)),
+    })
+    await db[MENTOR_TESTS].insert_one({
+        "testId": NO_PAPER_ID, "published": True, "kind": "paper-test", "title": "Paper missing",
         "subject": "Audit", "batch": BATCH, "group": "1", "marks": 10,
         "createdAt": _iso(NOW - timedelta(hours=32)),
     })
@@ -214,6 +221,16 @@ def test_locked_out_window_reopens_for_that_student_only(client, board, logged_i
         "selfMarks": 1, "remarks": "late attempt", "answerUrl": "",
     })
     assert late.status_code == 200, late.text
+
+
+def test_paper_endpoint_explains_when_a_published_paper_test_has_no_attachment(client, board, logged_in):
+    response = client.post("/api/student-tests/paper", json={
+        "studentId": SID_CLEAN, "password": "x", "testId": NO_PAPER_ID,
+    })
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"] == (
+        "No question paper is attached to this test yet. Ask your mentor to upload the paper."
+    )
 
 
 def test_granted_time_is_tagged_so_late_is_not_read_as_on_time(client, board, logged_in):

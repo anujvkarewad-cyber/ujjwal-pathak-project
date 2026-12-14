@@ -48,18 +48,22 @@ _last_sync: dict = {}
 # into a Group 2 test. They were not, and they are not: a test aimed at Group 2 shows the
 # Group 2 rows of that batch, full stop. A test aimed at "Both Groups" shows the "Both"
 # rows. Nobody appears in a test they were not published for.
-from group_bucket import GROUP_BUCKETS, bucket_of as _bucket, group_text_of as _group_text
+from group_bucket import (
+    GROUP_BUCKETS,
+    batch_matches as _batch_matches_any,
+    bucket_matches as _bucket_matches_any,
+    bucket_of as _bucket,
+    group_text_of as _group_text,
+    resolve_test_audience,
+)
 
-_ALL_SCOPES = ("", "all", "all batches", "everyone")
 SCOPE_TTL_SEC = 120
 _scope_cache: dict = {"at": None, "rows": {}, "ok": False}
 
 
-def _batch_matches(want: str, have: str) -> bool:
-    w = str(want or "").strip().casefold()
-    if not w or w in _ALL_SCOPES:
-        return True  # no batch chosen = the whole program
-    return w == str(have or "").strip().casefold()
+def _batch_matches(want, have: str) -> bool:
+    """A student's batch against a test's batch(es) - accepts the list and the legacy string."""
+    return _batch_matches_any(want, have)
 
 
 def _header_index(header: list, *names: str) -> int:
@@ -248,6 +252,24 @@ async def notify_missing_submissions(
     return {"ok": True, "sent": sent, "targets": reachable, "noDevice": no_device}
 
 
+@router.get("/test-history/{student_id}/summary")
+async def mentor_student_test_summary(student_id: str, _mentor=Depends(require_mentor)):
+    """One student's mentor-test attempts plus assigned tests still pending.
+
+    The flat attempt feed answers "what did this student take"; the grouped feed
+    answers "what was this student expected to take".  Keeping both in one
+    mentor-authenticated response lets the profile show given and pending tests
+    without shipping the whole cohort roster to the browser.
+    """
+    sid = _clean_sid(student_id)
+    if not sid:
+        raise HTTPException(status_code=400, detail="A valid student ID is required.")
+    db = get_db()
+    if not await db[STUDENT_ACCOUNTS].find_one({"studentId": sid}, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="Student not found.")
+    return {"ok": True, "studentId": sid, **await student_test_summary(db, sid)}
+
+
 @router.get("/test-history/{student_id}")
 async def student_test_history(student_id: str, claims: dict = Depends(require_mentor)):
     db = get_db()
@@ -255,6 +277,89 @@ async def student_test_history(student_id: str, claims: dict = Depends(require_m
     for doc in docs:
         doc.pop("_id", None)
     return {"ok": True, "studentId": student_id, "entries": docs}
+
+
+async def student_test_summary(db, student_id: str) -> dict:
+    """Fold one student's attempts and select only that student's pending rows."""
+    sid = _clean_sid(student_id)
+    docs = (
+        await db[ANALYTICS_TEST_HISTORY]
+        .find({"studentId": sid})
+        .sort("at", -1)
+        .to_list(length=300)
+    )
+    groups = await build_test_groups(db)
+    meta_by_key = {
+        str(group.get("testId") or group.get("key") or ""): group
+        for group in groups
+        if group.get("testId") or group.get("key")
+    }
+
+    folded: dict[str, list[dict]] = {}
+    for doc in docs:
+        tid = _clean_sid(doc.get("testId"))
+        key = tid or f"title::{str(doc.get('title') or '').strip().lower()}"
+        folded.setdefault(key, []).append(doc)
+
+    given: list[dict] = []
+    for key, attempts in folded.items():
+        attempts = sorted(attempts, key=lambda row: str(row.get("at") or ""), reverse=True)
+        if not attempts:
+            continue
+        latest = attempts[0]
+        best = next((row for row in attempts if row.get("scorePct") is not None), latest)
+        meta = meta_by_key.get(key) or {}
+        answer_url = next(
+            (str(row.get("answerUrl") or "").strip() for row in attempts if str(row.get("answerUrl") or "").strip()),
+            "",
+        )
+        given.append({
+            "key": key,
+            "testId": str(meta.get("testId") or latest.get("testId") or ""),
+            "title": meta.get("title") or latest.get("title") or "Untitled test",
+            "kind": meta.get("kind") or latest.get("kind") or "",
+            "subject": meta.get("subject") or latest.get("subject") or "",
+            "testDate": meta.get("testDate") or latest.get("test_date") or "",
+            "batch": meta.get("batch") or latest.get("batch") or "",
+            "audienceGroup": meta.get("audienceGroup") or "",
+            "attempts": len(attempts),
+            "lastAt": latest.get("at"),
+            "bestAt": best.get("at"),
+            "score": best.get("score"),
+            "total": best.get("total"),
+            "scorePct": best.get("scorePct"),
+            "selfMarks": bool(best.get("selfMarks")),
+            "answerUrl": answer_url,
+            "note": latest.get("note") or latest.get("remarks") or "",
+        })
+    given.sort(key=lambda row: str(row.get("lastAt") or ""), reverse=True)
+
+    pending: list[dict] = []
+    audience_unknown: list[dict] = []
+    for group in groups:
+        base = {
+            "key": group.get("key") or group.get("testId") or "",
+            "testId": group.get("testId") or "",
+            "title": group.get("title") or "Untitled test",
+            "kind": group.get("kind") or "",
+            "subject": group.get("subject") or "",
+            "testDate": group.get("testDate") or "",
+            "batch": group.get("batch") or "",
+            "audienceGroup": group.get("audienceGroup") or "",
+        }
+        if any(str(row.get("studentId") or "").upper() == sid for row in group.get("notSubmitted") or []):
+            pending.append(base)
+        if any(str(row.get("studentId") or "").upper() == sid for row in group.get("unknownScope") or []):
+            audience_unknown.append(base)
+
+    scope = _scope_summary()
+    return {
+        "given": given,
+        "pending": pending,
+        "audienceUnknown": audience_unknown,
+        "scopeSource": scope["scopeSource"],
+        "scopeNote": scope["scopeNote"],
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -296,6 +401,15 @@ async def build_test_groups(db) -> list[dict]:
       * a student the sheet gives no group to is never counted as "did not submit" for a
         group test - they are listed under "group not set in the sheet" to be fixed,
         rather than accused of missing something they may never have received.
+
+    Several buckets and several batches at once (authoring form, 14-Dec-2026): the form
+    lets the owner tick "Group 1" and "Both" together and every batch. Those selections
+    are stored as the ``groups`` / ``batches`` arrays; ``resolve_test_audience`` reads
+    them (falling back to the scalar ``group`` / ``batch`` for older tests). Reading only
+    the scalar mapped "All Groups" to the *Both* bucket, which reported a 300-student
+    test as 77 and hid everyone else - the bug this docstring used to describe as
+    intended. The audience now covers every selected bucket in every selected batch, and
+    each one is reported separately in ``breakdown`` (batch x group).
     """
     entries = await db[ANALYTICS_TEST_HISTORY].find({}).sort("at", -1).to_list(2000)
     sheet = await _sheet_scopes()
@@ -303,11 +417,11 @@ async def build_test_groups(db) -> list[dict]:
     async for doc in db[MENTOR_TESTS].find({}, {"_id": 0}):
         tid = _clean_sid(doc.get("testId"))
         if tid:
-            doc["bucket"] = _bucket(doc.get("group"))
             tests[tid] = doc
     accounts: dict[str, dict] = {}
     async for acc in db[STUDENT_ACCOUNTS].find(
-        {}, {"_id": 0, "studentId": 1, "studentName": 1, "batch": 1, "group": 1, "removedAt": 1, "accessEnabled": 1}
+        {}, {"_id": 0, "studentId": 1, "studentName": 1, "batch": 1, "group": 1,
+             "phone": 1, "whatsapp": 1, "removedAt": 1, "accessEnabled": 1}
     ):
         sid = _clean_sid(acc.get("studentId"))
         if not sid:
@@ -321,6 +435,28 @@ async def build_test_groups(db) -> list[dict]:
         acc["scopeFrom"] = "sheet" if (from_sheet.get("bucket") or from_sheet.get("batch") or from_sheet.get("groupText")) else (
             "accounts" if acc["bucket"] else "")
         accounts[sid] = acc
+
+    # Contact numbers: the account's own phone/whatsapp first, then the contact
+    # information form (Student ID -> latest valid WhatsApp number). Read once for the
+    # whole roster so a name in the submissions list carries the same number the
+    # Students page shows, instead of the mentor having to jump between two screens
+    # (owner, 14-Dec-2026).
+    missing_phone = [
+        sid for sid, acc in accounts.items()
+        if not str(acc.get("phone") or "").strip() and not str(acc.get("whatsapp") or "").strip()
+    ]
+    try:
+        from routers.student_auth import lookup_contact_phones
+
+        contact_phones = await lookup_contact_phones(missing_phone)
+    except Exception:  # noqa: BLE001 - a contact lookup must never blank the roster
+        contact_phones = {}
+    for sid, acc in accounts.items():
+        acc["phone"] = (
+            str(acc.get("phone") or "").strip()
+            or str(acc.get("whatsapp") or "").strip()
+            or contact_phones.get(sid, "")
+        )
 
     groups: dict[str, dict] = {}
     for e in entries:
@@ -351,31 +487,41 @@ async def build_test_groups(db) -> list[dict]:
                 row["groupText"] = acc.get("groupText") or ""
                 row["bucket"] = acc.get("bucket") or ""
                 row["scopeFrom"] = acc.get("scopeFrom") or ""
+                row["phone"] = acc.get("phone") or ""
         audience_sids: list[str] = []
         unknown_scope: list[dict] = []
         no_access: list[str] = []
         known_audience = bool(meta)
-        want_bucket = meta.get("bucket") or ""   # the one bucket this test was published for
-        group_unreadable = bool(str(meta.get("group") or "").strip()) and not want_bucket
+        # ONE reader for the audience: the multi-select arrays when the authoring form wrote
+        # them, the legacy single value otherwise. Reading only meta["group"] is what made a
+        # test published to "Group 1 + Both" across every batch look like a 77-student test.
+        audience = resolve_test_audience(meta)
+        want_batches = audience["batches"] or ["All Batches"]   # [] = every batch
+        # A test that names groups only owes those buckets; "All Groups" owes every student
+        # in the batch, including one the sheet has not placed in a bucket yet.
+        want_buckets = [] if audience["allGroups"] else audience["buckets"]
+        want_bucket = want_buckets[0] if len(want_buckets) == 1 else ""
+        group_unreadable = bool(audience["unreadable"]) and not want_buckets
+
         if known_audience:
             for sid, acc in accounts.items():
                 if acc.get("removedAt"):
                     continue
-                if not _batch_matches(meta.get("batch"), acc.get("batch")):
+                if not _batch_matches(want_batches, acc.get("batch")):
                     continue
-                if want_bucket:
-                    if not acc.get("bucket"):
-                        # The test is for one group and the sheet does not place this
-                        # student in any: shown for the mentor to fix, never accused.
-                        unknown_scope.append({
-                            "studentId": sid,
-                            "studentName": acc.get("studentName") or sid,
-                            "batch": acc.get("batch") or "",
-                            "groupText": acc.get("groupText") or "",
-                        })
-                        continue
-                    if acc["bucket"] != want_bucket:
-                        continue  # a different bucket: they were never in this test
+                if want_buckets and not acc.get("bucket"):
+                    # The test is for named groups and the sheet does not place this
+                    # student in any: shown for the mentor to fix, never accused.
+                    unknown_scope.append({
+                        "studentId": sid,
+                        "studentName": acc.get("studentName") or sid,
+                        "batch": acc.get("batch") or "",
+                        "groupText": acc.get("groupText") or "",
+                        "phone": acc.get("phone") or "",
+                    })
+                    continue
+                if want_buckets and acc["bucket"] not in want_buckets:
+                    continue  # a different bucket: they were never in this test
                 if acc.get("accessEnabled") is False:
                     no_access.append(sid)  # app locked for them: they cannot submit, don't count them as absent
                     continue
@@ -388,6 +534,7 @@ async def build_test_groups(db) -> list[dict]:
                 "groupText": accounts[sid].get("groupText") or "",
                 "bucket": accounts[sid].get("bucket") or "",
                 "scopeFrom": accounts[sid].get("scopeFrom") or "",
+                "phone": accounts[sid].get("phone") or "",
             }
             for sid in sorted(audience_sids)
             if sid not in by_sid
@@ -403,6 +550,7 @@ async def build_test_groups(db) -> list[dict]:
                 "groupText": row.get("groupText") or "",
                 "bucket": row.get("bucket") or "",
                 "scopeFrom": row.get("scopeFrom") or "",
+                "phone": row.get("phone") or "",
                 "attempts": len(attempts),
                 "lastAt": best.get("at"),
                 "score": best.get("score"),
@@ -420,17 +568,70 @@ async def build_test_groups(db) -> list[dict]:
         def _outside_this_audience(r: dict) -> bool:
             if not known_audience:
                 return False
-            if not _batch_matches(meta.get("batch"), r.get("batch")):
+            if not _batch_matches(want_batches, r.get("batch")):
                 return True
-            return bool(want_bucket) and bool(r.get("bucket")) and r["bucket"] != want_bucket
+            return bool(want_buckets) and bool(r.get("bucket")) and r["bucket"] not in want_buckets
 
         outside = [r for r in submitted if _outside_this_audience(r)]
         submitted = [r for r in submitted if not _outside_this_audience(r)]
+
+        # Batch x group breakdown — the mentor's second question after "who is missing":
+        # "which batch, which group". Only the cohorts this test actually went to appear, so
+        # a "Group 1 + Both" test shows Group 1 and Both rows and never a phantom Group 2.
+        breakdown: list[dict] = []
+        if known_audience:
+            cohorts: dict[tuple[str, str], dict] = {}
+            order_batches = list(dict.fromkeys(
+                [r.get("batch") or "" for r in submitted] + [r.get("batch") or "" for r in missing]
+            ))
+            bucket_order = list(GROUP_BUCKETS)
+            for batch in order_batches:
+                for bucket in bucket_order:
+                    if want_buckets and bucket not in want_buckets:
+                        continue
+                    key_ = (batch, bucket)
+                    rows = [r for r in submitted if (r.get("batch") or "") == batch and r.get("bucket") == bucket]
+                    owed = [r for r in missing if (r.get("batch") or "") == batch and r.get("bucket") == bucket]
+                    total = len(rows) + len(owed)
+                    if not total:
+                        continue
+                    cohorts[key_] = {
+                        "batch": batch,
+                        "bucket": bucket,
+                        "submittedCount": len(rows),
+                        "pendingCount": len(owed),
+                        "audienceSize": total,
+                        "submitted": rows,
+                        "notSubmitted": owed,
+                    }
+            # Batches without any bucket (the sheet left every row blank) still deserve a row.
+            for batch in order_batches:
+                if any(item["batch"] == batch for item in cohorts.values()):
+                    continue
+                rows = [r for r in submitted if (r.get("batch") or "") == batch and not r.get("bucket")]
+                owed = [r for r in missing if (r.get("batch") or "") == batch and not r.get("bucket")]
+                if not rows and not owed:
+                    continue
+                cohorts[(batch, "")] = {
+                    "batch": batch,
+                    "bucket": "",
+                    "submittedCount": len(rows),
+                    "pendingCount": len(owed),
+                    "audienceSize": len(rows) + len(owed),
+                    "submitted": rows,
+                    "notSubmitted": owed,
+                }
+            breakdown = sorted(cohorts.values(), key=lambda item: (
+                item["batch"].casefold(),
+                bucket_order.index(item["bucket"]) if item["bucket"] in bucket_order else len(bucket_order),
+            ))
+
         # Which of the sheet's group values appear in this test, spelled as the sheet
         # spells them. No union, no expansion: a Both test says "Both", not
         # "Group 1 + Group 2", which is what made it look like other students were in it.
         group_labels = sorted({r.get("groupText") or r.get("bucket") for r in (submitted + missing)
                                if (r.get("groupText") or r.get("bucket"))})
+        batch_labels = sorted({item["batch"] for item in breakdown if item["batch"]})
         out.append({
             "key": key,
             "testId": g["testId"] or "",
@@ -440,9 +641,16 @@ async def build_test_groups(db) -> list[dict]:
             "testDate": meta.get("test_date") or "",
             "batch": meta.get("batch") or "",
             "audienceGroup": meta.get("group") or "",
+            "audienceBatches": audience["batches"],
+            "audienceBuckets": want_buckets,
+            "audienceLabel": audience["groupText"] or ("All Groups" if known_audience else ""),
+            "audienceBatchLabel": "All Batches" if audience["allBatches"] else ", ".join(audience["batches"]),
+            "audienceUnreadable": audience["unreadable"],
             "audienceBucket": want_bucket,
             "audienceGroupUnreadable": group_unreadable,
             "groupLabels": group_labels,
+            "batchLabels": batch_labels,
+            "breakdown": breakdown,
             "published": bool(meta.get("published")),
             # Window state drives the two-bucket view: a test whose window has closed is
             # done and belongs in a collapsed "Finished" section, so the open tests a

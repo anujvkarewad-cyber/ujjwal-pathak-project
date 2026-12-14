@@ -30,9 +30,34 @@ const groupOf = (r) => (r?.groupText || (r?.groups || []).filter(Boolean).join('
 // Batch tells who is in the program, the group cell tells which class they sit in.
 const whoLabel = (r) => [r?.batch, groupOf(r)].filter(Boolean).join(' · ') || '—';
 
+// The contact information form's WhatsApp number, when the account/Students sheet has
+// none. Shown under the name+ID so the mentor can call straight from the roster.
+const phoneOf = (r) => String(r?.phone || '').trim();
+const phoneHref = (raw) => {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (digits.length === 10) return `tel:+91${digits}`;
+  if (digits.length === 11 && digits.startsWith('0')) return `tel:+91${digits.slice(1)}`;
+  if (digits.length === 12 && digits.startsWith('91')) return `tel:+${digits}`;
+  return digits ? `tel:${digits}` : '';
+};
+
 // The audience chip repeats the test's own wording, so it can never disagree with the
 // upload form. Empty means the test was published to the whole batch.
 const scopeLabel = (raw) => String(raw || '').trim() || 'All groups';
+
+// A test can be published to several groups at once (the authoring form has checkboxes):
+// "Group 1" + "Both" is two selections, not the whole batch and not the Both bucket alone.
+// The backend resolves the same arrays, so this only formats what the roster was built from.
+const audienceBuckets = (g) => (Array.isArray(g.audienceBuckets) ? g.audienceBuckets : []);
+const audienceGroupsText = (g) => {
+  const buckets = audienceBuckets(g);
+  if (buckets.length) return buckets.join(' + ');
+  return scopeLabel(g.audienceLabel || g.audienceGroup);
+};
+const audienceBatchesText = (g) => {
+  const batches = Array.isArray(g.audienceBatches) ? g.audienceBatches : [];
+  return batches.length ? batches.join(' + ') : 'All Batches';
+};
 
 function RosterRow({ who, tone, right, hint }) {
   return (
@@ -49,8 +74,136 @@ function RosterRow({ who, tone, right, hint }) {
             <span className="ml-1 font-semibold text-slate-400">{hint || '[no group set]'}</span>
           )}
         </div>
+        {phoneOf(who) ? (
+          <a
+            href={phoneHref(phoneOf(who))}
+            onClick={(e) => e.stopPropagation()}
+            className="text-[11px] font-medium text-slate-500 dark:text-slate-400 hover:text-[#2563EB] hover:underline"
+            data-testid={`phone-${who.studentId}`}
+          >
+            {phoneOf(who)}
+          </a>
+        ) : null}
       </div>
       {right ? <div className="text-xs text-slate-500 whitespace-nowrap text-right shrink-0">{right}</div> : null}
+    </div>
+  );
+}
+
+// Batch x group matrix: the mentor's "which batch, which group" answer, one row per
+// cohort the test actually went to. Rows expand to the two student lists, so a batch
+// mentor can read only his own batch instead of scrolling one flat 300-name roster.
+const BUCKET_ORDER = ['Group 1', 'Group 2', 'Both'];
+
+function CohortMatrix({ g, openCell, onToggleCell }) {
+  const rows = Array.isArray(g.breakdown) ? g.breakdown : [];
+  if (!rows.length) return null;
+  // Batches in the order they were built (alphabetical from the backend), groups in the
+  // sheet's own order so the columns read identically on every card.
+  const batches = [...new Set(rows.map((r) => r.batch))];
+  const buckets = BUCKET_ORDER.filter((b) => rows.some((r) => r.bucket === b));
+  const cellFor = (batch, bucket) => rows.find((r) => r.batch === batch && r.bucket === bucket);
+
+  return (
+    <div className="md:col-span-2" data-testid={`breakdown-${g.key}`}>
+      <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide font-semibold text-slate-500 mb-1">
+        <ClipboardCheck className="w-3.5 h-3.5 text-[#2563EB]" /> Batch × group · {batches.length} batch{batches.length > 1 ? 'es' : ''}
+        {buckets.length ? ` · ${buckets.join(' + ')}` : ''}
+      </div>
+      <div className="overflow-x-auto rounded-lg border border-slate-200 dark:border-slate-800">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="text-left text-[11px] uppercase tracking-wide text-slate-500 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-900/60">
+              <th className="px-3 py-2 font-semibold">Batch</th>
+              {buckets.map((bucket) => <th key={bucket} className="px-3 py-2 font-semibold">{bucket}</th>)}
+              <th className="px-3 py-2 font-semibold text-right">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            {batches.map((batch) => {
+              const batchTotal = rows.filter((r) => r.batch === batch);
+              const submitted = batchTotal.reduce((n, r) => n + (r.submittedCount || 0), 0);
+              const size = batchTotal.reduce((n, r) => n + (r.audienceSize || 0), 0);
+              return (
+                <tr key={batch} className="border-b border-slate-100 dark:border-slate-800/60 last:border-0">
+                  <td className="px-3 py-2 font-semibold text-slate-700 dark:text-slate-200 whitespace-nowrap">{batch || 'No batch set'}</td>
+                  {buckets.map((bucket) => {
+                    const cell = cellFor(batch, bucket);
+                    if (!cell) {
+                      return <td key={bucket} className="px-3 py-2 text-xs text-slate-300 dark:text-slate-600">—</td>;
+                    }
+                    const cellKey = `${g.key}|${batch}|${bucket}`;
+                    const isOpen = openCell === cellKey;
+                    const pending = cell.pendingCount || 0;
+                    return (
+                      <td key={bucket} className="px-2 py-1.5 align-top">
+                        <button
+                          type="button"
+                          onClick={() => onToggleCell(cellKey)}
+                          data-testid={`cohort-${cellKey}`}
+                          className="w-full text-left rounded-md px-1.5 py-1 hover:bg-slate-50 dark:hover:bg-slate-800/60"
+                        >
+                          <span className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                            {cell.submittedCount}/{cell.audienceSize}
+                          </span>
+                          {pending
+                            ? <span className="ml-1.5 text-[11px] font-semibold text-amber-600 dark:text-amber-400">{pending} missing</span>
+                            : <span className="ml-1.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400">all in</span>}
+                          <ChevronDown className={cn('inline w-3 h-3 ml-1 text-slate-400 transition-transform', isOpen ? '' : '-rotate-90')} />
+                        </button>
+                        {isOpen ? (
+                          <div className="mt-1 space-y-0.5">
+                            {(cell.submitted || []).map((s) => (
+                              <div key={s.studentId} className="text-[11px] text-slate-600 dark:text-slate-300">
+                                <div className="truncate">
+                                  <span className="font-semibold">{s.studentName || s.studentId}</span>
+                                  <span className="text-slate-400"> · {s.scorePct != null ? `${s.scorePct}%` : 'marks due'}</span>
+                                </div>
+                                <div className="text-slate-400 truncate">
+                                  {s.studentId}
+                                  {phoneOf(s) ? (
+                                    <>
+                                      {' · '}
+                                      <a href={phoneHref(phoneOf(s))} className="font-medium hover:text-[#2563EB] hover:underline">{phoneOf(s)}</a>
+                                    </>
+                                  ) : null}
+                                </div>
+                              </div>
+                            ))}
+                            {(cell.notSubmitted || []).map((s) => (
+                              <div key={s.studentId} className="text-[11px] text-amber-600 dark:text-amber-400">
+                                <div className="truncate">
+                                  <span className="font-semibold">{s.studentName || s.studentId}</span>
+                                  <span className="text-amber-500/80"> · not submitted</span>
+                                </div>
+                                <div className="text-amber-500/80 truncate">
+                                  {s.studentId}
+                                  {phoneOf(s) ? (
+                                    <>
+                                      {' · '}
+                                      <a href={phoneHref(phoneOf(s))} className="font-medium hover:underline">{phoneOf(s)}</a>
+                                    </>
+                                  ) : null}
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+                      </td>
+                    );
+                  })}
+                  <td className="px-3 py-2 text-right whitespace-nowrap">
+                    <span className="text-xs font-bold text-slate-700 dark:text-slate-200">{submitted}/{size}</span>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      <div className="mt-1 text-[11px] text-slate-400">
+        Click a cell to see exactly who is in it. A dash means the test was never published to that group.
+      </div>
     </div>
   );
 }
@@ -59,7 +212,9 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false }) {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
   const [status, setStatus] = useState('');
+  const [openCell, setOpenCell] = useState(null);
   const pending = g.notSubmitted?.length || 0;
+  const toggleCell = (cellKey) => setOpenCell((current) => (current === cellKey ? null : cellKey));
 
   const onNotify = async () => {
     if (busy || scoped) { if (scoped) setStatus('Use workspace private messages to follow up only selected cohort students.'); return; }
@@ -75,7 +230,7 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false }) {
       setBusy(false);
     }
   };
-  const scope = g.knownAudience ? scopeLabel(g.audienceGroup) : '';
+  const scope = g.knownAudience ? audienceGroupsText(g) : '';
   return (
     <div className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 overflow-hidden">
       <button type="button" onClick={onToggle} data-testid={`test-group-${g.key}`}
@@ -88,17 +243,17 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false }) {
               ? <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-violet-50 text-violet-700 dark:bg-violet-500/10 dark:text-violet-300">Paper</span>
               : <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-blue-50 text-blue-700 dark:bg-blue-500/10 dark:text-blue-300">MCQ</span>}
             {g.batch ? (
-              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">{g.batch}</span>
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">{audienceBatchesText(g)}</span>
             ) : null}
             {scope ? (
-              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">{scope}</span>
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">{audienceGroupsText(g)}</span>
             ) : null}
             {degraded ? (
               <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">sheet not read</span>
             ) : null}
             {g.audienceGroupUnreadable ? (
               <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 dark:bg-amber-500/10 dark:text-amber-300"
-                title={`The test says group "${g.audienceGroup}", which is not one of Group 1 / Group 2 / Both on the Students sheet, so the whole batch is listed.`}>
+                title={`The test says group "${(g.audienceUnreadable || []).join(', ') || g.audienceGroup}", which is not one of Group 1 / Group 2 / Both on the Students sheet, so the whole batch is listed.`}>
                 group not recognised
               </span>
             ) : null}
@@ -127,11 +282,13 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false }) {
         <div className="px-4 pb-4 grid md:grid-cols-2 gap-4">
           <div className="md:col-span-2 text-[11px] text-slate-400 leading-snug">
             Roster = the students the Students sheet puts in
-            {g.batch ? <b> {g.batch}</b> : ' every batch'}
-            {g.audienceGroup ? <b> · {g.audienceGroup}</b> : ' · all groups'}
-            . A <b>Both</b> student is their own group on the sheet, so they appear only in a Both Groups test —
-            never inside a single-group test, and never written as &#8220;Group 1 + Group 2&#8221;.
+            <b> {audienceBatchesText(g)}</b>
+            <b> · {audienceGroupsText(g)}</b>
+            . A <b>Both</b> student is their own group on the sheet, so a test aimed at
+            &#8220;Group 1 + Both&#8221; owes it to both of those buckets — never to Group 2, and never
+            written as &#8220;Group 1 + Group 2&#8221;.
           </div>
+          <CohortMatrix g={g} openCell={openCell} onToggleCell={toggleCell} />
           <div>
             <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide font-semibold text-slate-500 mb-1">
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Submitted · {g.submitted.length}
@@ -195,7 +352,7 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false }) {
                   <FileSearch className="w-3.5 h-3.5" /> Group not set in the sheet · {g.unknownScope.length}
                 </div>
                 <div className="mt-1 text-[11px] text-slate-500 leading-snug">
-                  This test was aimed at <b>{scopeLabel(g.audienceGroup)}</b>, and the Students sheet does not say which
+                  This test was aimed at <b>{audienceGroupsText(g)}</b>, and the Students sheet does not say which
                   group these students sit in, so we cannot tell whether it was for them. They are <b>not</b> listed as missing and the push
                   button will not reach them — set their Group cell in the sheet, then refresh.
                 </div>
@@ -306,7 +463,8 @@ function Submissions({ scopedStudentIds } = {}) {
       if (filter === 'paper-test' && g.kind !== 'paper-test') return false;
       if (onlyPending && !(g.notSubmitted || []).length) return false;
       if (!q) return true;
-      const hay = [g.title, g.subject, g.batch, g.audienceGroup, ...(g.groupLabels || [])]
+      const hay = [g.title, g.subject, g.batch, g.audienceGroup, g.audienceLabel, g.audienceBatchLabel,
+        ...(g.audienceBatches || []), ...(g.audienceBuckets || []), ...(g.groupLabels || [])]
         .concat(g.submitted.map((s) => [s.studentId, s.studentName, s.groupText]))
         .concat(g.notSubmitted.map((s) => [s.studentId, s.studentName, s.groupText]))
         .concat((g.unknownScope || []).map((s) => [s.studentId, s.studentName]))
@@ -588,8 +746,11 @@ const TABS = [
   { key: 'submissions', label: 'Student submissions' },
 ];
 
-export default function Tests({ scopedBatch, scopedGroup, scopedStudentIds } = {}) {
-  const [tab, setTab] = useState('authoring');
+export default function Tests({ scopedBatch, scopedGroup, scopedStudentIds, disableAuthoring = false } = {}) {
+  const [tab, setTab] = useState(disableAuthoring ? 'submissions' : 'authoring');
+  useEffect(() => {
+    if (disableAuthoring && tab === 'authoring') setTab('submissions');
+  }, [disableAuthoring, tab]);
 
   return (
     <div className="space-y-5">
@@ -599,9 +760,10 @@ export default function Tests({ scopedBatch, scopedGroup, scopedStudentIds } = {
             key={t.key}
             type="button"
             onClick={() => setTab(t.key)}
+            disabled={disableAuthoring && t.key === 'authoring'}
             data-testid={`tab-${t.key}`}
             className={cn(
-              'px-3.5 py-2 rounded-lg text-sm font-semibold border transition-colors',
+              'px-3.5 py-2 rounded-lg text-sm font-semibold border transition-colors disabled:cursor-not-allowed disabled:opacity-50',
               tab === t.key
                 ? 'bg-[#2563EB] text-white border-[#2563EB]'
                 : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-[#2563EB]',
@@ -612,7 +774,8 @@ export default function Tests({ scopedBatch, scopedGroup, scopedStudentIds } = {
         ))}
       </div>
 
-      {tab === 'authoring' ? (
+      {disableAuthoring && <p className="text-xs text-slate-500">Student submissions are scoped to the checked batch/group cohorts. Select exactly one batch and one group to create a test.</p>}
+      {tab === 'authoring' && !disableAuthoring ? (
         <TestAuthoring scopedBatch={scopedBatch} scopedGroup={scopedGroup} />
       ) : (
         <div className="space-y-5">
