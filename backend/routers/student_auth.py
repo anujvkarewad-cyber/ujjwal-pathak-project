@@ -1351,6 +1351,62 @@ async def get_password_coverage(refresh: bool = False, claims: dict = Depends(re
     return {**payload, "cached": bool(sheet_coverage.payload() is payload)}
 
 
+@router.get("/contact-phone-health")
+async def contact_phone_health(claims: dict = Depends(require_mentor)):
+    """Mentor-only: is the contact-information form actually reaching the dashboard?
+
+    The Students page falls back to that form when an account has no phone of its own,
+    and the fallback is silent by design - a Google failure shows up as "Phone not
+    recorded" on every row, which looks identical to "the form has no numbers". This
+    turns that silence into an answer: which sheet and tab were read, did it work, how
+    many numbers parsed, and two sample IDs.
+
+    Never returns the numbers themselves, only counts and shape.
+    """
+    info = {
+        "sheetId": CONTACT_RESPONSES_SHEET_ID,
+        "tab": CONTACT_RESPONSES_TAB,
+        "rowLimit": CONTACT_RESPONSES_ROW_LIMIT,
+        "serviceAccountConfigured": bool(
+            (os.environ.get("NOTES_GOOGLE_SA_JSON") or os.environ.get("GOOGLE_SERVICE_ACCOUNT_JSON") or "").strip()
+        ),
+        "readOk": False,
+        "rows": 0,
+        "header": [],
+        "parsedPhones": 0,
+        "sampleIds": [],
+        "error": "",
+    }
+    try:
+        from routers.notes_inbox import _google_token
+
+        token = _google_token()
+        url = f"https://sheets.googleapis.com/v4/spreadsheets/{CONTACT_RESPONSES_SHEET_ID}/values:batchGet"
+        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
+            response = await client.get(
+                url,
+                headers={"Authorization": f"Bearer {token}"},
+                params={
+                    "ranges": f"'{CONTACT_RESPONSES_TAB}'!A1:G{CONTACT_RESPONSES_ROW_LIMIT}",
+                    "valueRenderOption": "FORMATTED_VALUE",
+                },
+            )
+        if response.status_code >= 400:
+            info["error"] = f"HTTP {response.status_code}: {response.text[:200]}"
+            return info
+        ranges = response.json().get("valueRanges") or []
+        rows = (ranges[0].get("values") or []) if ranges else []
+        info["readOk"] = True
+        info["rows"] = len(rows)
+        info["header"] = [str(cell) for cell in (rows[0] if rows else [])]
+        phones = _contact_phones_from_rows(rows)
+        info["parsedPhones"] = len(phones)
+        info["sampleIds"] = sorted(phones)[:5]
+    except Exception as exc:  # noqa: BLE001 - this endpoint exists to report the failure
+        info["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
+    return info
+
+
 @router.get("/account-reset-status")
 async def account_reset_status(request: Request):
     """Mentor-only: has the four-account emergency reset already run?"""

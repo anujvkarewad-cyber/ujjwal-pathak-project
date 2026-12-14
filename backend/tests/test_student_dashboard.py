@@ -165,3 +165,55 @@ def test_dashboard_import_and_reads(client, mentor_headers):
     assert denied.status_code == 403
     anns = client.post("/api/student-dashboard/get", headers=actor, json={"action":"getAnnouncements"})
     assert anns.status_code == 200
+
+
+def test_contact_phone_health_reports_what_the_form_actually_gave_us(client, mentor_headers, monkeypatch):
+    """The Students page shows "Phone not recorded" for two very different problems:
+    the form has no number, or the read failed. This endpoint has to tell them apart -
+    otherwise a silent Google failure looks like a data problem forever."""
+    from routers import student_auth
+
+    def fake_google_token():
+        return "fake-token"
+
+    class FakeResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"valueRanges": [{"values": [
+                ["Timestamp", "Email address", "Student ID", "Full Name ",
+                 "Email", "Address", "Whatsapp number", "CA Level "],
+                ["23/07/2026 14:57:39", "", "UMP0001", "andy", "a@x.com", "kandhar", "7709379809", "CA Intermediate"],
+                ["02/08/2026 11:16:02", "", "UMP0002", "Shivani", "b@x.com", "dehlon", "7717323539", "CA Intermediate"],
+            ]}]}
+
+    class FakeClient:
+        def __init__(self, *a, **kw):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        @staticmethod
+        async def get(*a, **kw):
+            return FakeResponse()
+
+    monkeypatch.setattr(student_auth, "_google_token", fake_google_token, raising=False)
+    import routers.notes_inbox as notes_inbox
+    monkeypatch.setattr(notes_inbox, "_google_token", fake_google_token)
+    monkeypatch.setattr(student_auth.httpx, "AsyncClient", FakeClient)
+
+    response = client.get("/api/student-auth/contact-phone-health", headers=mentor_headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["readOk"] is True
+    assert body["rows"] == 3
+    assert body["parsedPhones"] == 2
+    assert body["sampleIds"] == ["UMP0001", "UMP0002"]
+    assert body["error"] == ""
+    # the endpoint reports shape, never the numbers themselves
+    assert "7709379809" not in response.text
