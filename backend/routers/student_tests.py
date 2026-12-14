@@ -492,11 +492,15 @@ async def submit(body: SubmitRequest):
     now_ms = _now_ms()
     account = await _account(db, sid)
     attempt_id = f"mentor-test:{body.testId}:{sid}"
-
-    # /submit has no deadline of its own (the paper is the gate), so an attempt can
-    # legitimately land after the window. When it is covered by granted makeup days,
-    # record that: the mentor's analysis must tell "late with credit" from "on time".
+    # Enforce the student's effective deadline server-side; the browser's test
+    # window display is not an authorization boundary. Makeup time is included in
+    # student_view above, and only a submission within that shifted window passes.
     makeup_minutes = await access_lib.makeup_minutes(db, sid, test, account)
+    student_view = access_lib.shifted_view(test, makeup_minutes)
+    state = window_state(student_view, now_ms)
+    if state != "open":
+        detail = "Is test ki window abhi shuru nahi hui" if state == "upcoming" else "Is test ki window band ho gayi; ab submission nahi ho sakta"
+        raise HTTPException(status_code=409, detail=detail)
     makeup_attempt = bool(makeup_minutes) and window_state(test, now_ms) == "closed"
 
     if kind == "paper-test":
@@ -647,6 +651,13 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
     test = await db[MENTOR_TESTS].find_one({"testId": body.testId, "published": True})
     if not test:
         raise HTTPException(status_code=404, detail="Test nahi mila ya abhi publish nahi hua")
+
+    account = await _account(db, sid)
+    makeup_minutes = await access_lib.makeup_minutes(db, sid, test, account)
+    state = window_state(access_lib.shifted_view(test, makeup_minutes), _now_ms())
+    if state != "open":
+        detail = "Is test ki window abhi shuru nahi hui" if state == "upcoming" else "Is test ki window band ho gayi; ab answer sheet upload nahi ho sakti"
+        raise HTTPException(status_code=409, detail=detail)
 
     if body.stagedId:
         from routers.chunked_uploads import release_staged, resolve_staged
