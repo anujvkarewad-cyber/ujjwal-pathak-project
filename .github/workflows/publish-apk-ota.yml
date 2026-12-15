@@ -51,6 +51,7 @@ jobs:
           echo "Applied student-live-quiz.patch"
           git apply "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/gst-test-paper-errors.patch"
           echo "Applied gst-test-paper-errors.patch"
+          node "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/apply-student-test-materials.mjs" app.js
 
       - uses: actions/setup-node@v4
         with:
@@ -72,6 +73,7 @@ jobs:
             exit 1
           fi
           test -s src/services/liveQuiz.ts
+          node --test "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-test-materials.test.mjs"
           npm ci --ignore-scripts --no-audit --no-fund
           npm test
           node --test ../test/mentor-test-paper-errors.test.mjs
