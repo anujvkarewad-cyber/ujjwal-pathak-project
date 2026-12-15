@@ -52,6 +52,11 @@ await transform("app.js", [
     xhr.setRequestHeader('X-Session-Password', actor?.password || '');
     xhr.setRequestHeader('X-Test-Id', String(testId || ''));`,
   ],
+  [
+    "web shows server upload rejection",
+    "showFailure('Upload could not be confirmed. Keep the original file and try again.'); return;",
+    "showFailure(data?.error || 'Upload could not be confirmed. Keep the original file and try again.'); return;",
+  ],
 ]);
 
 const answerLibPath = path("lib/answer-upload.js");
@@ -174,7 +179,7 @@ for (const [label, from, to] of [
   [
     "mobile metadata exposes readOnly",
     `  previousEvaluationUnavailable?: boolean;\n  title?: string;`,
-    `  previousEvaluationUnavailable?: boolean;\n  readOnly: boolean;\n  title?: string;`,
+    `  previousEvaluationUnavailable?: boolean;\n  readOnly?: boolean;\n  title?: string;`,
   ],
   [
     "mobile metadata maps readOnly",

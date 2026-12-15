@@ -18,6 +18,7 @@ const fixtureFiles = {
 function startAnswerUpload({ file, btn, progDiv, errDiv, uploadCurrent, onDone }) {
     xhr.setRequestHeader('X-Student-Id', actor?.studentId || '');
     xhr.setRequestHeader('X-Session-Password', actor?.password || '');
+    if (!ok) { showFailure('Upload could not be confirmed. Keep the original file and try again.'); return; }
 }
 `,
   "lib/answer-upload.js": `export async function handleAnswerUpload({ method, headers, readBody, mentorApiUrl, env }) {
@@ -105,6 +106,7 @@ test("web and APK answer uploads use the deadline-protected test upload endpoint
       "utf8",
     );
     assert.match(app, /X-Test-Id/);
+    assert.match(app, /data\?\.error \|\| 'Upload could not be confirmed/);
     assert.match(app, /Window closed — upload disabled/);
     assert.match(relay, /api\/student-tests\/upload/);
     assert.match(relay, /x-test-id/);
