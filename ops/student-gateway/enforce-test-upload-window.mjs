@@ -151,6 +151,19 @@ await edit("mobile/src/services/mentorTests.ts", [
   ],
 ]);
 
+await edit('mobile/test/answer-chunked-upload.test.cjs', [
+  [
+    'mobile regression mock accepts protected upload endpoint',
+    `    if(u.includes('script.google.com')){\n      return{ok:true,json:async()=>({result:'https://synthetic.invalid/direct'})};\n    }`,
+    `    if(u.endsWith('/api/student-tests/upload')){\n      return{ok:true,json:async()=>({ok:true,url:'https://synthetic.invalid/direct'})};\n    }`,
+  ],
+  [
+    'mobile regression asserts protected legacy upload',
+    `test('legacy base64 single-shot contract is unchanged for callers without a URI',async()=>{\n  const h=harness();\n  const url=await h.raw().uploadAnswerSheet({base64:'c3ludGhldGlj',mimeType:'application/pdf',filename:'synthetic.pdf'});\n  assert.equal(url,'https://synthetic.invalid/direct');\n  assert.equal(h.fetches.filter(f=>f.u.includes('script.google.com')).length,1);\n  assert.equal(h.fetches.some(f=>f.u.includes('/api/upload/')),false);\n  const payload=JSON.parse(h.fetches.find(f=>f.u.includes('script.google.com')).init.body).payload;\n  assert.equal(payload.base64,'c3ludGhldGlj');\n  assert.equal(payload.filename,'synthetic.pdf');\n});`,
+    `test('single-shot answer upload also uses the deadline-protected endpoint',async()=>{\n  const h=harness();\n  const url=await h.raw().uploadAnswerSheet({testId:'test-closed',base64:'c3ludGhldGlj',mimeType:'application/pdf',filename:'synthetic.pdf'});\n  assert.equal(url,'https://synthetic.invalid/direct');\n  assert.equal(h.fetches.some(f=>f.u.includes('script.google.com')),false);\n  const request=h.fetches.find(f=>f.u.endsWith('/api/student-tests/upload'));\n  assert.ok(request);\n  const payload=JSON.parse(request.init.body);\n  assert.equal(payload.testId,'test-closed');\n  assert.equal(payload.base64,'c3ludGhldGlj');\n  assert.equal(payload.filename,'synthetic.pdf');\n});`,
+  ],
+]);
+
 await edit("mobile/src/screens/MentorTestScreen.tsx", [
   [
     "mobile prevents closed-window pick",
