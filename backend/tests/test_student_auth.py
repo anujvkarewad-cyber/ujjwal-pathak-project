@@ -5,8 +5,24 @@ from routers.student_auth import (
     StudentImportItem,
     _attempt_access_allowed,
     _attempt_ym,
+    _contact_phones_from_rows,
     upsert_student_account,
 )
+
+
+def test_contact_response_phone_uses_latest_valid_submission_by_student_id():
+    rows = [
+        ["Timestamp", "Student ID", "Full Name", "Whatsapp number"],
+        ["01/11/2026 10:00:00", "UMP1201", "Same Name", "9000012001"],
+        ["02/11/2026 10:00:00", "UMP1201", "Same Name", "9000012999"],
+        ["02/11/2026 10:00:00", "UMP1202", "Another Name", "9000012002"],
+        ["02/11/2026 10:00:00", "UMP1202", "Another Name", "9000012003"],
+        ["02/11/2026 10:00:00", "UMP1203", "Bad Number", "83185447706"],
+    ]
+    assert _contact_phones_from_rows(rows) == {
+        "UMP1201": "9000012999",
+        # Conflicting same-time values and malformed length are deliberately omitted.
+    }
 
 
 def test_attempt_access_accepts_google_sheet_date_strings():

@@ -183,6 +183,37 @@ def test_retrieve_unknown_file(client, mentor_headers):
     assert res.status_code == 404
 
 
+def test_upload_and_submission_reject_closed_test(client, mentor_headers):
+    """A closed test remains readable elsewhere, but students cannot upload or submit."""
+    from db import MENTOR_TESTS, get_db
+    import asyncio
+
+    _seed_paper_test("PAPER-CLOSED")
+    _seed_student(client, mentor_headers, "UMP0008", "pass-123")
+
+    async def _close_window():
+        await get_db()[MENTOR_TESTS].update_one(
+            {"testId": "PAPER-CLOSED"},
+            {"$set": {"window_start": "2020-01-01T00:00", "window_end": "2020-01-02T00:00"}},
+        )
+    asyncio.run(_close_window())
+
+    upload = client.post("/api/student-tests/upload", json={
+        "studentId": "UMP0008", "password": "pass-123", "testId": "PAPER-CLOSED",
+        "base64": base64.b64encode(b"answers").decode(), "mimeType": "application/pdf", "filename": "answers.pdf",
+    })
+    assert upload.status_code == 409
+    assert "band" in upload.json()["detail"]
+
+    submit = client.post("/api/student-tests/submit", json={
+        "studentId": "UMP0008", "password": "pass-123", "testId": "PAPER-CLOSED",
+        "selfMarks": 50, "remarks": "checked", "answerUrl": "https://example.invalid/answer.pdf",
+        "answers": {}, "durationSeconds": 60,
+    })
+    assert submit.status_code == 409
+    assert "band" in submit.json()["detail"]
+
+
 def test_upload_rejects_oversized_file(client, mentor_headers, monkeypatch):
     import routers.student_tests as student_tests_mod
 
