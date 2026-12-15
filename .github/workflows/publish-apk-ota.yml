@@ -49,6 +49,7 @@ jobs:
           fi
           git apply "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-live-quiz.patch"
           echo "Applied student-live-quiz.patch"
+          node "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/apply-student-test-materials.mjs" app.js
 
       - uses: actions/setup-node@v4
         with:
@@ -73,6 +74,7 @@ jobs:
             mkdir -p src/services
             printf '%s\n' "export type StudentLiveQuizSummary = { id: string; title?: string; status?: string };" "export type StudentLiveQuizListState = { enabled: boolean; quizzes: StudentLiveQuizSummary[] };" "export const fetchLiveQuizState = async () => ({ enabled: false });" "export const fetchStudentLiveQuizzes = async (): Promise<StudentLiveQuizListState> => ({ enabled: false, quizzes: [] });" "export default { fetchLiveQuizState, fetchStudentLiveQuizzes };" > src/services/liveQuiz.ts
           fi
+          node --test "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-test-materials.test.mjs"
           npm ci --ignore-scripts --no-audit --no-fund
           npm test
           npm run typecheck || true
