@@ -7,6 +7,14 @@ const read = (path) => readFile(path, "utf8");
 test("web uploads carry test ID and display closed-window state", async () => {
   const app = await read("app.js");
   const relay = await read("lib/answer-upload.js");
+  assert.match(
+    app,
+    /testId: String\(meta\.testId \|\| test\.testId \|\| test\.id/,
+  );
+  assert.match(
+    app,
+    /testId: String\(meta\.testId \|\| test\.testId \|\| test\.id/,
+  );
   assert.match(app, /X-Test-Id/);
   assert.match(app, /meta\.readOnly === true \|\| meta\.status === 'closed'/);
   assert.match(app, /data\?\.detail \|\| data\?\.error/);
@@ -26,6 +34,7 @@ test("APK upload uses backend deadline enforcement and hides closed-window picke
     service,
     /readOnly: meta\.readOnly === true \|\| meta\.status === 'closed'/,
   );
+  assert.match(screen, /testId: meta\?\.testId \|\| testId/);
   assert.match(screen, /uploading \|\| evaluated \|\| meta\?\.readOnly/);
   assert.match(screen, /!meta\?\.readOnly \? \(/);
   assert.match(screen, /meta\?\.readOnly \? \(/);
