@@ -52,6 +52,7 @@ jobs:
           git apply "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/gst-test-paper-errors.patch"
           echo "Applied gst-test-paper-errors.patch"
           node "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/apply-student-test-materials.mjs" app.js
+          node "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/enforce-test-upload-window.mjs" .
 
       - uses: actions/setup-node@v4
         with:
@@ -77,6 +78,7 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           npm test
           node --test ../test/mentor-test-paper-errors.test.mjs
+          node --test "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/enforce-test-upload-window.test.mjs"
           npm run typecheck
           node tools/ota-preflight.cjs --publish
           npx --yes eas-cli@25.2.0 update --channel production --platform android --non-interactive --message "${{ inputs.message || 'Upload progress bars with uploaded MB, total MB and percentage' }}"

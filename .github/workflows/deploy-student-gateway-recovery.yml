@@ -45,6 +45,7 @@ jobs:
             fi
           done
           node ../mentor-repo/ops/student-gateway/apply-student-test-materials.mjs app.js
+          node ../mentor-repo/ops/student-gateway/enforce-test-upload-window.mjs .
 
       - uses: actions/setup-node@v4
         with:
@@ -65,6 +66,7 @@ jobs:
           test -s mobile/src/services/liveQuiz.ts
           node --test test/live-quiz-rollout.test.mjs test/live-quiz-teaser.test.mjs test/live-quiz-android-banner.test.mjs test/upload-progress-ui.test.mjs test/chunked-upload.test.mjs test/answer-upload-boundary.test.mjs test/solved-sheets-separate.test.mjs test/student-auth-boundary.test.mjs test/private-proof-client.test.mjs test/mentor-test-paper-errors.test.mjs
           node --test "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-test-materials.test.mjs"
+          node --test "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/enforce-test-upload-window.test.mjs"
           node scripts/test-web.js
 
       - name: Auth to Google Cloud (workload identity)
