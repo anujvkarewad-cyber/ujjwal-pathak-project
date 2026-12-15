@@ -12,6 +12,10 @@ export function currentBatchNames(students = []) {
     .sort((a, b) => a.localeCompare(b, 'en', { sensitivity: 'base' }));
 }
 export function workspaceStudents(students = [], batch, groupKey) {
-  if (!batch || !WORKSPACE_GROUPS.some(g => g.key === groupKey)) return [];
-  return students.filter(s => String(s.batch || '').trim() === batch && normalizeStudentGroup(s.group) === groupKey);
+  const batches = (Array.isArray(batch) ? batch : [batch]).filter(Boolean);
+  const groups = (Array.isArray(groupKey) ? groupKey : [groupKey]).filter(key => WORKSPACE_GROUPS.some(g => g.key === key));
+  if (!batches.length || !groups.length) return [];
+  const batchSet = new Set(batches);
+  const groupSet = new Set(groups);
+  return students.filter(s => batchSet.has(String(s.batch || '').trim()) && groupSet.has(normalizeStudentGroup(s.group)));
 }

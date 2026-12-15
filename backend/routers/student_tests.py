@@ -231,24 +231,38 @@ def direct_download_url(url) -> str:
 
 
 def matches_target(test: dict, account: dict) -> bool:
-    """Batch/group targeting — blank on the test means 'everyone'."""
-    if test.get("exclusiveGroup"):
-        from routers.mentor_workspace import group_key
-        if not test.get("batch") or test.get("batch") != account.get("batch"):
-            return False
-        wanted = group_key(test.get("group"))
-        return wanted != "unknown" and wanted == group_key(account.get("group"))
-    want_batch = (test.get("batch") or "").strip().lower()
-    want_group = (test.get("group") or "").strip().lower()
+    """A blank/all target means everyone; explicit groups match exactly."""
+    from routers.mentor_workspace import group_key
+
+    batches = test.get("batches")
+    groups = test.get("groups")
+    if test.get("exclusiveGroup") and not isinstance(groups, list):
+        legacy_batch = str(test.get("batch") or "").strip().lower()
+        legacy_group = group_key(test.get("group"))
+        return (
+            legacy_batch == str(account.get("batch") or "").strip().lower()
+            and legacy_group != "unknown"
+            and legacy_group == group_key(account.get("group"))
+        )
+    if not isinstance(batches, list):
+        batches = [test.get("batch")] if test.get("batch") else []
+    if not isinstance(groups, list):
+        groups = [test.get("group")] if test.get("group") else []
+
+    want_batches = {str(value).strip().lower() for value in batches if value}
+    all_group_tokens = {"all", "all groups"}
+    raw_groups = {str(value).strip().lower() for value in groups if value}
+    want_groups = {
+        group_key(value)
+        for value in groups
+        if value and str(value).strip().lower() not in all_group_tokens
+    }
+    all_batches = not want_batches or bool(want_batches & {"all", "all batches", "both"})
+    all_groups = not raw_groups or bool(raw_groups & all_group_tokens)
+
     have_batch = str(account.get("batch") or "").strip().lower()
-    have_group = str(account.get("group") or "").strip().lower()
-    if want_batch and want_batch not in ("all batches", "all", "both"):
-        if want_batch != have_batch:
-            return False
-    if want_group and want_group not in ("both", "both groups", "all"):
-        if want_group != have_group:
-            return False
-    return True
+    have_group = group_key(account.get("group"))
+    return (all_batches or have_batch in want_batches) and (all_groups or have_group in want_groups)
 
 
 # --------------------------------------------------------------------------- #
@@ -266,6 +280,21 @@ async def _account(db, student_id: str) -> dict:
     doc = await db[STUDENT_ACCOUNTS].find_one({"studentId": student_id}) or {}
     if not doc:
         doc = await db["dashboard_students"].find_one({"studentId": student_id}) or {}
+    # The Students sheet is the authority for batch + group (Mongo's group cell is blank on
+    # many imported accounts). The mentor roster already reads it; a student asking for their
+    # own test list must be judged by the same values, or a Group 1 student with a blank Mongo
+    # cell would be told a Group 1 test is "not for your batch/group".
+    if doc and not str(doc.get("group") or "").strip():
+        try:
+            from routers.test_history import _sheet_scopes
+
+            scope = (await _sheet_scopes()).get(str(doc.get("studentId") or "").strip().upper()) or {}
+            if scope.get("groupText"):
+                doc = {**doc, "group": scope["groupText"]}
+            if scope.get("batch") and not str(doc.get("batch") or "").strip():
+                doc = {**doc, "batch": scope["batch"]}
+        except Exception:  # noqa: BLE001 - the sheet is an enhancement, never a hard dep
+            pass
     return doc
 
 
@@ -329,7 +358,9 @@ async def list_tests(body: StudentLogin):
             "kind": test.get("kind") or "mcq-test",
             "subject": test.get("subject") or "",
             "group": test.get("group") or "",
+            "groups": test.get("groups") or [test.get("group") or "All Groups"],
             "batch": test.get("batch") or "",
+            "batches": test.get("batches") or [test.get("batch") or "All Batches"],
             "test_date": test.get("test_date") or "",
             "window_start": view.get("window_start") or "",
             "window_end": view.get("window_end") or "",
@@ -347,6 +378,11 @@ async def list_tests(body: StudentLogin):
             "lastScore": previous.get("score") if previous else None,
             "lastTotal": previous.get("total") if previous else None,
             "lastAt": previous.get("at") if previous else None,
+            # A closed test stays in the list so the student can still open its paper.
+            # Give the client the direct link up front, so a closed card can offer
+            # "Question paper" without a second round trip that used to 409.
+            "paperUrl": direct_download_url(test.get("paper_url") or ""),
+            "answerSheetUrl": direct_download_url(test.get("answer_sheet_url") or ""),
         })
     return {"ok": True, "studentId": sid, "tests": items, "batch": account.get("batch") or ""}
 
@@ -366,12 +402,21 @@ async def paper(body: PaperRequest):
     if not matches_target(test, account):
         raise HTTPException(status_code=403, detail="Ye test aapke batch/group ke liye nahi hai")
 
+    is_paper_test = (test.get("kind") or "mcq-test") == "paper-test"
     view = access_lib.shifted_view(test, await access_lib.makeup_minutes(db, sid, test, account))
     state = window_state(view, _now_ms())
-    if state == "closed":
-        raise HTTPException(status_code=409, detail="Is test ki window band ho gayi")
+    # A closed window stops SUBMISSIONS, not the paper itself. The student is still owed
+    # the question paper to read/practise after the deadline (owner, 14-Dec-2026) - the
+    # closed test stays in the list on purpose, and hiding its paper left that entry
+    # opening a 409 wall. `readOnly` tells the client this is a closed-window read so it
+    # can render the paper without an attempt form; /submit still refuses.
 
-    if (test.get("kind") or "mcq-test") == "paper-test":
+    if is_paper_test:
+        if not str(test.get("paper_url") or "").strip():
+            raise HTTPException(
+                status_code=409,
+                detail="No question paper is attached to this test yet. Ask your mentor to upload the paper.",
+            )
         # Paper test: app me solve karne ke liye questions nahi hote — student
         # khud paper karta hai, phir answer sheet + marking scheme se check karke
         # apne marks bharta hai.
@@ -394,6 +439,9 @@ async def paper(body: PaperRequest):
             "markingScheme": test.get("marking_scheme") or "",
             "markingSchemeUrl": direct_download_url(test.get("marking_scheme_url") or ""),
             "status": state,
+            # True = the window is over. The paper is shown to read/practise; the
+            # attempt form (self marks / answer upload) must stay hidden.
+            "readOnly": state == "closed",
         }
         return {
             "ok": True,
@@ -423,6 +471,7 @@ async def paper(body: PaperRequest):
             "maxMarks": test.get("total_marks") or len(chosen),
             "instructions": test.get("instructions") or "",
             "status": state,
+            "readOnly": state == "closed",
         },
         "questions": [public_question(row, round(marks_each, 2)) for row in chosen],
     }
@@ -443,10 +492,15 @@ async def submit(body: SubmitRequest):
     now_ms = _now_ms()
     account = await _account(db, sid)
     attempt_id = f"mentor-test:{body.testId}:{sid}"
-    # /submit has no deadline of its own (the paper is the gate), so an attempt can
-    # legitimately land after the window. When it is covered by granted makeup days,
-    # record that: the mentor's analysis must tell "late with credit" from "on time".
+    # Enforce the student's effective deadline server-side; the browser's test
+    # window display is not an authorization boundary. Makeup time is included in
+    # student_view above, and only a submission within that shifted window passes.
     makeup_minutes = await access_lib.makeup_minutes(db, sid, test, account)
+    student_view = access_lib.shifted_view(test, makeup_minutes)
+    state = window_state(student_view, now_ms)
+    if state != "open":
+        detail = "Is test ki window abhi shuru nahi hui" if state == "upcoming" else "Is test ki window band ho gayi; ab submission nahi ho sakta"
+        raise HTTPException(status_code=409, detail=detail)
     makeup_attempt = bool(makeup_minutes) and window_state(test, now_ms) == "closed"
 
     if kind == "paper-test":
@@ -597,6 +651,13 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
     test = await db[MENTOR_TESTS].find_one({"testId": body.testId, "published": True})
     if not test:
         raise HTTPException(status_code=404, detail="Test nahi mila ya abhi publish nahi hua")
+
+    account = await _account(db, sid)
+    makeup_minutes = await access_lib.makeup_minutes(db, sid, test, account)
+    state = window_state(access_lib.shifted_view(test, makeup_minutes), _now_ms())
+    if state != "open":
+        detail = "Is test ki window abhi shuru nahi hui" if state == "upcoming" else "Is test ki window band ho gayi; ab answer sheet upload nahi ho sakti"
+        raise HTTPException(status_code=409, detail=detail)
 
     if body.stagedId:
         from routers.chunked_uploads import release_staged, resolve_staged

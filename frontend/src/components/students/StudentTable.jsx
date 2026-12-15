@@ -44,7 +44,7 @@ export default function StudentTable({ scopedBatch, scopedGroup, providedStudent
   const filtered = useMemo(() => {
     const src = all || [];
     return src.filter(s => {
-      if (q && !`${s.name} ${s.id} ${s.email}`.toLowerCase().includes(q.toLowerCase())) return false;
+      if (q && !`${s.name} ${s.id} ${s.email} ${s.phone || ''}`.toLowerCase().includes(q.toLowerCase())) return false;
       if (batch !== 'All Batches' && s.batch !== batch) return false;
       if (attempt !== 'All Attempts' && s.attempt !== attempt) return false;
       if (!matchesStudentGroup(s.group, group)) return false;
@@ -69,7 +69,7 @@ export default function StudentTable({ scopedBatch, scopedGroup, providedStudent
               data-testid="student-search"
               value={q}
               onChange={(e) => { setQ(e.target.value); setPage(1); }}
-              placeholder="Search by name, id, email..."
+              placeholder="Search by name, id, email, phone..."
               className="bg-transparent outline-none text-sm w-full text-slate-700 dark:text-slate-200 placeholder:text-slate-400"
             />
           </div>
@@ -114,6 +114,9 @@ export default function StudentTable({ scopedBatch, scopedGroup, providedStudent
                     <div>
                       <div className="font-semibold text-slate-900 dark:text-white">{s.name}</div>
                       <div className="text-xs text-slate-500 dark:text-slate-400">{s.id}{s.level ? ` · ${s.level}` : ''}</div>
+                      <div className="text-xs text-slate-500 dark:text-slate-400" data-testid={`phone-${s.id}`}>
+                        {s.phone ? `Phone: ${s.phone}` : 'Phone not recorded'}
+                      </div>
                     </div>
                   </div>
                 </td>

@@ -22,3 +22,7 @@ test('unknown group never gets assigned or shown in an arbitrary workspace', () 
 test('selection never mixes batches', () => {
   expect(workspaceStudents(roster, 'Existing B', 'group1').map(s => s.id)).toEqual(['e']);
 });
+test('multi-select combines only selected batches and exclusive groups', () => {
+  expect(workspaceStudents(roster, ['Existing A', 'Existing B'], ['group1', 'both']).map(s => s.id)).toEqual(['a', 'c', 'e']);
+  expect(workspaceStudents(roster, ['Existing A'], ['group2', 'both']).map(s => s.id)).toEqual(['b', 'c']);
+});
