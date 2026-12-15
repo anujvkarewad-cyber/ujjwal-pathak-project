@@ -186,10 +186,10 @@ function uploadStudyProof_(payload) {
 
   const encoded = String(payload.base64 || '').replace(/\s/g, '');
   // Apps Script receives base64 JSON (about 4/3 the original size). Keep the
-  // owner-side path deliberately bounded; larger files need a Drive API path.
-  const maxBytes = 10 * 1024 * 1024;
+  // owner-side fallback aligned with the gateway's 30 MB single-request ceiling.
+  const maxBytes = 30 * 1024 * 1024;
   if (!encoded || encoded.length > Math.ceil(maxBytes / 3) * 4 + 8) {
-    return { success: false, message: 'Proof must be between 1 byte and 10 MB for owner-script upload.' };
+    return { success: false, message: 'Proof must be between 1 byte and 30 MB for owner-script upload.' };
   }
 
   const folderId = String(properties.getProperty('DRIVE_PROOF_FOLDER_ID') || '').trim();
@@ -207,7 +207,7 @@ function uploadStudyProof_(payload) {
 
     const bytes = Utilities.base64Decode(encoded);
     if (!bytes.length || bytes.length > maxBytes) {
-      return { success: false, message: 'Proof must be between 1 byte and 10 MB for owner-script upload.' };
+      return { success: false, message: 'Proof must be between 1 byte and 30 MB for owner-script upload.' };
     }
     const suppliedName = String(payload.fileName || 'proof').split(/[\\/]/).pop();
     const safeLeaf = suppliedName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'proof';

@@ -77,6 +77,8 @@ class TestCreate(BaseModel):
     chapters: list[str] = Field(min_length=1, max_length=40)
     batch: Optional[str] = Field(default=None, max_length=TARGET_MAX)
     group: Optional[str] = Field(default=None, max_length=TARGET_MAX)
+    batches: Optional[list[str]] = Field(default=None, max_length=50)
+    groups: Optional[list[str]] = Field(default=None, max_length=3)
     exclusiveGroup: bool = False
     test_date: Optional[str] = Field(default=None, max_length=10)      # YYYY-MM-DD
     window_start: Optional[str] = Field(default=None, max_length=32)   # ISO
@@ -102,6 +104,8 @@ class TestPatch(BaseModel):
     chapters: Optional[list[str]] = Field(default=None, min_length=1, max_length=40)
     batch: Optional[str] = Field(default=None, max_length=TARGET_MAX)
     group: Optional[str] = Field(default=None, max_length=TARGET_MAX)
+    batches: Optional[list[str]] = Field(default=None, max_length=50)
+    groups: Optional[list[str]] = Field(default=None, max_length=3)
     exclusiveGroup: Optional[bool] = None
     test_date: Optional[str] = Field(default=None, max_length=10)
     window_start: Optional[str] = Field(default=None, max_length=32)
@@ -198,6 +202,57 @@ def validate_paper_fields(payload: dict) -> Optional[str]:
     return None
 
 
+def audience_values(payload: dict, plural: str, singular: str, all_value: str) -> list[str]:
+    values = payload.get(plural)
+    if values is None:
+        values = [payload.get(singular)] if payload.get(singular) else []
+    cleaned = []
+    for value in values:
+        text = clean_text(str(value), TARGET_MAX)
+        if plural == "groups":
+            normalized_group = text.strip().lower()
+            if normalized_group in {"both", "both groups"}:
+                text = "Both"
+            elif normalized_group in {"all", "all groups"}:
+                text = all_value
+        if text and text not in cleaned:
+            cleaned.append(text)
+    if plural == "groups" and all_value in cleaned:
+        return [all_value]
+    return cleaned or [all_value]
+
+
+def normalize_exclusive_audience(payload: dict) -> dict:
+    """Drop the legacy exclusive flag when modern audience arrays widen scope.
+
+    Older tests created from a single-cohort workspace may carry
+    ``exclusiveGroup=True``. When the editor changes those audiences to multiple
+    batches/groups (or an all/both sentinel), the explicit arrays are the source
+    of truth and the stale exclusivity flag must not block the save.
+    """
+    normalized = dict(payload)
+    if not normalized.get("exclusiveGroup"):
+        return normalized
+    if not isinstance(normalized.get("batches"), list) and not isinstance(normalized.get("groups"), list):
+        return normalized
+
+    from routers.mentor_workspace import group_key
+
+    batches = audience_values(normalized, "batches", "batch", "All Batches")
+    groups = audience_values(normalized, "groups", "group", "All Groups")
+    all_batches = {"all", "all batches", "allbatches"}
+    all_groups = {"all", "all groups"}
+    if (
+        len(batches) != 1
+        or batches[0].strip().lower() in all_batches
+        or len(groups) != 1
+        or groups[0].strip().lower() in all_groups
+        or group_key(groups[0]) == "unknown"
+    ):
+        normalized["exclusiveGroup"] = False
+    return normalized
+
+
 def validate_exclusive_audience(payload: dict) -> str | None:
     if not payload.get("exclusiveGroup"):
         return None
@@ -220,6 +275,8 @@ def validate_window(payload: dict) -> Optional[str]:
 def build_document(payload: dict, *, test_id: str, now_ms: int, created_by: str = "mentor") -> dict:
     """Normalised mentor_tests document. Pure — safe to unit test."""
     chapters = clean_chapters(payload.get("chapters"))
+    batches = audience_values(payload, "batches", "batch", "All Batches")
+    groups = audience_values(payload, "groups", "group", "All Groups")
     title = clean_text(payload.get("title"), TITLE_MAX) or generated_test_title({**payload, "chapters": chapters})
     doc = {
         "testId": test_id,
@@ -227,8 +284,10 @@ def build_document(payload: dict, *, test_id: str, now_ms: int, created_by: str 
         "kind": payload.get("kind") or "mcq-test",
         "subject": clean_text(payload.get("subject"), SUBJECT_MAX),
         "chapters": chapters,
-        "batch": clean_text(payload.get("batch"), TARGET_MAX),
-        "group": clean_text(payload.get("group"), TARGET_MAX),
+        "batches": batches,
+        "groups": groups,
+        "batch": batches[0] if len(batches) == 1 else "All Batches",
+        "group": groups[0] if len(groups) == 1 else "All Groups",
         "exclusiveGroup": bool(payload.get("exclusiveGroup")),
         "test_date": clean_text(payload.get("test_date"), 10),
         "window_start": clean_text(payload.get("window_start"), 32),
@@ -263,6 +322,16 @@ def apply_patch(doc: dict, patch: dict, *, now_ms: int) -> dict:
                    "window_end", "instructions", "paper_url", "answer_sheet_url",
                    "answer_sheet_text", "marking_scheme"):
             updated[key] = clean_text(value, limits.get(key, TITLE_MAX))
+            if key in ("batch", "group"):
+                plural = "batches" if key == "batch" else "groups"
+                all_value = "All Batches" if key == "batch" else "All Groups"
+                updated[plural] = [updated[key] or all_value]
+        elif key in ("batches", "groups"):
+            all_value = "All Batches" if key == "batches" else "All Groups"
+            singular = "batch" if key == "batches" else "group"
+            cleaned = audience_values({key: value}, key, singular, all_value)
+            updated[key] = cleaned
+            updated[singular] = cleaned[0] if len(cleaned) == 1 else all_value
         elif key == "chapters":
             updated[key] = clean_chapters(value)
         else:
@@ -292,7 +361,7 @@ async def list_tests(
     if published is not None:
         query["published"] = bool(published)
     if batch:
-        query["batch"] = batch
+        query["$or"] = [{"batch": batch}, {"batches": batch}, {"batches": {"$in": [batch]}}]
 
     items: list[dict] = []
     async for doc in db[MENTOR_TESTS].find(query).sort("createdAt", -1).limit(500):
@@ -309,7 +378,7 @@ async def list_tests(
 async def create_test(body: TestCreate, claims: dict = Depends(require_mentor)):
     """Create a test. It stays unpublished until the mentor publishes it."""
     db = get_db()
-    payload = body.model_dump()
+    payload = normalize_exclusive_audience(body.model_dump())
     err = validate_required_chapter(payload) or validate_window(payload) or validate_paper_fields(payload) or validate_exclusive_audience(payload)
     if err:
         raise HTTPException(status_code=422, detail=err)
@@ -330,7 +399,9 @@ async def update_test(test_id: str, body: TestPatch, claims: dict = Depends(requ
     if not doc:
         raise HTTPException(status_code=404, detail="Test nahi mila")
     patch = {k: v for k, v in body.model_dump().items() if v is not None}
-    merged = {**doc, **patch}
+    merged = normalize_exclusive_audience({**doc, **patch})
+    if merged.get("exclusiveGroup") != bool(doc.get("exclusiveGroup")):
+        patch["exclusiveGroup"] = merged.get("exclusiveGroup", False)
     err = validate_required_chapter(merged) or validate_window(merged) or validate_paper_fields(merged) or validate_exclusive_audience(merged)
     if err:
         raise HTTPException(status_code=422, detail=err)
@@ -486,6 +557,13 @@ async def publish_test(test_id: str, body: PublishBody, claims: dict = Depends(r
     doc = await db[MENTOR_TESTS].find_one({"testId": test_id})
     if not doc:
         raise HTTPException(status_code=404, detail="Test nahi mila")
+    missing_paper = not str(doc.get("paper_url") or "").strip()
+    is_paper_test = (doc.get("kind") or "mcq-test") == "paper-test"
+    if body.published and is_paper_test and missing_paper:
+        raise HTTPException(
+            status_code=422,
+            detail="Attach a question paper before publishing this paper test.",
+        )
     was_published = bool(doc.get("published"))
     now = _now_ms()
     await db[MENTOR_TESTS].update_one(

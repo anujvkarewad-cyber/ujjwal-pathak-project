@@ -159,8 +159,8 @@ await edit("mobile/src/screens/MentorTestScreen.tsx", [
   ],
   [
     "mobile passes test ID",
-    "uploadAnswerSheet({ uri, size, mimeType: mime, filename: name })",
-    "uploadAnswerSheet({ testId, uri, size, mimeType: mime, filename: name })",
+    "const url = await uploadAnswerSheet({\n          uri,",
+    "const url = await uploadAnswerSheet({\n          testId,\n          uri,",
   ],
   [
     "mobile hides upload button when closed",
