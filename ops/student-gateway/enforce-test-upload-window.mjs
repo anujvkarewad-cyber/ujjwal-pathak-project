@@ -1,229 +1,187 @@
 import { readFile, writeFile } from "node:fs/promises";
 
 const [root = "."] = process.argv.slice(2);
-const path = (...parts) => `${root.replace(/\/$/, "")}/${parts.join("/")}`;
-async function transform(file, replacements) {
-  const filename = path(file);
-  let source = await readFile(filename, "utf8");
-  for (const [label, from, to] of replacements) {
-    if (source.includes(to)) continue;
-    const count = source.split(from).length - 1;
+const file = (...parts) => `${root.replace(/\/$/, "")}/${parts.join("/")}`;
+async function edit(path, pairs) {
+  const filename = file(path);
+  let text = await readFile(filename, "utf8");
+  for (const [label, from, to] of pairs) {
+    if (text.includes(to)) continue;
+    const count = text.split(from).length - 1;
     if (count !== 1)
-      throw new Error(`${file}: expected one ${label} anchor, found ${count}`);
-    source = source.replace(from, to);
+      throw new Error(`${path}: expected one ${label} anchor, found ${count}`);
+    text = text.replace(from, to);
   }
-  await writeFile(filename, source);
+  await writeFile(filename, text);
 }
 
-await transform("app.js", [
+// Web currently uses /api/upload's chunk transport. testId is carried in the
+// chunk session metadata and becomes X-Test-Id at the final relay dispatch.
+await edit("app.js", [
   [
     "web upload passes test ID",
     "startAnswerUpload({ file, btn, progDiv, errDiv, uploadCurrent, onDone:",
     "startAnswerUpload({ file, btn, progDiv, errDiv, uploadCurrent, testId: test.testId || test.id, onDone:",
   ],
   [
-    "web upload disables on closed window",
-    '      // Upload Logic\n      player.querySelector("#upload-btn").onclick = () => {',
-    `      // Closed tests stay readable, but their upload controls are disabled in the UI.
-      if (meta.readOnly) {
-          const uploadBtn = player.querySelector("#upload-btn");
-          const answerFile = player.querySelector("#answer-file");
-          if (uploadBtn) { uploadBtn.disabled = true; uploadBtn.textContent = "Window closed — upload disabled"; }
-          if (answerFile) answerFile.disabled = true;
-          const notice = document.createElement("p");
-          notice.className = "muted";
-          notice.textContent = "This paper is read-only because the test window has closed.";
-          player.querySelector("#upload-btn")?.parentNode?.insertBefore(notice, player.querySelector("#upload-btn").nextSibling);
-      }
-
-      // Upload Logic
-      player.querySelector("#upload-btn").onclick = () => {`,
-  ],
-  [
-    "web transport accepts test ID",
+    "web upload signature accepts test ID",
     "function startAnswerUpload({ file, btn, progDiv, errDiv, uploadCurrent, onDone }) {",
     "function startAnswerUpload({ file, btn, progDiv, errDiv, uploadCurrent, testId, onDone }) {",
   ],
   [
-    "web transport sends test ID",
-    `    xhr.setRequestHeader('X-Student-Id', actor?.studentId || '');
-    xhr.setRequestHeader('X-Session-Password', actor?.password || '');`,
-    `    xhr.setRequestHeader('X-Student-Id', actor?.studentId || '');
-    xhr.setRequestHeader('X-Session-Password', actor?.password || '');
-    xhr.setRequestHeader('X-Test-Id', String(testId || ''));`,
+    "chunk session carries test ID",
+    "        'X-Session-Password': actor?.password || '',\n        'X-File-Name':",
+    "        'X-Session-Password': actor?.password || '',\n        'X-Test-Id': String(testId || ''),\n        'X-File-Name':",
   ],
   [
-    "web shows server upload rejection",
+    "web renders backend error",
     "showFailure('Upload could not be confirmed. Keep the original file and try again.'); return;",
-    "showFailure(data?.error || 'Upload could not be confirmed. Keep the original file and try again.'); return;",
+    "showFailure(data?.detail || data?.error || 'Upload could not be confirmed. Keep the original file and try again.'); return;",
+  ],
+  [
+    "web accepts backend URL response",
+    "const result = data?.result;",
+    "const result = data?.url || data?.result;",
+  ],
+  [
+    "web hides upload UI when closed",
+    "      // Setup Viewer Button\n      player.querySelectorAll('.test-viewer-btn').forEach(btn => {",
+    `      if (meta.readOnly === true || meta.status === 'closed') {\n        const upload = player.querySelector('#upload-btn')?.parentElement;\n        if (upload) upload.remove();\n        const notice = document.createElement('p');\n        notice.className = 'muted';\n        notice.textContent = 'The test window is closed. The question paper remains available in read-only mode.';\n        player.querySelector('.card')?.appendChild(notice);\n      }\n\n      // Setup Viewer Button\n      player.querySelectorAll('.test-viewer-btn').forEach(btn => {`,
+  ],
+  [
+    "closed UI does not bind missing button",
+    '      player.querySelector("#upload-btn").onclick = () => {',
+    '      const uploadButton = player.querySelector("#upload-btn");\n      if (uploadButton) uploadButton.onclick = () => {',
   ],
 ]);
 
-const answerLibPath = path("lib/answer-upload.js");
-let answerLib = await readFile(answerLibPath, "utf8");
-const answerStart = answerLib.indexOf(
-  "export async function handleAnswerUpload(",
-);
-const answerEnd = answerLib.indexOf("\n}", answerStart);
-if (answerStart < 0 || answerEnd < 0)
-  throw new Error("lib/answer-upload.js: could not locate handler boundaries");
-if (
-  !answerLib.slice(answerStart, answerEnd).includes("/api/student-tests/upload")
-) {
-  const replacement = `export async function handleAnswerUpload({ method, headers, readBody, mentorApiUrl }) {
-  if (method !== "PUT") return { status: 405, body: { error: "PUT required" } };
-  const declared = Number(headers["content-length"] || 0);
-  if (declared > MAX_ANSWER_BYTES) return { status: 413, body: { error: "Answer sheet must be 10 MB or smaller" } };
-  const mimeType = String(headers["content-type"] || "").split(";")[0].toLowerCase();
-  if (!ALLOWED_ANSWER_TYPES.has(mimeType)) return { status: 415, body: { error: "Only PDF, JPEG, PNG or WebP answers are accepted" } };
-  const studentId = String(headers["x-student-id"] || "").trim().toUpperCase();
-  const password = String(headers["x-session-password"] || "");
-  const testId = String(headers["x-test-id"] || "").trim();
-  if (!/^[A-Z0-9_-]{3,40}$/.test(studentId)) return { status: 400, body: { error: "Invalid student ID" } };
-  if (!/^[A-Za-z0-9_-]{2,96}$/.test(testId)) return { status: 400, body: { error: "Test ID is required for answer-sheet upload" } };
-  if (!mentorApiUrl) return { status: 503, body: { error: "Test upload service is unavailable. Please try again." } };
+// The gateway relay itself must use the authoritative API. The old Apps Script
+// action does not check test windows. The backend endpoint applies window and
+// makeup-time checks before persisting the file.
+const answerLib = `/** Deadline-enforced answer sheet relay for paper tests. */
+export const MAX_ANSWER_BYTES = 34 * 1024 * 1024;
+const ALLOWED = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/webp']);
+
+export async function handleAnswerUpload({ method, headers, readBody, mentorApiUrl }) {
+  if (method !== 'PUT') return { status: 405, body: { error: 'PUT required' } };
+  const length = Number(headers['content-length'] || 0);
+  if (length > MAX_ANSWER_BYTES) return { status: 413, body: { error: 'Answer sheet exceeds the 20 MB limit.' } };
   const bytes = await readBody(MAX_ANSWER_BYTES + 1);
-  if (!bytes.length || bytes.length > MAX_ANSWER_BYTES) return { status: 413, body: { error: "Answer sheet must be between 1 byte and 10 MB" } };
-  const filename = safeAnswerFileName(studentId, headers["x-file-name"]);
-  try {
-    // The backend owns the effective window/makeup check and only stores the
-    // file if this test is still open for this student. Do not relay to Apps
-    // Script: that legacy route had no test ID or deadline enforcement.
-    const upstream = await fetch(new URL("/api/student-tests/upload", mentorApiUrl), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ studentId, password, testId, base64: Buffer.from(bytes).toString("base64"), mimeType, filename }),
-      signal: AbortSignal.timeout(120000),
-    });
-    const data = await upstream.json().catch(() => null);
-    if (!upstream.ok) {
-      const detail = typeof data?.detail === "string" ? data.detail : "Answer-sheet upload was rejected.";
-      return { status: upstream.status, body: { error: detail } };
-    }
-    if (data?.ok !== true || typeof data?.url !== "string" || !data.url.trim()) {
-      return { status: 502, body: { error: "Upload could not be confirmed. Keep the original file and check before retrying." } };
-    }
-    return { status: 200, body: { result: data.url } };
-  } catch (err) {
-    console.error("[answer] relay to test backend failed:", err && err.name);
-    return { status: 502, body: { error: "Upload could not be confirmed. Keep the original file and check before retrying." } };
-  }
-}`;
-  answerLib =
-    answerLib.slice(0, answerStart) +
-    replacement +
-    answerLib.slice(answerEnd + 2);
-  await writeFile(answerLibPath, answerLib);
+  return processAnswerUpload({ headers, bytes, mentorApiUrl });
 }
 
-const mobileServicePath = path("mobile/src/services/mentorTests.ts");
-let mobileService = await readFile(mobileServicePath, "utf8");
-const uploadStart = mobileService.indexOf(
-  "export async function uploadAnswerSheet(opts: {",
-);
-const submitStart = mobileService.indexOf(
-  "\nexport async function submitSelfMarks",
-  uploadStart,
-);
-if (uploadStart < 0 || submitStart < 0)
-  throw new Error(
-    "mobile/src/services/mentorTests.ts: upload function boundaries missing",
-  );
-if (
-  !mobileService
-    .slice(uploadStart, submitStart)
-    .includes("/api/student-tests/upload")
-) {
-  const replacement = `export async function uploadAnswerSheet(opts: {
-  testId: string;
-  base64: string;
-  mimeType: string;
-  filename: string;
-}): Promise<string> {
-  const generation = getSessionGeneration();
-  const actor = await creds();
-  const stillOwner = async () => {
-    const current = await getSavedSession();
-    return generation === getSessionGeneration() && current?.studentId === actor.studentId && current?.password === actor.password;
-  };
-  if (!await stillOwner()) throw new Error('Session changed. Keep the original file.');
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), UPLOAD_TIMEOUT_MS);
+export async function processAnswerUpload({ headers, bytes, mentorApiUrl }) {
+  const studentId = String(headers['x-student-id'] || '').trim().toUpperCase();
+  const password = String(headers['x-session-password'] || '');
+  const testId = String(headers['x-test-id'] || '').trim();
+  const mimeType = String(headers['content-type'] || '').split(';')[0].toLowerCase();
+  if (!/^[A-Z0-9_-]{3,40}$/.test(studentId)) return { status: 400, body: { error: 'Invalid student ID' } };
+  if (!testId) return { status: 400, body: { error: 'Test ID is required.' } };
+  if (!ALLOWED.has(mimeType)) return { status: 415, body: { error: 'Only PDF, JPEG, PNG or WebP answers are accepted' } };
+  if (!bytes?.length || bytes.length > MAX_ANSWER_BYTES) return { status: 413, body: { error: 'Answer sheet must be between 1 byte and 34 MB.' } };
+  const filename = decodeURIComponent(String(headers['x-file-name'] || 'answer')).split(/[\\\\/]/).pop().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 180);
+  const base = String(mentorApiUrl).replace(/\\/$/, '');
+  let stagedId = null;
   try {
-    const res = await fetch(PYTHON_BACKEND + '/api/student-tests/upload', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ...actor, ...opts }),
-      signal: controller.signal,
-    });
-    const data = await res.json().catch(() => null);
-    if (!await stillOwner()) throw new Error('Session changed. Keep the original file.');
-    if (!res.ok) throw new Error(String(data?.detail || data?.error || 'Upload rejected (' + res.status + ').'));
-    if (data?.ok !== true || typeof data?.url !== 'string' || !data.url.trim()) {
-      throw new Error('Upload could not be confirmed. Keep the original file and check before retrying.');
+    let payload;
+    if (bytes.length <= 20 * 1024 * 1024) {
+      payload = { studentId, password, testId, base64: Buffer.from(bytes).toString('base64'), mimeType, filename };
+    } else {
+      const initRes = await fetch(base + '/api/uploads/init', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ size: bytes.length, name: filename, mime: mimeType }), signal: AbortSignal.timeout(120000) });
+      const plan = await initRes.json().catch(() => ({}));
+      if (!initRes.ok || !plan.uploadId || !plan.chunkSize) return { status: initRes.status || 502, body: { error: plan.detail || plan.error || 'Could not stage answer sheet.' } };
+      stagedId = plan.uploadId;
+      for (let i = 0; i < plan.chunks; i += 1) {
+        const chunk = bytes.subarray(i * plan.chunkSize, Math.min((i + 1) * plan.chunkSize, bytes.length));
+        const chunkRes = await fetch(base + '/api/uploads/' + encodeURIComponent(stagedId) + '/chunks/' + i, { method: 'PUT', headers: { 'Content-Type': 'application/octet-stream' }, body: chunk, signal: AbortSignal.timeout(120000) });
+        const chunkData = await chunkRes.json().catch(() => ({}));
+        if (!chunkRes.ok) return { status: chunkRes.status, body: { error: chunkData.detail || chunkData.error || 'Answer upload chunk failed.' } };
+      }
+      payload = { studentId, password, testId, stagedId, mimeType, filename };
     }
-    return data.url;
-  } catch (e) {
-    if (controller.signal.aborted) throw new Error('Upload timed out after 2 minutes. Check your connection, keep the original file, then try again.');
-    throw e;
+    const response = await fetch(base + '/api/student-tests/upload', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(120000) });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) return { status: response.status, body: { error: body.detail || body.error || 'Upload rejected.' } };
+    if (body.ok !== true || typeof body.url !== 'string' || !body.url.trim()) return { status: 502, body: { error: 'Upload could not be confirmed. Keep your original file.' } };
+    return { status: 200, body: { ok: true, url: body.url, result: body.url } };
+  } catch {
+    return { status: 503, body: { error: 'Upload service is unavailable. Keep your original file and retry.' } };
   } finally {
-    clearTimeout(timer);
+    if (stagedId) fetch(base + '/api/uploads/' + encodeURIComponent(stagedId), { method: 'DELETE' }).catch(() => {});
   }
-}`;
-  mobileService =
-    mobileService.slice(0, uploadStart) +
-    replacement +
-    mobileService.slice(submitStart);
 }
-for (const [label, from, to] of [
-  [
-    "mobile metadata exposes readOnly",
-    `  previousEvaluationUnavailable?: boolean;\n  title?: string;`,
-    `  previousEvaluationUnavailable?: boolean;\n  readOnly?: boolean;\n  title?: string;`,
-  ],
-  [
-    "mobile metadata maps readOnly",
-    `    previousEvaluation,\n    previousEvaluationUnavailable,\n    title: meta.title ? String(meta.title) : undefined,`,
-    `    previousEvaluation,\n    previousEvaluationUnavailable,\n    readOnly: meta.readOnly === true || meta.status === 'closed',\n    title: meta.title ? String(meta.title) : undefined,`,
-  ],
-]) {
-  if (mobileService.includes(to)) continue;
-  if (!mobileService.includes(from))
-    throw new Error(
-      `mobile/src/services/mentorTests.ts: expected ${label} anchor`,
-    );
-  mobileService = mobileService.replace(from, to);
-}
-await writeFile(mobileServicePath, mobileService);
+`;
+await writeFile(file("lib/answer-upload.js"), answerLib);
 
-await transform("mobile/src/screens/MentorTestScreen.tsx", [
+await edit("mobile/src/services/mentorTests.ts", [
   [
-    "mobile blocks upload when closed",
-    `  const pickAndUpload = async (source: 'camera' | 'gallery' | 'file') => {
-    if (uploading || evaluated) return;`,
-    `  const pickAndUpload = async (source: 'camera' | 'gallery' | 'file') => {
-    if (uploading || evaluated || meta?.readOnly) return;`,
+    "mobile meta exposes closed state",
+    "  previousEvaluationUnavailable?: boolean;\n  title?: string;",
+    "  previousEvaluationUnavailable?: boolean;\n  readOnly?: boolean;\n  title?: string;",
   ],
   [
-    "mobile upload passes test ID",
-    "uploadAnswerSheet({ base64, mimeType: mime, filename: name })",
-    "uploadAnswerSheet({ testId, base64, mimeType: mime, filename: name })",
+    "mobile maps readOnly",
+    "    previousEvaluationUnavailable,\n    title: meta.title",
+    "    previousEvaluationUnavailable,\n    readOnly: meta.readOnly === true || meta.status === 'closed',\n    title: meta.title",
   ],
   [
-    "mobile closed-window notice replaces picker",
-    `              <Card style={styles.card}>
-                {answerUrl ? (`,
-    `              <Card style={styles.card}>
-                {meta?.readOnly ? (
-                  <View style={styles.lockedBox}>
-                    <Ionicons name="lock-closed" size={18} color={colors.muted} />
-                    <Text style={styles.muted}>The test window is closed. This paper is read-only; answer-sheet upload is disabled.</Text>
-                  </View>
-                ) : answerUrl ? (`,
+    "mobile uploader accepts test ID",
+    "export async function uploadAnswerSheet(opts: {\n  base64?: string;",
+    "export async function uploadAnswerSheet(opts: {\n  testId: string;\n  base64?: string;",
   ],
   [
-    "mobile closed state explains read-only paper",
-    "<Text style={styles.muted}>After you upload the answer sheet, the answer key, marking scheme and marks submission open up.</Text>",
-    "<Text style={styles.muted}>{meta?.readOnly ? 'The test window is closed; this paper is read-only.' : 'After you upload the answer sheet, the answer key, marking scheme and marks submission open up.'}</Text>",
+    "mobile chunk session carries test ID",
+    "      'X-Session-Password': actor.password,\n      'X-File-Name':",
+    "      'X-Session-Password': actor.password,\n      'X-Test-Id': opts.testId,\n      'X-File-Name':",
+  ],
+  [
+    "mobile chunk result accepts backend URL",
+    "    const data = final.body;\n    const result = data?.result;",
+    "    const data = final.body;\n    const result = data?.url || data?.result;",
+  ],
+  [
+    "mobile uses deadline-protected backend",
+    "    res = await fetch(APPS_SCRIPT_URL, {\n      method: 'POST', body: JSON.stringify({ action: 'student.test.uploadSubmission', payload: { base64, mimeType: opts.mimeType, filename: opts.filename } }),\n      signal: controller.signal,\n    });",
+    "    res = await fetch(PYTHON_BACKEND + '/api/student-tests/upload', {\n      method: 'POST', headers: { 'Content-Type': 'application/json' },\n      body: JSON.stringify({ ...actor, testId: opts.testId, base64, mimeType: opts.mimeType, filename: opts.filename }),\n      signal: controller.signal,\n    });",
+  ],
+  [
+    "mobile single upload accepts backend URL",
+    "  const result = data?.result;\n  const url = typeof result === 'string' ? result : result?.url;",
+    "  const result = data?.url || data?.result;\n  const url = typeof result === 'string' ? result : result?.url;",
+  ],
+]);
+
+await edit("mobile/src/screens/MentorTestScreen.tsx", [
+  [
+    "mobile prevents closed-window pick",
+    "    if (uploading || evaluated) return;",
+    "    if (uploading || evaluated || meta?.readOnly) return;",
+  ],
+  [
+    "mobile passes test ID",
+    "const url = await uploadAnswerSheet({\n          uri,",
+    "const url = await uploadAnswerSheet({\n          testId,\n          uri,",
+  ],
+  [
+    "mobile hides upload button when closed",
+    `                    <PrimaryButton
+                      label="⬆️ Upload Answer Sheet"
+                      icon="cloud-upload-outline"
+                      loading={uploading}
+                      onPress={() => (Platform.OS === 'web' ? setUploadError('Uploads are available in the phone app (preview mode here).') : setPickerOpen((o) => !o))}
+                    />`,
+    `                    {!meta?.readOnly ? (
+                      <PrimaryButton
+                        label="⬆️ Upload Answer Sheet"
+                        icon="cloud-upload-outline"
+                        loading={uploading}
+                        onPress={() => (Platform.OS === 'web' ? setUploadError('Uploads are available in the phone app (preview mode here).') : setPickerOpen((o) => !o))}
+                      />
+                    ) : null}`,
+  ],
+  [
+    "mobile shows closed-window message",
+    "                    {pickerOpen ? (",
+    `                    {meta?.readOnly ? (\n                      <View style={styles.lockedBox}><Ionicons name="lock-closed" size={18} color={colors.muted} /><Text style={styles.muted}>The test window is closed. This question paper is read-only; answer-sheet upload is disabled.</Text></View>\n                    ) : pickerOpen ? (`,
   ],
 ]);
