@@ -19,6 +19,11 @@ test("web uploads carry test ID and display closed-window state", async () => {
   assert.match(app, /meta\.readOnly === true \|\| meta\.status === 'closed'/);
   assert.match(app, /data\?\.detail \|\| data\?\.error/);
   assert.match(relay, /\/api\/student-tests\/upload/);
+  assert.match(
+    relay,
+    /https:\/\/ujjwal-pathak-app-566076646952\.asia-south1\.run\.app/,
+  );
+  assert.match(relay, /protected backend relay failed/);
   assert.match(relay, /headers\['x-test-id'\]/);
   assert.match(relay, /\/api\/uploads\/init/);
   assert.match(relay, /body\.ok !== true/);

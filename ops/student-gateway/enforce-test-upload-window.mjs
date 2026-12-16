@@ -92,7 +92,10 @@ export async function processAnswerUpload({ headers, bytes, mentorApiUrl }) {
   if (!ALLOWED.has(mimeType)) return { status: 415, body: { error: 'Only PDF, JPEG, PNG or WebP answers are accepted' } };
   if (!bytes?.length || bytes.length > MAX_ANSWER_BYTES) return { status: 413, body: { error: 'Answer sheet must be between 1 byte and 34 MB.' } };
   const filename = decodeURIComponent(String(headers['x-file-name'] || 'answer')).split(/[\\\\/]/).pop().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 180);
-  const base = String(mentorApiUrl).replace(/\\/$/, '');
+  // Use the same canonical backend origin as the student test client. The
+  // gateway's legacy MENTOR_API_URL can be unset or point at the Apps Script
+  // relay host; that caused the browser to receive a generic 503.
+  const base = 'https://ujjwal-pathak-app-566076646952.asia-south1.run.app';
   let stagedId = null;
   try {
     let payload;
@@ -116,7 +119,8 @@ export async function processAnswerUpload({ headers, bytes, mentorApiUrl }) {
     if (!response.ok) return { status: response.status, body: { error: body.detail || body.error || 'Upload rejected.' } };
     if (body.ok !== true || typeof body.url !== 'string' || !body.url.trim()) return { status: 502, body: { error: 'Upload could not be confirmed. Keep your original file.' } };
     return { status: 200, body: { ok: true, url: body.url, result: body.url } };
-  } catch {
+  } catch (err) {
+    console.error('[answer] protected backend relay failed:', err?.name || 'Error');
     return { status: 503, body: { error: 'Upload service is unavailable. Keep your original file and retry.' } };
   } finally {
     if (stagedId) fetch(base + '/api/uploads/' + encodeURIComponent(stagedId), { method: 'DELETE' }).catch(() => {});
@@ -183,6 +187,10 @@ await editOneOf(
     [
       "const url = await uploadAnswerSheet({\n          uri,",
       "const url = await uploadAnswerSheet({\n          testId: meta?.testId || testId,\n          uri,",
+    ],
+    [
+      "const url = await uploadAnswerSheet({ uri, size, mimeType: mime, filename: name });",
+      "const url = await uploadAnswerSheet({ testId: meta?.testId || testId, uri, size, mimeType: mime, filename: name });",
     ],
     [
       "uploadAnswerSheet({ base64, mimeType: mime, filename: name })",
