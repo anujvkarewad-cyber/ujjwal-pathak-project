@@ -51,6 +51,61 @@ def test_group_keys(value, key):
     assert ws.group_key(value) == key
 
 
+def test_roster_uses_contact_response_fallback_by_id_only(client, mentor_headers, monkeypatch):
+    async def sheet_rows():
+        return [
+            ["Student ID", "Student Name", "Batch", "Group"],
+            ["UMP1201", "Duplicate Name", B1, "Group 1"],
+            ["UMP1202", "Duplicate Name", B1, "Group 2"],
+        ]
+
+    async def contact_phones(student_ids):
+        assert set(student_ids) == {"UMP1201", "UMP1202"}
+        return {"UMP1201": "9000012001"}
+
+    monkeypatch.setattr(ws, "_sheet_students_rows", sheet_rows)
+    monkeypatch.setattr(ws, "lookup_contact_phones", contact_phones)
+
+    async def seed():
+        db = get_db()
+        await db[STUDENT_ACCOUNTS].insert_many([
+            {"studentId": "UMP1201", "batch": B1, "group": "Group 1"},
+            {"studentId": "UMP1202", "batch": B1, "group": "Group 2"},
+        ])
+    run(seed())
+
+    response = client.get("/api/mentor-workspace/roster", headers=mentor_headers)
+    assert response.status_code == 200, response.text
+    by_id = {row["studentId"]: row for row in response.json()["students"]}
+    assert by_id["UMP1201"]["phone"] == "9000012001"
+    assert by_id["UMP1202"]["phone"] == ""
+
+
+def test_roster_prioritizes_account_phone_then_students_phone_by_exact_id(client, mentor_headers, monkeypatch):
+    async def sheet_rows():
+        return [
+            ["Student ID", "Student Name", "Batch", "Group", "WhatsApp Number"],
+            ["UMP1201", "Same Name", B1, "Group 1", "+91 90000 12001"],
+            ["UMP1202", "Same Name", B1, "Group 2", "+91 90000 12002"],
+        ]
+
+    monkeypatch.setattr(ws, "_sheet_students_rows", sheet_rows)
+
+    async def seed():
+        db = get_db()
+        await db[STUDENT_ACCOUNTS].insert_many([
+            {"studentId": "UMP1201", "studentName": "Same Name", "phone": "+91 81111 12001", "batch": B1, "group": "Group 1"},
+            {"studentId": "UMP1202", "studentName": "Same Name", "batch": B1, "group": "Group 2"},
+        ])
+    run(seed())
+
+    response = client.get("/api/mentor-workspace/roster", headers=mentor_headers)
+    assert response.status_code == 200, response.text
+    by_id = {row["studentId"]: row for row in response.json()["students"]}
+    assert by_id["UMP1201"]["phone"] == "+91 81111 12001"
+    assert by_id["UMP1202"]["phone"] == "+91 90000 12002"
+
+
 def test_new_endpoints_require_mentor(client):
     assert client.get('/api/mentor-workspace/roster').status_code in (401,403)
     assert client.post('/api/mentor-workspace/review', json={'kind':'message'}).status_code in (401,403)
@@ -168,6 +223,24 @@ def test_new_exclusive_test_and_push_targets_match():
         assert matches_target(doc,account)==expected
         assert push.matches_audience(doc,account)==expected
     assert not matches_target(doc,{'batch':B2,'group':'Both'})
+
+
+def test_regular_test_targeting_keeps_both_group_distinct():
+    from routers.student_tests import matches_target
+    import push
+
+    for group_label in ('Both', 'Both Groups'):
+        doc = {'batch': B1, 'group': group_label}
+        for matcher in (matches_target, push.matches_audience):
+            assert matcher(doc, {'batch': B1, 'group': 'Both'})
+            assert not matcher(doc, {'batch': B1, 'group': 'Group 1'})
+            assert not matcher(doc, {'batch': B1, 'group': 'Group 2'})
+            assert not matcher(doc, {'batch': B2, 'group': 'Both'})
+
+    group_one_doc = {'batch': B1, 'group': 'Group 1'}
+    for matcher in (matches_target, push.matches_audience):
+        assert matcher(group_one_doc, {'batch': B1, 'group': 'Group 1'})
+        assert not matcher(group_one_doc, {'batch': B1, 'group': 'Both'})
 
 
 def test_student_announcement_read_uses_backend_filter(client,mentor_headers,current):
