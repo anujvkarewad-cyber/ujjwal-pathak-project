@@ -41,3 +41,6 @@ export const notifyMissingSubmissions = (testKey, message) =>
     method: 'POST',
     body: message ? { message } : {},
   });
+
+export const reopenMissingPaperUploads = (testKey) =>
+  apiCall(`/api/test-history/groups/${encodeURIComponent(testKey)}/reopen-uploads`, { method: 'POST', body: {} });
