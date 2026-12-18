@@ -34,7 +34,8 @@ jobs:
           echo "student-dashboard-frontend base HEAD: $(git rev-parse HEAD)"
           for p in ../mentor-repo/ops/student-gateway/student-dashboard-recovery.patch \
                    ../mentor-repo/ops/student-gateway/student-live-quiz.patch \
-                   ../mentor-repo/ops/student-gateway/gst-test-paper-errors.patch; do
+                   ../mentor-repo/ops/student-gateway/gst-test-paper-errors.patch \
+                   ../mentor-repo/ops/student-gateway/student-test-timer.patch; do
             if [ -s "$p" ]; then
               if git apply --check "$p" 2>/dev/null; then
                 git apply "$p"

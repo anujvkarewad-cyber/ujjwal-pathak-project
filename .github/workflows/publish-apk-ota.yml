@@ -47,7 +47,7 @@ jobs:
             git apply "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-dashboard-recovery.patch"
             echo "Applied student-dashboard-recovery.patch"
           fi
-          for PATCH in "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-live-quiz.patch" "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/gst-test-paper-errors.patch"; do
+          for PATCH in "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-live-quiz.patch" "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/gst-test-paper-errors.patch" "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-test-timer.patch"; do
             if git apply --check "$PATCH" 2>/dev/null; then
               git apply "$PATCH"
               echo "Applied $(basename "$PATCH")"
