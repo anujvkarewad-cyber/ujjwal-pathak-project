@@ -85,6 +85,29 @@ def test_upload_and_retrieve_answer_sheet(client, mentor_headers):
     assert "my-answers.pdf" in res2.headers["content-disposition"]
 
 
+def test_open_paper_test_lists_upload_action_independent_of_session_end(client, mentor_headers):
+    _seed_paper_test("PAPER-OPEN-UPLOAD")
+    _seed_student(client, mentor_headers, "UMP0011", "test-pass-123")
+    # A completed/ended timer session must not hide the answer-sheet action while
+    # the regular upload window remains open.
+    async def seed_ended_session():
+        db = get_db()
+        await db["student_test_sessions"].insert_one({
+            "studentId": "UMP0011", "testId": "PAPER-OPEN-UPLOAD",
+            "startedAt": 1_800_000_000_000, "endedAt": 1_800_000_300_000,
+        })
+    asyncio.run(seed_ended_session())
+
+    result = client.post("/api/student-tests/list", json={
+        "studentId": "UMP0011", "password": "test-pass-123",
+    })
+    assert result.status_code == 200, result.text
+    test = next(item for item in result.json()["tests"] if item["testId"] == "PAPER-OPEN-UPLOAD")
+    assert test["answerUploadAllowed"] is True
+    assert test["lateUploadAllowed"] is False
+    assert test["status"] == "open"
+
+
 def test_closed_window_rejects_upload_until_mentor_reopens(client, mentor_headers):
     from datetime import datetime, timedelta, timezone
     from db import LATE_TEST_UPLOAD_UNLOCKS
