@@ -6,7 +6,6 @@ const read = (path) => readFile(path, "utf8");
 
 test("web uploads carry test ID and display closed-window state", async () => {
   const app = await read("app.js");
-  const channel = await read("web-tests.js");
   const relay = await read("lib/answer-upload.js");
   assert.match(
     app,
@@ -19,10 +18,9 @@ test("web uploads carry test ID and display closed-window state", async () => {
   assert.match(app, /X-Test-Id/);
   assert.match(app, /meta\.readOnly === true \|\| meta\.status === 'closed'/);
   assert.match(app, /meta\.lateUploadAllowed !== true/);
-  assert.match(app, /test\.answerUploadAllowed \? .*Upload answer sheet/);
-  assert.match(app, /data-test-upload/);
-  assert.match(channel, /lateUploadAllowed: item\.lateUploadAllowed === true/);
-  assert.match(channel, /answerUploadAllowed: item\.answerUploadAllowed === true/);
+  assert.doesNotMatch(app, /data-test-upload/);
+  assert.match(app, /data-test=/);
+  assert.match(app, /Step 2: Upload Answer Sheet/);
   assert.match(app, /data\?\.detail \|\| data\?\.error/);
   assert.match(relay, /\/api\/student-tests\/upload/);
   assert.match(
