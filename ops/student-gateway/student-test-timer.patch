@@ -22,9 +22,11 @@ index 049489a..063cb75 100644
 -        .catch((error) => {
 +      const begin = () => {
 +        player.innerHTML = "<h3>" + escapeHtml(test.title) + "</h3><p class='muted'>Starting test…</p>";
-+        const startPromise = test.durationMin ? window.UMP_TEST_CHANNEL.start(test.id) : Promise.resolve({ startedAt: Date.now() });
++        // An ended timer is terminal, but must not hide the paper/upload view.
++        // The paper endpoint independently enforces the upload window and mentor reopen.
++        const startPromise = test.durationMin && !test.startedAt && !test.endedAt ? window.UMP_TEST_CHANNEL.start(test.id) : Promise.resolve({ startedAt: test.startedAt });
 +        startPromise.then((timer) => window.UMP_TEST_CHANNEL.paper(test.id).then((data) => {
-+          test.startedAt = timer.startedAt;
++          if (timer.startedAt) test.startedAt = timer.startedAt;
 +          if (data && (data.selfEvaluate || (data.test && data.test.kind === "paper-test"))) startPaperTest(test, data, player);
 +          else startChannelWebTest(test, data, player);
 +        })).catch((error) => {
