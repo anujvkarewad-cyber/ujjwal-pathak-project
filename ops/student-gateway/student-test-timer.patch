@@ -1,5 +1,5 @@
 diff --git a/app.js b/app.js
-index 9777ff5..3ba85bd 100644
+index 049489a..063cb75 100644
 --- a/app.js
 +++ b/app.js
 @@ -1371,21 +1371,23 @@ const LIVE_QUIZ_ENABLED = true;
@@ -55,7 +55,7 @@ index 9777ff5..3ba85bd 100644
        // Setup Viewer Button
        player.querySelectorAll('.test-viewer-btn').forEach(btn => {
           btn.onclick = () => {
-@@ -1655,7 +1667,15 @@ const LIVE_QUIZ_ENABLED = true;
+@@ -1660,7 +1672,15 @@ const LIVE_QUIZ_ENABLED = true;
      const meta = (data && data.test) || {};
      const questions = (data && data.questions) || [];
      const mentorRemarkHtml = renderMentorRemark(meta.mentorRemark || test.mentorRemark);
@@ -73,7 +73,7 @@ index 9777ff5..3ba85bd 100644
        player.innerHTML = "<h3>" + escapeHtml(test.title) + "</h3><p class='muted'>No questions have been published for this test yet.</p>";
        return;
 diff --git a/mobile/src/screens/MentorTestScreen.tsx b/mobile/src/screens/MentorTestScreen.tsx
-index d3ca0fa..690c59d 100644
+index 3596d91..272cd35 100644
 --- a/mobile/src/screens/MentorTestScreen.tsx
 +++ b/mobile/src/screens/MentorTestScreen.tsx
 @@ -24,6 +24,9 @@ import type { RootStackParamList } from '../navigation/types';
@@ -86,7 +86,7 @@ index d3ca0fa..690c59d 100644
    MAX_UPLOAD_BYTES,
    submitMcqAnswers,
    submitSelfMarks,
-@@ -107,6 +110,16 @@ export const MentorTestScreen = () => {
+@@ -110,6 +113,16 @@ export const MentorTestScreen = () => {
    const viewerReady = useRef(false);
  
    const [answers, setAnswers] = useState<Record<string, string>>({});
@@ -103,7 +103,7 @@ index d3ca0fa..690c59d 100644
  
    // Elapsed-seconds ticker so students can tell a slow upload is still alive.
    useEffect(() => {
-@@ -128,9 +141,12 @@ export const MentorTestScreen = () => {
+@@ -133,9 +146,12 @@ export const MentorTestScreen = () => {
      setAnswers({});
      (async () => {
        try {
@@ -117,7 +117,7 @@ index d3ca0fa..690c59d 100644
          setEvaluated(m.previousEvaluation || null);
          setError(m.previousEvaluationUnavailable ? 'Previous submission status could not be checked. Reopen this test to retry; you do not need to upload again just to check its status.' : '');
        } catch (e) {
-@@ -272,6 +288,35 @@ export const MentorTestScreen = () => {
+@@ -292,6 +308,35 @@ export const MentorTestScreen = () => {
      }
    };
  
@@ -153,7 +153,7 @@ index d3ca0fa..690c59d 100644
    const feedViewer = async () => {
      const wv = viewerRef.current;
      const b64 = viewer?.b64;
-@@ -298,6 +343,16 @@ export const MentorTestScreen = () => {
+@@ -318,6 +363,16 @@ export const MentorTestScreen = () => {
              </Text>
            </View>
  
@@ -170,10 +170,10 @@ index d3ca0fa..690c59d 100644
            {meta?.mentorRemark ? (
              <Card style={styles.mentorRemarkCard}>
                <View style={styles.mentorRemarkHeading}>
-@@ -312,6 +367,10 @@ export const MentorTestScreen = () => {
- 
-           {loading ? (
-             <Card style={styles.card}><ActivityIndicator color={colors.primary} /></Card>
+@@ -337,6 +392,10 @@ export const MentorTestScreen = () => {
+               <Text style={styles.instructions}>Test details could not be loaded. Check the test window or ask your mentor to verify this test, then retry.</Text>
+               <PrimaryButton label="Retry" icon="refresh-outline" onPress={() => setLoadAttempt((attempt) => attempt + 1)} />
+             </Card>
 +          ) : meta?.durationMinutes && !timerStartedAt && !evaluated ? (
 +            <Card style={styles.card}>
 +              <Text style={styles.instructions}>Tap Start Test when you are ready. Your personal timer begins then.</Text>
@@ -182,10 +182,10 @@ index d3ca0fa..690c59d 100644
              <Card style={styles.evalCard}>
                <Text style={styles.evalTitle}>✅ Test Evaluated</Text>
 diff --git a/mobile/src/services/mentorTests.ts b/mobile/src/services/mentorTests.ts
-index d17368c..ce46a55 100644
+index 0e39475..3e6e335 100644
 --- a/mobile/src/services/mentorTests.ts
 +++ b/mobile/src/services/mentorTests.ts
-@@ -116,6 +116,23 @@ export async function listMentorTests(): Promise<MentorTest[]> {
+@@ -126,6 +126,23 @@ export async function listMentorTests(): Promise<MentorTest[]> {
    }));
  }
  
@@ -210,7 +210,7 @@ index d17368c..ce46a55 100644
    const c = await creds();
    const data = await postJson(`${PYTHON_BACKEND}/api/student-tests/paper`, { ...c, testId });
 diff --git a/web-tests.js b/web-tests.js
-index ca9cc32..9524f90 100644
+index ffd9d55..1361655 100644
 --- a/web-tests.js
 +++ b/web-tests.js
 @@ -33,6 +33,9 @@
@@ -246,7 +246,7 @@ index ca9cc32..9524f90 100644
    function paper(testId) {
      var current = session();
      return fetch(PYTHON_BACKEND + "/api/student-tests/paper", {
-@@ -131,6 +150,8 @@
+@@ -136,6 +155,8 @@
      paper: paper,
      submit: submit,
      submitMarks: submitMarks,
