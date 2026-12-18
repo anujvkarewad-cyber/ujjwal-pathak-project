@@ -56,14 +56,35 @@ await edit("app.js", [
     "const result = data?.url || data?.result;",
   ],
   [
-    "web hides upload UI when closed",
+    "web preserves reopened upload UI and explains ordinary closed tests",
     "      // Setup Viewer Button\n      player.querySelectorAll('.test-viewer-btn').forEach(btn => {",
-    `      if (meta.readOnly === true || meta.status === 'closed') {\n        const upload = player.querySelector('#upload-btn')?.parentElement;\n        if (upload) upload.remove();\n        const notice = document.createElement('p');\n        notice.className = 'muted';\n        notice.textContent = 'The test window is closed. The question paper remains available in read-only mode.';\n        player.querySelector('.card')?.appendChild(notice);\n      }\n\n      // Setup Viewer Button\n      player.querySelectorAll('.test-viewer-btn').forEach(btn => {`,
+    `      if ((meta.readOnly === true || meta.status === 'closed') && meta.lateUploadAllowed !== true) {\n        const upload = player.querySelector('#upload-btn')?.parentElement;\n        if (upload) upload.remove();\n        const notice = document.createElement('p');\n        notice.className = 'muted';\n        notice.textContent = 'The test window is closed. The question paper remains available in read-only mode.';\n        player.querySelector('.card')?.appendChild(notice);\n      }\n\n      // Setup Viewer Button\n      player.querySelectorAll('.test-viewer-btn').forEach(btn => {`,
   ],
   [
     "closed UI does not bind missing button",
     '      player.querySelector("#upload-btn").onclick = () => {',
     '      const uploadButton = player.querySelector("#upload-btn");\n      if (uploadButton) uploadButton.onclick = () => {',
+  ],
+]);
+
+await edit("web-tests.js", [
+  [
+    "web test model exposes mentor-reopened upload",
+    "      hasPaper: !!item.hasPaper,\n      status: item.status || \"open\",",
+    "      hasPaper: !!item.hasPaper,\n      lateUploadAllowed: item.lateUploadAllowed === true,\n      status: item.status || \"open\",",
+  ],
+]);
+
+await edit("app.js", [
+  [
+    "web roster advertises reopened paper upload",
+    `          + "<button type='button' class='btn-primary sm' data-test='" + escapeHtml(test.id) + "' style='margin:0 8px 8px 0;'>" + escapeHtml(label) + "</button>"\n          + renderMentorRemark(test.mentorRemark)`,
+    `          + "<button type='button' class='btn-primary sm' data-test='" + escapeHtml(test.id) + "' style='margin:0 8px 8px 0;'>" + escapeHtml(label) + "</button>"\n          + (test.kind === 'paper-test' && test.lateUploadAllowed ? "<button type='button' class='btn-primary sm' data-test-upload='" + escapeHtml(test.id) + "' style='margin:0 8px 8px 0;background:#7c3aed;'>📤 Upload answer sheet</button>" : "")\n          + renderMentorRemark(test.mentorRemark)`,
+  ],
+  [
+    "reopened paper upload CTA opens upload flow",
+    `      list.querySelectorAll("[data-test]").forEach((btn) => {\n        btn.onclick = () => startWebTest(tests.find((item) => item.id === btn.dataset.test), player);\n      });`,
+    `      list.querySelectorAll("[data-test]").forEach((btn) => {\n        btn.onclick = () => startWebTest(tests.find((item) => item.id === btn.dataset.test), player);\n      });\n      list.querySelectorAll("[data-test-upload]").forEach((btn) => {\n        btn.onclick = () => startWebTest(tests.find((item) => item.id === btn.dataset.testUpload), player);\n      });`,
   ],
 ]);
 
@@ -133,12 +154,12 @@ await edit("mobile/src/services/mentorTests.ts", [
   [
     "mobile meta exposes closed state",
     "  previousEvaluationUnavailable?: boolean;\n  title?: string;",
-    "  previousEvaluationUnavailable?: boolean;\n  readOnly?: boolean;\n  testId?: string;\n  title?: string;",
+    "  previousEvaluationUnavailable?: boolean;\n  lateUploadAllowed?: boolean;\n  readOnly?: boolean;\n  testId?: string;\n  title?: string;",
   ],
   [
-    "mobile maps readOnly",
+    "mobile maps readOnly with late-upload exception",
     "    previousEvaluationUnavailable,\n    title: meta.title",
-    "    previousEvaluationUnavailable,\n    readOnly: meta.readOnly === true || meta.status === 'closed',\n    testId: String(meta.testId || ''),\n    title: meta.title",
+    "    previousEvaluationUnavailable,\n    readOnly: (meta.readOnly === true || meta.status === 'closed') && meta.lateUploadAllowed !== true,\n    testId: String(meta.testId || ''),\n    title: meta.title",
   ],
   [
     "mobile uploader accepts test ID",
