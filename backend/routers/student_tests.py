@@ -68,6 +68,10 @@ class PaperRequest(StudentLogin):
     testId: str = Field(min_length=2, max_length=96)
 
 
+class TestSessionRequest(PaperRequest):
+    """Start/end a per-student timer for a published test."""
+
+
 class SubmitRequest(PaperRequest):
     answers: dict[str, str] = Field(default_factory=dict)
     durationSeconds: int = Field(default=0, ge=0, le=24 * 3600)
@@ -321,6 +325,7 @@ async def list_tests(body: StudentLogin):
             continue
         tid = test.get("testId")
         previous = done.get(tid)
+        session = await db["student_test_sessions"].find_one({"studentId": sid, "testId": tid})
         extra = access_lib.credit_for(lockouts, test)
         view = access_lib.shifted_view(test, extra)
         items.append({
@@ -344,11 +349,70 @@ async def list_tests(body: StudentLogin):
             "hasPaper": bool(test.get("paper_url")),
             "status": window_state(view, now),
             "attempted": bool(previous),
+            "startedAt": session.get("startedAt") if session else None,
+            "endedAt": session.get("endedAt") if session else None,
+            "elapsedSeconds": (
+                max(0, (int(session.get("endedAt") or now) - int(session.get("startedAt") or now)) // 1000)
+                if session
+                else 0
+            ),
             "lastScore": previous.get("score") if previous else None,
             "lastTotal": previous.get("total") if previous else None,
             "lastAt": previous.get("at") if previous else None,
         })
     return {"ok": True, "studentId": sid, "tests": items, "batch": account.get("batch") or ""}
+
+
+@router.post("/start")
+async def start_test(body: TestSessionRequest):
+    """Start (or resume) this student's timer; repeated requests never reset it."""
+    sid = body.studentId.strip().upper()
+    await _validate_existing_student_login(sid, body.password)
+    db = get_db()
+    test = await db[MENTOR_TESTS].find_one({"testId": body.testId, "published": True})
+    if not test:
+        raise HTTPException(status_code=404, detail="Test not found or not published")
+    account = await _account(db, sid)
+    if not matches_target(test, account):
+        raise HTTPException(status_code=403, detail="This test is not assigned to your batch/group")
+    window = access_lib.shifted_view(test, await access_lib.makeup_minutes(db, sid, test, account))
+    if window_state(window, _now_ms()) != "open":
+        raise HTTPException(status_code=409, detail="Test is not currently open")
+    now = _now_ms()
+    sessions = db["student_test_sessions"]
+    key = {"studentId": sid, "testId": body.testId}
+    session = await sessions.find_one(key)
+    if not session:
+        await sessions.update_one(key, {"$setOnInsert": {
+            **key, "startedAt": now, "endedAt": None, "durationMinutes": int(test.get("duration_minutes") or 0)
+        }}, upsert=True)
+        session = await sessions.find_one(key)
+    if session.get("endedAt"):
+        raise HTTPException(status_code=409, detail="This test has already been ended")
+    return {
+        "ok": True, "testId": body.testId, "startedAt": session.get("startedAt"),
+        "durationMinutes": session.get("durationMinutes", 0),
+        "elapsedSeconds": max(0, (now - int(session.get("startedAt") or now)) // 1000),
+    }
+
+
+@router.post("/end")
+async def end_test(body: TestSessionRequest):
+    """Stop and persist the timer. Calling End Test repeatedly is safe."""
+    sid = body.studentId.strip().upper()
+    await _validate_existing_student_login(sid, body.password)
+    db = get_db()
+    key = {"studentId": sid, "testId": body.testId}
+    session = await db["student_test_sessions"].find_one(key)
+    if not session:
+        raise HTTPException(status_code=409, detail="Start the test before ending it")
+    now = _now_ms()
+    ended = int(session.get("endedAt") or now)
+    if not session.get("endedAt"):
+        await db["student_test_sessions"].update_one(key, {"$set": {"endedAt": now}})
+    started = int(session.get("startedAt") or ended)
+    return {"ok": True, "testId": body.testId, "startedAt": started, "endedAt": ended,
+            "elapsedSeconds": max(0, (ended - started) // 1000)}
 
 
 @router.post("/paper")
@@ -448,6 +512,11 @@ async def submit(body: SubmitRequest):
     # record that: the mentor's analysis must tell "late with credit" from "on time".
     makeup_minutes = await access_lib.makeup_minutes(db, sid, test, account)
     makeup_attempt = bool(makeup_minutes) and window_state(test, now_ms) == "closed"
+    timer_session = await db["student_test_sessions"].find_one({"studentId": sid, "testId": body.testId})
+    elapsed_seconds = 0
+    if timer_session and timer_session.get("startedAt"):
+        timer_end = int(timer_session.get("endedAt") or now_ms)
+        elapsed_seconds = max(0, (timer_end - int(timer_session["startedAt"])) // 1000)
 
     if kind == "paper-test":
         # Self-evaluation: student ke bataye marks hi final maane jaate hain.
@@ -465,6 +534,9 @@ async def submit(body: SubmitRequest):
             "subject": test.get("subject") or "",
             "at": _now_iso(),
             "at_ms": now_ms,
+            "durationSeconds": elapsed_seconds,
+            "startedAt": timer_session.get("startedAt") if timer_session else None,
+            "endedAt": timer_session.get("endedAt") if timer_session else None,
             "score": result["score"],
             "total": result["total"],
             "scorePct": result["scorePct"],
@@ -512,6 +584,9 @@ async def submit(body: SubmitRequest):
         "subject": test.get("subject") or "",
         "at": _now_iso(),
         "at_ms": now_ms,
+        "durationSeconds": elapsed_seconds,
+        "startedAt": timer_session.get("startedAt") if timer_session else None,
+        "endedAt": timer_session.get("endedAt") if timer_session else None,
         "score": result["score"],
         "total": result["total"],
         "scorePct": result["scorePct"],

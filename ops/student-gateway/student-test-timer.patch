@@ -1,0 +1,257 @@
+diff --git a/app.js b/app.js
+index 9777ff5..3ba85bd 100644
+--- a/app.js
++++ b/app.js
+@@ -1371,21 +1371,23 @@ const LIVE_QUIZ_ENABLED = true;
+ 
+   function startWebTest(test, player) {
+     if (!test) return;
+-    // Server-side paper + grading (answers phone par nahi bhejte).
++    // Start the per-student timer explicitly before showing a timed paper.
+     if (window.UMP_TEST_CHANNEL) {
+-      player.innerHTML = "<h3>" + escapeHtml(test.title) + "</h3><p class='muted'>Paper load ho raha hai…</p>";
+-      window.UMP_TEST_CHANNEL.paper(test.id)
+-        .then((data) => {
+-          // Paper test me questions nahi hote — student khud solve karke marks bharta hai.
+-          if (data && (data.selfEvaluate || (data.test && data.test.kind === "paper-test"))) {
+-            startPaperTest(test, data, player);
+-            return;
+-          }
+-          startChannelWebTest(test, data, player);
+-        })
+-        .catch((error) => {
++      const begin = () => {
++        player.innerHTML = "<h3>" + escapeHtml(test.title) + "</h3><p class='muted'>Starting test…</p>";
++        const startPromise = test.durationMin ? window.UMP_TEST_CHANNEL.start(test.id) : Promise.resolve({ startedAt: Date.now() });
++        startPromise.then((timer) => window.UMP_TEST_CHANNEL.paper(test.id).then((data) => {
++          test.startedAt = timer.startedAt;
++          if (data && (data.selfEvaluate || (data.test && data.test.kind === "paper-test"))) startPaperTest(test, data, player);
++          else startChannelWebTest(test, data, player);
++        })).catch((error) => {
+           player.innerHTML = "<h3>" + escapeHtml(test.title) + "</h3><p class='muted'>" + escapeHtml(error.message || "The paper could not be loaded") + "</p>";
+         });
++      };
++      if (test.durationMin && !test.startedAt) {
++        player.innerHTML = "<h3>" + escapeHtml(test.title) + "</h3><p class='muted'>Your timer begins when you start. You have " + test.durationMin + " minutes.</p><button type='button' class='btn-primary sm' id='start-timed-test'>Start Test</button>";
++        $("#start-timed-test").onclick = begin;
++      } else begin();
+       return;
+     }
+     player.innerHTML = "<h3>" + escapeHtml(test.title) + "</h3><p class='muted'>" + escapeHtml(test.subject) + " · " + test.durationMin + " min · " + test.maxMarks + " marks</p>"
+@@ -1547,6 +1549,16 @@ const LIVE_QUIZ_ENABLED = true;
+         </div>
+       `;
+ 
++      if (meta.durationMinutes) {
++        const startedAt = Number(test.startedAt || Date.now());
++        player.insertAdjacentHTML('afterbegin', "<div class='card' style='padding:12px;margin-bottom:12px;'><b id='paper-test-clock'></b> <button type='button' class='btn-primary sm' id='paper-end-test' style='float:right;'>End Test</button></div>");
++        const clock = player.querySelector('#paper-test-clock');
++        const updateClock = () => { const used = Math.max(0, Math.floor((Date.now() - startedAt) / 1000)); const limit = Number(meta.durationMinutes) * 60; const left = Math.max(0, limit - used); if (clock) clock.textContent = left ? 'Time left: ' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') : 'Time is up · overtime ' + Math.floor((used - limit) / 60) + ':' + String((used - limit) % 60).padStart(2, '0'); };
++        updateClock();
++        const tick = setInterval(updateClock, 1000);
++        player.querySelector('#paper-end-test').onclick = () => window.UMP_TEST_CHANNEL.end(test.testId || test.id).then(() => { clearInterval(tick); if (clock) clock.textContent = 'Test ended · ' + clock.textContent; const button = player.querySelector('#paper-end-test'); if (button) { button.disabled = true; button.textContent = 'Test Ended'; } }).catch((error) => { if (clock) clock.textContent = error.message || 'Could not end test'; });
++      }
++
+       // Setup Viewer Button
+       player.querySelectorAll('.test-viewer-btn').forEach(btn => {
+          btn.onclick = () => {
+@@ -1655,7 +1667,15 @@ const LIVE_QUIZ_ENABLED = true;
+     const meta = (data && data.test) || {};
+     const questions = (data && data.questions) || [];
+     const mentorRemarkHtml = renderMentorRemark(meta.mentorRemark || test.mentorRemark);
+-    const startedAt = Date.now();
++    const startedAt = Number(test.startedAt || Date.now());
++    if (meta.durationMinutes) {
++      player.insertAdjacentHTML('afterbegin', "<div class='card' style='padding:12px;margin-bottom:12px;'><b id='test-elapsed-clock'>Time used: 0:00</b> <button type='button' class='btn-primary sm' id='end-timed-test' style='float:right;'>End Test</button></div>");
++      const clock = $("#test-elapsed-clock");
++      const updateClock = () => { if (clock) { const used = Math.max(0, Math.floor((Date.now() - startedAt) / 1000)); const limit = Number(meta.durationMinutes || test.durationMin || 0) * 60; const left = Math.max(0, limit - used); clock.textContent = left ? 'Time left: ' + Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0') : 'Time is up · overtime ' + Math.floor((used - limit) / 60) + ':' + String((used - limit) % 60).padStart(2, '0'); } };
++      updateClock();
++      const tick = setInterval(updateClock, 1000);
++      $("#end-timed-test").onclick = () => window.UMP_TEST_CHANNEL.end(test.id).then(() => { clearInterval(tick); if (clock) clock.textContent = 'Test ended · ' + clock.textContent; const b = $("#end-timed-test"); if (b) { b.disabled = true; b.textContent = 'Test Ended'; } }).catch((e) => { if (clock) clock.textContent = e.message || 'Could not end test'; });
++    }
+     if (!questions.length) {
+       player.innerHTML = "<h3>" + escapeHtml(test.title) + "</h3><p class='muted'>No questions have been published for this test yet.</p>";
+       return;
+diff --git a/mobile/src/screens/MentorTestScreen.tsx b/mobile/src/screens/MentorTestScreen.tsx
+index d3ca0fa..690c59d 100644
+--- a/mobile/src/screens/MentorTestScreen.tsx
++++ b/mobile/src/screens/MentorTestScreen.tsx
+@@ -24,6 +24,9 @@ import type { RootStackParamList } from '../navigation/types';
+ import {
+   fetchPdfBase64,
+   getPaperMeta,
++  getMentorTestTimer,
++  startMentorTest,
++  endMentorTest,
+   MAX_UPLOAD_BYTES,
+   submitMcqAnswers,
+   submitSelfMarks,
+@@ -107,6 +110,16 @@ export const MentorTestScreen = () => {
+   const viewerReady = useRef(false);
+ 
+   const [answers, setAnswers] = useState<Record<string, string>>({});
++  const [timerStartedAt, setTimerStartedAt] = useState<number | null>(null);
++  const [timerEndedAt, setTimerEndedAt] = useState<number | null>(null);
++  const [elapsedSeconds, setElapsedSeconds] = useState(0);
++  const [timerBusy, setTimerBusy] = useState(false);
++
++  useEffect(() => {
++    if (!timerStartedAt || timerEndedAt) return;
++    const timer = setInterval(() => setElapsedSeconds(Math.max(0, Math.floor((Date.now() - timerStartedAt) / 1000))), 1000);
++    return () => clearInterval(timer);
++  }, [timerStartedAt, timerEndedAt]);
+ 
+   // Elapsed-seconds ticker so students can tell a slow upload is still alive.
+   useEffect(() => {
+@@ -128,9 +141,12 @@ export const MentorTestScreen = () => {
+     setAnswers({});
+     (async () => {
+       try {
+-        const m = await getPaperMeta(testId);
++        const [m, timer] = await Promise.all([getPaperMeta(testId), getMentorTestTimer(testId)]);
+         if (!alive) return;
+         setMeta(m);
++        setTimerStartedAt(timer.startedAt);
++        setTimerEndedAt(timer.endedAt);
++        setElapsedSeconds(timer.elapsedSeconds);
+         setEvaluated(m.previousEvaluation || null);
+         setError(m.previousEvaluationUnavailable ? 'Previous submission status could not be checked. Reopen this test to retry; you do not need to upload again just to check its status.' : '');
+       } catch (e) {
+@@ -272,6 +288,35 @@ export const MentorTestScreen = () => {
+     }
+   };
+ 
++  const onStartTest = async () => {
++    if (timerBusy || timerStartedAt) return;
++    setTimerBusy(true);
++    setError('');
++    try {
++      const started = await startMentorTest(testId);
++      setTimerStartedAt(started.startedAt);
++      setElapsedSeconds(started.elapsedSeconds);
++    } catch (e) {
++      setError(e instanceof Error ? e.message : 'Could not start the test.');
++    } finally {
++      setTimerBusy(false);
++    }
++  };
++
++  const onEndTest = async () => {
++    if (timerBusy || !timerStartedAt || timerEndedAt) return;
++    setTimerBusy(true);
++    try {
++      const ended = await endMentorTest(testId);
++      setTimerEndedAt(ended.endedAt);
++      setElapsedSeconds(ended.elapsedSeconds);
++    } catch (e) {
++      setError(e instanceof Error ? e.message : 'Could not end the test.');
++    } finally {
++      setTimerBusy(false);
++    }
++  };
++
+   const feedViewer = async () => {
+     const wv = viewerRef.current;
+     const b64 = viewer?.b64;
+@@ -298,6 +343,16 @@ export const MentorTestScreen = () => {
+             </Text>
+           </View>
+ 
++          {meta?.durationMinutes ? (
++            <Card style={styles.card}>
++              <Text style={styles.instructions}>
++                {timerEndedAt ? 'Test ended' : timerStartedAt ? (elapsedSeconds < Number(meta.durationMinutes || 0) * 60 ? `Time left: ${Math.floor((Number(meta.durationMinutes) * 60 - elapsedSeconds) / 60)}m ${(Number(meta.durationMinutes) * 60 - elapsedSeconds) % 60}s` : `Time is up · overtime ${Math.floor((elapsedSeconds - Number(meta.durationMinutes) * 60) / 60)}m ${(elapsedSeconds - Number(meta.durationMinutes) * 60) % 60}s`) : `Time limit: ${meta.durationMinutes} minutes`}
++              </Text>
++              {!timerStartedAt ? <PrimaryButton label={timerBusy ? 'Starting…' : 'Start Test'} onPress={() => void onStartTest()} disabled={timerBusy} /> : null}
++              {timerStartedAt && !timerEndedAt ? <PrimaryButton label={timerBusy ? 'Ending…' : 'End Test'} variant="secondary" onPress={() => void onEndTest()} disabled={timerBusy} /> : null}
++            </Card>
++          ) : null}
++
+           {meta?.mentorRemark ? (
+             <Card style={styles.mentorRemarkCard}>
+               <View style={styles.mentorRemarkHeading}>
+@@ -312,6 +367,10 @@ export const MentorTestScreen = () => {
+ 
+           {loading ? (
+             <Card style={styles.card}><ActivityIndicator color={colors.primary} /></Card>
++          ) : meta?.durationMinutes && !timerStartedAt && !evaluated ? (
++            <Card style={styles.card}>
++              <Text style={styles.instructions}>Tap Start Test when you are ready. Your personal timer begins then.</Text>
++            </Card>
+           ) : evaluated ? (
+             <Card style={styles.evalCard}>
+               <Text style={styles.evalTitle}>✅ Test Evaluated</Text>
+diff --git a/mobile/src/services/mentorTests.ts b/mobile/src/services/mentorTests.ts
+index d17368c..ce46a55 100644
+--- a/mobile/src/services/mentorTests.ts
++++ b/mobile/src/services/mentorTests.ts
+@@ -116,6 +116,23 @@ export async function listMentorTests(): Promise<MentorTest[]> {
+   }));
+ }
+ 
++export async function startMentorTest(testId: string): Promise<{ startedAt: number; durationMinutes: number; elapsedSeconds: number }> {
++  const c = await creds();
++  return postJson(`${PYTHON_BACKEND}/api/student-tests/start`, { ...c, testId });
++}
++
++export async function endMentorTest(testId: string): Promise<{ endedAt: number; elapsedSeconds: number }> {
++  const c = await creds();
++  return postJson(`${PYTHON_BACKEND}/api/student-tests/end`, { ...c, testId });
++}
++
++export async function getMentorTestTimer(testId: string): Promise<{ startedAt: number | null; endedAt: number | null; elapsedSeconds: number }> {
++  const c = await creds();
++  const listing = await postJson(`${PYTHON_BACKEND}/api/student-tests/list`, c, 8000);
++  const row = Array.isArray(listing?.tests) ? listing.tests.find((item: any) => String(item.testId) === testId) : null;
++  return { startedAt: row?.startedAt ?? null, endedAt: row?.endedAt ?? null, elapsedSeconds: Number(row?.elapsedSeconds || 0) };
++}
++
+ export async function getPaperMeta(testId: string): Promise<PaperMeta> {
+   const c = await creds();
+   const data = await postJson(`${PYTHON_BACKEND}/api/student-tests/paper`, { ...c, testId });
+diff --git a/web-tests.js b/web-tests.js
+index ca9cc32..9524f90 100644
+--- a/web-tests.js
++++ b/web-tests.js
+@@ -33,6 +33,9 @@
+       hasPaper: !!item.hasPaper,
+       status: item.status || "open",
+       attempted: !!item.attempted,
++      startedAt: item.startedAt || null,
++      endedAt: item.endedAt || null,
++      elapsedSeconds: Number(item.elapsedSeconds || 0),
+       lastScore: item.lastScore,
+       lastTotal: item.lastTotal,
+       instructions: item.instructions || "",
+@@ -66,6 +69,22 @@
+     });
+   }
+ 
++  function start(testId) {
++    var current = session();
++    return fetch(PYTHON_BACKEND + "/api/student-tests/start", {
++      method: "POST", headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({ studentId: current.studentId, password: current.password, testId: testId })
++    }).then(r => r.json()).then(data => { if (!data || data.detail) throw new Error(data && data.detail || "Could not start test"); return data; });
++  }
++
++  function end(testId) {
++    var current = session();
++    return fetch(PYTHON_BACKEND + "/api/student-tests/end", {
++      method: "POST", headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({ studentId: current.studentId, password: current.password, testId: testId })
++    }).then(r => r.json()).then(data => { if (!data || data.detail) throw new Error(data && data.detail || "Could not end test"); return data; });
++  }
++
+   function paper(testId) {
+     var current = session();
+     return fetch(PYTHON_BACKEND + "/api/student-tests/paper", {
+@@ -131,6 +150,8 @@
+     paper: paper,
+     submit: submit,
+     submitMarks: submitMarks,
++    start: start,
++    end: end,
+     tests: function () { return state.tests; },
+     apiBase: function() { return PYTHON_BACKEND; }
+   };

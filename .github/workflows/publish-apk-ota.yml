@@ -49,6 +49,8 @@ jobs:
           fi
           git apply "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-live-quiz.patch"
           echo "Applied student-live-quiz.patch"
+          git apply "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-test-timer.patch"
+          echo "Applied student-test-timer.patch"
 
       - uses: actions/setup-node@v4
         with:

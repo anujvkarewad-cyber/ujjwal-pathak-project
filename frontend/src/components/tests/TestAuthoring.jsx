@@ -505,7 +505,7 @@ export default function TestAuthoring({ scopedBatch, scopedGroup } = {}) {
               <input type="datetime-local" className={inputCls} value={form.window_end} onChange={(e) => set('window_end', e.target.value)} />
             </Field>
 
-            <Field label="Duration (minutes)">
+            <Field label="Duration per student (minutes)" hint="The countdown starts separately when each student taps Start Test.">
               <input type="number" min="1" max="600" className={inputCls} value={form.duration_minutes} onChange={(e) => set('duration_minutes', e.target.value)} />
             </Field>
 

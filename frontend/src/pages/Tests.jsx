@@ -498,7 +498,12 @@ function Submissions({ scopedStudentIds } = {}) {
                         </div>
                       )}
                     </td>
-                    <td className="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">{fmtDate(e.at)}</td>
+                    <td className="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">
+                      <div>{fmtDate(e.at)}</div>
+                      {Number.isFinite(Number(e.durationSeconds)) && Number(e.durationSeconds) > 0 ? (
+                        <div className="mt-1 inline-flex items-center gap-1 text-slate-400"><Timer className="w-3 h-3" />{Math.floor(Number(e.durationSeconds) / 60)}m {Number(e.durationSeconds) % 60}s</div>
+                      ) : null}
+                    </td>
                   </tr>
                 );
               })}
