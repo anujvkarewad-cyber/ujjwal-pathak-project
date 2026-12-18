@@ -373,8 +373,10 @@ async def list_tests(body: StudentLogin):
         extra = access_lib.credit_for(lockouts, test)
         view = access_lib.shifted_view(test, extra)
         state = window_state(view, now)
-        late_upload_allowed = bool(
-            (test.get("kind") or "mcq-test") == "paper-test" and unlock and not upload
+        is_paper_test = (test.get("kind") or "mcq-test") == "paper-test"
+        late_upload_allowed = bool(is_paper_test and unlock and not upload)
+        answer_upload_allowed = bool(
+            is_paper_test and not upload and (state == "open" or late_upload_allowed)
         )
         items.append({
             "testId": tid,
@@ -399,6 +401,7 @@ async def list_tests(body: StudentLogin):
             "hasPaper": bool(test.get("paper_url")),
             "status": "open" if late_upload_allowed else state,
             "lateUploadAllowed": late_upload_allowed,
+            "answerUploadAllowed": answer_upload_allowed,
             "answerUploadedAt": upload.get("createdAt") if upload else None,
             "attempted": bool(previous),
             "startedAt": session.get("startedAt") if session else None,
@@ -528,6 +531,7 @@ async def paper(body: PaperRequest):
             "markingSchemeUrl": direct_download_url(test.get("marking_scheme_url") or ""),
             "status": "open" if late_upload_allowed else state,
             "lateUploadAllowed": late_upload_allowed,
+            "answerUploadAllowed": state == "open" or late_upload_allowed,
             "answerUploadedAt": answer_upload.get("createdAt") if answer_upload else None,
             # The reopened student may upload once; everybody else remains in the
             # unchanged read-only flow after the original window closes.

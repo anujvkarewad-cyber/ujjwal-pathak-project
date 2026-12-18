@@ -19,9 +19,10 @@ test("web uploads carry test ID and display closed-window state", async () => {
   assert.match(app, /X-Test-Id/);
   assert.match(app, /meta\.readOnly === true \|\| meta\.status === 'closed'/);
   assert.match(app, /meta\.lateUploadAllowed !== true/);
-  assert.match(app, /test\.lateUploadAllowed \? .*Upload answer sheet/);
+  assert.match(app, /test\.answerUploadAllowed \? .*Upload answer sheet/);
   assert.match(app, /data-test-upload/);
   assert.match(channel, /lateUploadAllowed: item\.lateUploadAllowed === true/);
+  assert.match(channel, /answerUploadAllowed: item\.answerUploadAllowed === true/);
   assert.match(app, /data\?\.detail \|\| data\?\.error/);
   assert.match(relay, /\/api\/student-tests\/upload/);
   assert.match(
