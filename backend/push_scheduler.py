@@ -25,7 +25,7 @@ from datetime import date, datetime, timedelta
 from typing import Awaitable, Callable, Optional
 from zoneinfo import ZoneInfo
 
-from db import DASHBOARD_STUDENTS, DEVICE_TOKENS, PUSH_JOBS, get_db
+from db import ANALYTICS_TEST_HISTORY, DASHBOARD_STUDENTS, DEVICE_TOKENS, MENTOR_TESTS, PUSH_JOBS, get_db
 import push as push_service
 import behavior_push
 from week_window import week_start
@@ -34,6 +34,10 @@ logger = logging.getLogger("push.scheduler")
 IST = ZoneInfo("Asia/Kolkata")
 TICK_SECONDS = 60
 STARTUP_DELAY_SECONDS = 15
+# How long after `window_end` a test still counts as "just closed". Covers a restart
+# or a skipped tick without re-announcing yesterday's tests. One day is deliberately
+# short: a student who needs the paper finds it in the list anyway.
+CATCH_UP_MINUTES = 60 * 24
 
 # Nothing may fire between midnight and 07:00 IST. Every job guards with an hour
 # FLOOR ("run once the hour has come"), so a tick that is still running when the
@@ -219,7 +223,78 @@ async def _job_weekly_report(now: datetime) -> None:
     )
 
 
+async def _job_test_window_closed(now: datetime) -> None:
+    """Tell a student the moment their test window closes.
+
+    A closed test deliberately stays in the list so the paper can still be read
+    (owner, 14-Dec-2026), which means the deadline passes silently unless somebody
+    says so. This is that somebody: the first tick after `window_end` sends one
+    message per test to the students who were in the audience and did NOT submit.
+
+    Rules, so this can never become spam:
+      * one claim per (test, day) - a restart or a second instance cannot send twice;
+      * a test that closed before `started` is skipped, so shipping this does not
+        suddenly notify students about every old test on the books;
+      * only students in the test's own audience, and only those with no attempt;
+      * quiet hours still apply - the tick loop returns before any job runs.
+    """
+    if not push_service.configured():
+        return
+
+    # How far back a window may have closed for this tick to still consider it "just
+    # closed". Wide enough that a restart or a skipped tick catches up, narrow enough
+    # that yesterday's tests are not re-announced.
+    catch_up = timedelta(minutes=CATCH_UP_MINUTES)
+    today = now.date().isoformat()
+    db = get_db()
+
+    for test in await db[MENTOR_TESTS].find({"published": True}, {"_id": 0}).to_list(500):
+        end_raw = str(test.get("window_end") or "").strip()
+        if not end_raw:
+            continue  # always open: no deadline, so nothing closes
+        try:
+            end = datetime.strptime(end_raw[:16], "%Y-%m-%dT%H:%M").replace(tzinfo=IST)
+        except ValueError:
+            logger.warning("test %s has an unreadable window_end (%r)", test.get("testId"), end_raw)
+            continue
+        if end > now or end < now - catch_up:
+            continue
+
+        tid = str(test.get("testId") or "").strip()
+        if not tid:
+            continue
+        if not await _claim(f"test-closed-{tid}-{today}"):
+            continue
+
+        # Who aced it already? Anyone with an attempt for this test is left alone.
+        tried = {
+            str(row.get("studentId") or "").strip().upper()
+            for row in await db[ANALYTICS_TEST_HISTORY].find(
+                {"testId": tid}, {"_id": 0, "studentId": 1}
+            ).to_list(5000)
+        }
+        audience = [sid for sid in await push_service.matches_test_audience(test) if sid not in tried]
+        if not audience:
+            logger.info("test %s closed: everyone submitted, nothing to send", tid)
+            continue
+
+        title = test.get("title") or "Test"
+        sent = await push_service.push_to_students(
+            audience,
+            "Test window band ho gayi",
+            f"{title} ki window band ho gayi. Question paper ab bhi khulega - "
+            f"padh sakte ho, par marks ab submit nahi kar sakte.",
+            link="tests",
+            tag=f"test-closed-{tid}",
+        )
+        logger.info(
+            "test %s closed at %s: %s/%s students notified (%s had not submitted)",
+            tid, end_raw, sent, len(audience), len(audience),
+        )
+
+
 _JOBS: tuple[Callable[[datetime], Awaitable[None]], ...] = (
+    _job_test_window_closed,
     _job_streak_reminder,
     _job_rank_refresh,
     _job_weekly_report,

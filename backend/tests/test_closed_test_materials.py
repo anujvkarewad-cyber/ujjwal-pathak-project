@@ -16,7 +16,7 @@ def _run(coro):
 
 
 def _iso(stamp):
-    return stamp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M")
+    return stamp.astimezone(timezone.utc).isoformat(timespec="minutes")
 
 
 def _test(test_id, title, now, *, start_delta=-2, end_delta=-1, batch=BATCH, group=GROUP, **fields):
@@ -36,7 +36,7 @@ def _test(test_id, title, now, *, start_delta=-2, end_delta=-1, batch=BATCH, gro
     }
 
 
-def test_closed_tests_stay_listed_but_only_their_paper_pair_enters_materials(client, mentor_headers):
+def test_closed_tests_stay_listed_but_only_their_paper_pair_enters_materials(client, mentor_headers, monkeypatch):
     imported = client.post(
         "/api/student-auth/import",
         headers=mentor_headers,
@@ -135,6 +135,41 @@ def test_closed_tests_stay_listed_but_only_their_paper_pair_enters_materials(cli
         assert {row["category"] for row in pair} == {"Mentor Tests"}
     answer_key = next(row for row in rows if row["testId"] == "CLOSED-SUBMITTED" and row["materialType"] == "answer-paper")
     assert answer_key["textContent"] == "Answer key: debit the asset account."
+
+    question_paper = next(row for row in rows if row["testId"] == "CLOSED-SUBMITTED" and row["materialType"] == "question-paper")
+    assert question_paper["fileId"] == "qp-submitted"
+
+    class DriveResponse:
+        status_code = 200
+        headers = {"Content-Type": "application/pdf"}
+
+        def iter_content(self, chunk_size=0):
+            yield b"%PDF-1.7\nclosed test paper\n%%EOF"
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("routers.notes_inbox._drive_headers", lambda: {"Authorization": "Bearer test"})
+    monkeypatch.setattr("routers.student_dashboard.requests.get", lambda *args, **kwargs: DriveResponse())
+
+    # The closed QP has to be present in the visible virtual material rows and
+    # can then be streamed by the protected PDF endpoint.
+    closed_pdf = client.get("/api/student-dashboard/notes/file/qp-submitted", headers=student_headers)
+    assert closed_pdf.status_code == 200, closed_pdf.text
+    assert closed_pdf.content.startswith(b"%PDF-")
+
+    # Tests screen QPs must also open during an active window, before they are
+    # added to the closed-test Materials list.
+    active_pdf = client.get("/api/student-dashboard/notes/file/qp-open", headers=student_headers)
+    assert active_pdf.status_code == 200, active_pdf.text
+    assert active_pdf.content.startswith(b"%PDF-")
+    active_answer_sheet = client.get("/api/student-dashboard/notes/file/as-open", headers=student_headers)
+    assert active_answer_sheet.status_code == 200, active_answer_sheet.text
+    assert active_answer_sheet.content.startswith(b"%PDF-")
+
+    # An attachment from another group remains hidden.
+    hidden_pdf = client.get("/api/student-dashboard/notes/file/qp-other-group", headers=student_headers)
+    assert hidden_pdf.status_code == 404
 
 
 def test_materials_respects_the_student_makeup_shift_before_releasing_papers(client, mentor_headers):
@@ -236,3 +271,106 @@ def test_new_test_materials_appear_under_the_chapter_selected_at_creation(client
     rows = [row for row in materials.json()["result"] if row.get("testId") == test["testId"]]
     assert {row["chapter"] for row in rows} == {chapter}
     assert {row["materialType"] for row in rows} == {"question-paper", "answer-paper"}
+
+
+# --------------------------------------------------------------------------- #
+# a closed window still shows the paper (owner, 14-Dec-2026)
+# --------------------------------------------------------------------------- #
+def test_closed_test_still_serves_its_question_paper_read_only(client, mentor_headers, monkeypatch):
+    """Closing the window stops the attempt, not the reading.
+
+    The closed test deliberately stays in the student's list. Before, that entry opened
+    a 409 wall - the list advertised a test whose paper could not be opened. Now the
+    paper is served with readOnly=true so the client can render it without an attempt
+    form, while the deadline still governs marking.
+    """
+    imported = client.post(
+        "/api/student-auth/import",
+        headers=mentor_headers,
+        json={"students": [{
+            "studentId": STUDENT_ID,
+            "password": PASSWORD,
+            "studentName": "Closed Window Fixture",
+            "attempt": "Jan 2027",
+            "batch": BATCH,
+            "group": GROUP,
+        }]},
+    )
+    assert imported.status_code == 200, imported.text
+    now = datetime.now(timezone.utc)
+
+    async def seed():
+        db = get_db()
+        await db[MENTOR_TESTS].insert_one(_test(
+            "CLOSED-PAPER-OPEN", "AS 13 closed but readable", now,
+            paper_url="https://drive.google.com/file/d/qp-closed/view",
+            answer_sheet_url="https://drive.google.com/file/d/as-closed/view",
+        ))
+
+    _run(seed())
+
+    listed = client.post("/api/student-tests/list", json={"studentId": STUDENT_ID, "password": PASSWORD})
+    assert listed.status_code == 200, listed.text
+    item = next(row for row in listed.json()["tests"] if row["testId"] == "CLOSED-PAPER-OPEN")
+    assert item["status"] == "closed"
+    # the list carries the link up front, so a closed card needs no second round trip
+    assert "qp-closed" in item["paperUrl"]
+    assert "as-closed" in item["answerSheetUrl"]
+
+    paper = client.post(
+        "/api/student-tests/paper",
+        json={"studentId": STUDENT_ID, "password": PASSWORD, "testId": "CLOSED-PAPER-OPEN"},
+    )
+    assert paper.status_code == 200, paper.text
+    body = paper.json()
+    assert body["test"]["readOnly"] is True
+    assert body["test"]["status"] == "closed"
+    assert "qp-closed" in body["test"]["paperUrl"]
+    assert "as-closed" in body["test"]["answerSheetUrl"]
+
+
+def test_open_test_paper_is_not_read_only(client, mentor_headers, monkeypatch):
+    """readOnly must mean "window closed", never leak onto a live test."""
+    imported = client.post(
+        "/api/student-auth/import",
+        headers=mentor_headers,
+        json={"students": [{
+            "studentId": STUDENT_ID,
+            "password": PASSWORD,
+            "studentName": "Closed Window Fixture",
+            "attempt": "Jan 2027",
+            "batch": BATCH,
+            "group": GROUP,
+        }]},
+    )
+    assert imported.status_code == 200, imported.text
+    now = datetime.now(timezone.utc)
+
+    async def seed():
+        db = get_db()
+        await db[MENTOR_TESTS].insert_one(_test(
+            "OPEN-PAPER", "AS 14 still live", now,
+            start_delta=-1, end_delta=5,
+            paper_url="https://drive.google.com/file/d/qp-open/view",
+        ))
+
+    _run(seed())
+
+    paper = client.post(
+        "/api/student-tests/paper",
+        json={"studentId": STUDENT_ID, "password": PASSWORD, "testId": "OPEN-PAPER"},
+    )
+    assert paper.status_code == 200, paper.text
+    assert paper.json()["test"]["readOnly"] is False
+    assert paper.json()["test"]["status"] == "open"
+
+
+def test_a_test_with_no_window_is_never_finished():
+    """No window_end means always open - it must not be filed under 'Finished'."""
+    from routers.test_history import _window_finished
+
+    now = datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc)
+    assert _window_finished({"window_end": ""}, now) is False
+    assert _window_finished({}, now) is False
+    assert _window_finished({"window_end": "2026-12-13T10:00"}, now) is True
+    assert _window_finished({"window_end": "2026-12-15T10:00"}, now) is False
