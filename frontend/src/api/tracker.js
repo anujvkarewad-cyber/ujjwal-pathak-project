@@ -72,6 +72,27 @@ export const resolveMentorProofUrl = (proofUrl) => {
   return raw;
 };
 
+// Drive "view" links are not image sources. Its public thumbnail endpoint is,
+// so the profile can show a real inline preview while the link still opens the
+// original file. Non-image/protected files gracefully fall back to a file card.
+export const getProofPreviewUrl = (proofUrl) => {
+  const resolved = resolveMentorProofUrl(proofUrl);
+  if (!resolved) return '';
+  try {
+    const base = typeof window !== 'undefined' ? window.location.origin : 'http://localhost';
+    const url = new URL(resolved, base);
+    if (url.hostname === 'drive.google.com') {
+      const match = url.pathname.match(/\/file\/d\/([A-Za-z0-9_-]+)/);
+      const id = url.searchParams.get('id') || (match ? match[1] : '');
+      if (id) return `https://drive.google.com/thumbnail?id=${encodeURIComponent(id)}&sz=w800`;
+    }
+    if (/\.(?:png|jpe?g|webp|gif)(?:$|[?#])/i.test(resolved)) return resolved;
+  } catch {
+    // Invalid/private proof URLs still remain usable as ordinary links.
+  }
+  return '';
+};
+
 export const getSolvedQuestionsReport = ({ from, to, batch, group, subject, chapterId }) =>
   backendApiCall('/api/student-dashboard/solved-questions-report', {
     params: { from, to, batch, group, subject, chapterId: chapterId || undefined },
