@@ -2,7 +2,7 @@ diff --git a/app.js b/app.js
 index 049489a..063cb75 100644
 --- a/app.js
 +++ b/app.js
-@@ -1371,21 +1371,23 @@ const LIVE_QUIZ_ENABLED = true;
+@@ -1371,21 +1371,25 @@ const LIVE_QUIZ_ENABLED = true;
  
    function startWebTest(test, player) {
      if (!test) return;
