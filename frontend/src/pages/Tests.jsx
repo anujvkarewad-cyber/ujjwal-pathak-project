@@ -3,7 +3,7 @@
 // wrote himself after checking the answer key + marking scheme.
 import { useEffect, useMemo, useState } from 'react';
 import { Archive, CheckCircle2, ChevronDown, ClipboardCheck, FileSearch, PenLine, Search, ShieldAlert, Timer, Users } from 'lucide-react';
-import { fetchTestHistory, fetchTestHistoryGroups, notifyMissingSubmissions } from '@/api/tests';
+import { fetchTestHistory, fetchTestHistoryGroups, notifyMissingSubmissions, reopenMissingPaperUploads } from '@/api/tests';
 import TestAuthoring from '@/components/tests/TestAuthoring';
 import { Skeleton } from '@/components/common/Skeleton';
 import { cn } from '@/utils/format';
@@ -213,6 +213,7 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false }) {
   const [note, setNote] = useState('');
   const [status, setStatus] = useState('');
   const [openCell, setOpenCell] = useState(null);
+  const [reopenBusy, setReopenBusy] = useState(false);
   const pending = g.notSubmitted?.length || 0;
   const toggleCell = (cellKey) => setOpenCell((current) => (current === cellKey ? null : cellKey));
 
@@ -229,6 +230,17 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false }) {
     } finally {
       setBusy(false);
     }
+  };
+  const onReopenUploads = async () => {
+    if (reopenBusy || scoped) { if (scoped) setStatus('Reopen uploads from the full mentor test roster.'); return; }
+    if (!window.confirm(`Reopen answer-sheet uploads for all ${pending} students still missing? Each access closes after that student submits.`)) return;
+    setReopenBusy(true);
+    setStatus('');
+    try {
+      const res = await reopenMissingPaperUploads(g.key);
+      setStatus(`Late uploads opened for ${res?.openedCount || 0} missing students.`);
+    } catch (e) { setStatus(e?.message || 'Could not reopen uploads'); }
+    finally { setReopenBusy(false); }
   };
   const scope = g.knownAudience ? audienceGroupsText(g) : '';
   return (
@@ -324,10 +336,23 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false }) {
                 <div className="py-3 text-xs text-slate-400">This record has no test on file, so the audience cannot be worked out — only attempts are listed.</div>
               ) : pending === 0 ? (
                 <div className="py-3 text-xs text-emerald-600 dark:text-emerald-400 font-semibold">Everyone in the audience has submitted. 🎉</div>
-              ) : g.notSubmitted.map((s) => <RosterRow key={s.studentId} who={s} tone="miss" right={<span className="text-amber-600 dark:text-amber-400 font-semibold">not submitted</span>} />)}
+              ) : g.notSubmitted.map((s) => <RosterRow key={s.studentId} who={s} tone="miss" right={(
+                <div className="text-right">
+                  <span className="text-amber-600 dark:text-amber-400 font-semibold">not submitted</span>
+                  {s.answerUploadedAt ? <div className="text-[11px] text-emerald-600">Answer sheet · {fmtDate(s.answerUploadedAt)}</div> : null}
+                  {s.lateUploadOpen ? <div className="text-[11px] text-violet-600">Late upload open</div> : null}
+                </div>
+              )} />)}
             </div>
-            {g.knownAudience && pending > 0 ? (
+              {g.knownAudience && pending > 0 ? (
               <div className="mt-2 flex flex-wrap items-center gap-2">
+                {g.kind === 'paper-test' ? (
+                  <button type="button" data-testid={`reopen-uploads-${g.key}`} disabled={reopenBusy || busy}
+                    onClick={onReopenUploads}
+                    className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-60">
+                    {reopenBusy ? 'Reopening…' : `Reopen uploads for ${pending} missing`}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   data-testid={`notify-${g.key}`}

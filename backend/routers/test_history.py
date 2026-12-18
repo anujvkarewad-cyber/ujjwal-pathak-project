@@ -26,11 +26,14 @@ from db import (
     ANALYTICS_AUDIT_SYNC,
     ANALYTICS_CONSENTS,
     ANALYTICS_TEST_HISTORY,
+    ANSWER_SHEET_FILES,
+    LATE_TEST_UPLOAD_UNLOCKS,
     MENTOR_TESTS,
     STUDENT_ACCOUNTS,
     get_db,
 )
 from models import TestHistorySyncRequest
+from routers import access_events as access_lib
 import push as push_service
 from push import matches_audience  # still the rule for pushes; the sheet bucket rule below is what the rosters use
 
@@ -270,6 +273,75 @@ async def mentor_student_test_summary(student_id: str, _mentor=Depends(require_m
     return {"ok": True, "studentId": sid, **await student_test_summary(db, sid)}
 
 
+@router.post("/test-history/groups/{test_key}/reopen-uploads")
+async def reopen_missing_paper_uploads(test_key: str, claims: dict = Depends(require_mentor)):
+    """Grant a one-time, per-student late answer-sheet upload to missing students."""
+    db = get_db()
+    groups = await build_test_groups(db)
+    group = next((item for item in groups if item["key"] == test_key or item["testId"] == test_key), None)
+    if not group:
+        raise HTTPException(status_code=404, detail="Unknown test")
+    if (group.get("kind") or "") != "paper-test" or not group.get("testId"):
+        raise HTTPException(status_code=400, detail="Late uploads are only available for paper tests")
+    test = await db[MENTOR_TESTS].find_one({"testId": group["testId"], "published": True})
+    if not test or not _window_finished(test):
+        raise HTTPException(status_code=409, detail="Reopen uploads after the regular test window has closed")
+
+    from routers.student_tests import _account, window_state
+
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat(timespec="seconds")
+    opened: list[dict] = []
+    already_open: list[str] = []
+    still_open_by_deadline: list[str] = []
+    already_uploaded: list[str] = []
+    for student in group.get("uploadPending") or []:
+        sid = _clean_sid(student.get("studentId"))
+        if not sid:
+            continue
+        if await db[ANSWER_SHEET_FILES].find_one({"studentId": sid, "testId": group["testId"]}):
+            already_uploaded.append(sid)
+            continue
+        account = await _account(db, sid)
+        extra = await access_lib.makeup_minutes(db, sid, test, account)
+        personal_window = access_lib.shifted_view(test, extra)
+        if window_state(personal_window, int(now.timestamp() * 1000)) == "open":
+            still_open_by_deadline.append(sid)
+            continue
+        key = {"studentId": sid, "testId": group["testId"]}
+        old = await db[LATE_TEST_UPLOAD_UNLOCKS].find_one(key)
+        if old and old.get("status") == "open":
+            already_open.append(sid)
+            continue
+        await db[LATE_TEST_UPLOAD_UNLOCKS].update_one(
+            key,
+            {
+                "$set": {"status": "open", "reopenedAt": now_iso, "openedBy": claims.get("sub") or "mentor"},
+                "$setOnInsert": {"studentId": sid, "testId": group["testId"], "createdAt": now_iso},
+                "$inc": {"reopenCount": 1},
+            },
+            upsert=True,
+        )
+        opened.append({"studentId": sid, "studentName": student.get("studentName") or sid})
+
+    await db[ANALYTICS_AUDIT_SYNC].insert_one({
+        "at": now_iso,
+        "studentId": claims.get("sub") or "mentor",
+        "action": "paper_test_late_upload_reopen",
+        "detail": {"testId": group["testId"], "opened": [row["studentId"] for row in opened]},
+    })
+    return {
+        "ok": True,
+        "testId": group["testId"],
+        "opened": opened,
+        "openedCount": len(opened),
+        "alreadyOpen": already_open,
+        "stillOpenByDeadline": still_open_by_deadline,
+        "alreadyUploaded": already_uploaded,
+        "message": "Each newly opened student may upload one answer sheet; access closes automatically after that upload.",
+    }
+
+
 @router.get("/test-history/{student_id}")
 async def student_test_history(student_id: str, claims: dict = Depends(require_mentor)):
     db = get_db()
@@ -374,14 +446,13 @@ def _window_finished(meta: dict, now: Optional[datetime] = None) -> bool:
     disagree about which tests are done. No window_end means "always open" - a test
     without a deadline is never finished, it just keeps collecting submissions.
     """
-    end = str(meta.get("window_end") or "").strip()
-    if not end:
+    end = access_lib.as_utc(meta.get("window_end"), end_of_day=True)
+    if end is None:
         return False
-    try:
-        moment = (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M")
-    except Exception:  # noqa: BLE001 - never let a clock quirk hide tests
-        return False
-    return moment > end[:16]
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc) > end
 
 
 async def build_test_groups(db) -> list[dict]:
@@ -418,6 +489,17 @@ async def build_test_groups(db) -> list[dict]:
         tid = _clean_sid(doc.get("testId"))
         if tid:
             tests[tid] = doc
+    upload_meta: dict[tuple[str, str], dict] = {}
+    if tests:
+        async for file_doc in db[ANSWER_SHEET_FILES].find({"testId": {"$in": list(tests)}}):
+            key = (_clean_sid(file_doc.get("testId")), _clean_sid(file_doc.get("studentId")))
+            previous = upload_meta.get(key)
+            if not previous or str(file_doc.get("createdAt") or "") > str(previous.get("createdAt") or ""):
+                upload_meta[key] = file_doc
+    open_unlocks: set[tuple[str, str]] = set()
+    async for unlock in db[LATE_TEST_UPLOAD_UNLOCKS].find({"status": "open"}):
+        open_unlocks.add((_clean_sid(unlock.get("testId")), _clean_sid(unlock.get("studentId"))))
+
     accounts: dict[str, dict] = {}
     async for acc in db[STUDENT_ACCOUNTS].find(
         {}, {"_id": 0, "studentId": 1, "studentName": 1, "batch": 1, "group": 1,
@@ -539,6 +621,13 @@ async def build_test_groups(db) -> list[dict]:
             for sid in sorted(audience_sids)
             if sid not in by_sid
         ]
+        for row in missing:
+            upload_record = upload_meta.get((str(g.get("testId") or ""), row["studentId"]))
+            row["answerUploadedAt"] = upload_record.get("createdAt") if upload_record else None
+            row["lateUploadOpen"] = (str(g.get("testId") or ""), row["studentId"]) in open_unlocks
+        upload_pending = [row for row in missing if not row.get("answerUploadedAt")]
+        upload_unlocked = [row for row in upload_pending if row.get("lateUploadOpen")]
+
         submitted = []
         for sid, row in by_sid.items():
             attempts = sorted(row["entries"], key=lambda d: str(d.get("at") or ""), reverse=True)
@@ -553,6 +642,7 @@ async def build_test_groups(db) -> list[dict]:
                 "phone": row.get("phone") or "",
                 "attempts": len(attempts),
                 "lastAt": best.get("at"),
+                "answerUploadedAt": (upload_meta.get((str(g.get("testId") or ""), sid)) or {}).get("createdAt"),
                 "score": best.get("score"),
                 "total": best.get("total"),
                 "scorePct": best.get("scorePct"),
@@ -666,6 +756,8 @@ async def build_test_groups(db) -> list[dict]:
             "audienceSize": len(audience_sids) if known_audience else 0,
             "submitted": submitted,
             "notSubmitted": missing,
+            "uploadPending": upload_pending if (meta.get("kind") or "") == "paper-test" else [],
+            "lateUploadOpen": upload_unlocked if (meta.get("kind") or "") == "paper-test" else [],
             "unknownScope": unknown_scope,
             "noAccess": no_access,
             "entryCount": len(g["entries"]),

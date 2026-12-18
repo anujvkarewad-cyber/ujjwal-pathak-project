@@ -85,6 +85,41 @@ def test_upload_and_retrieve_answer_sheet(client, mentor_headers):
     assert "my-answers.pdf" in res2.headers["content-disposition"]
 
 
+def test_closed_window_rejects_upload_until_mentor_reopens(client, mentor_headers):
+    from datetime import datetime, timedelta, timezone
+    from db import LATE_TEST_UPLOAD_UNLOCKS
+
+    _seed_paper_test("PAPER-LATE")
+    _seed_student(client, mentor_headers, "UMP0010", "test-pass-123")
+    async def close_window():
+        db = get_db()
+        await db[MENTOR_TESTS].update_one(
+            {"testId": "PAPER-LATE"},
+            {"$set": {"window_end": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()}},
+        )
+    asyncio.run(close_window())
+    payload = {
+        "studentId": "UMP0010", "password": "test-pass-123", "testId": "PAPER-LATE",
+        "base64": base64.b64encode(b"late sheet").decode(), "mimeType": "application/pdf",
+    }
+    rejected = client.post("/api/student-tests/upload", json=payload)
+    assert rejected.status_code == 409
+
+    async def reopen():
+        await get_db()[LATE_TEST_UPLOAD_UNLOCKS].insert_one({
+            "studentId": "UMP0010", "testId": "PAPER-LATE", "status": "open",
+        })
+    asyncio.run(reopen())
+    accepted = client.post("/api/student-tests/upload", json=payload)
+    assert accepted.status_code == 200, accepted.text
+
+    async def assert_consumed():
+        unlock = await get_db()[LATE_TEST_UPLOAD_UNLOCKS].find_one({"studentId": "UMP0010", "testId": "PAPER-LATE"})
+        assert unlock["status"] == "submitted"
+    asyncio.run(assert_consumed())
+    assert client.post("/api/student-tests/upload", json=payload).status_code == 409
+
+
 def test_upload_rejects_wrong_password(client, mentor_headers):
     _seed_paper_test()
     _seed_student(client, mentor_headers, "UMP0002", "correct-pass")
