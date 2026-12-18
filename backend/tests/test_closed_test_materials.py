@@ -16,7 +16,7 @@ def _run(coro):
 
 
 def _iso(stamp):
-    return stamp.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M")
+    return stamp.astimezone(timezone.utc).isoformat(timespec="minutes")
 
 
 def _test(test_id, title, now, *, start_delta=-2, end_delta=-1, batch=BATCH, group=GROUP, **fields):

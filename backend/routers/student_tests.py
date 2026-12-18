@@ -195,17 +195,17 @@ def paper_submission(test: dict, self_marks: Optional[float], remarks: Optional[
 
 
 def window_state(test: dict, now_ms: int) -> str:
-    """open | upcoming | closed — plain string compare, dates are ISO-ish.
+    """Return open/upcoming/closed using the test window's actual timezone.
 
-    A student who was locked out during the window is handed a shifted copy of the
-    test (access_lib.shifted_view) instead of a second rule here, so the list, the
-    paper and the makeup flag can never disagree about their deadline."""
-    start = test.get("window_start")
-    end = test.get("window_end")
-    now_iso = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M")
-    if start and now_iso < str(start)[:16]:
+    Mentor forms submit local ``datetime-local`` values without an offset. Those
+    legacy values represent India Standard Time; explicit ISO offsets are honored.
+    """
+    now = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc)
+    start = access_lib.as_utc(test.get("window_start"))
+    end = access_lib.as_utc(test.get("window_end"), end_of_day=True)
+    if start and now < start:
         return "upcoming"
-    if end and now_iso > str(end)[:16]:
+    if end and now > end:
         return "closed"
     return "open"
 
