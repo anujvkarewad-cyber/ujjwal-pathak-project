@@ -67,27 +67,6 @@ await edit("app.js", [
   ],
 ]);
 
-await edit("web-tests.js", [
-  [
-    "web test model exposes mentor-reopened upload",
-    "      hasPaper: !!item.hasPaper,\n      status: item.status || \"open\",",
-    "      hasPaper: !!item.hasPaper,\n      lateUploadAllowed: item.lateUploadAllowed === true,\n      answerUploadAllowed: item.answerUploadAllowed === true,\n      status: item.status || \"open\",",
-  ],
-]);
-
-await edit("app.js", [
-  [
-    "web roster advertises reopened paper upload",
-    `          + "<button type='button' class='btn-primary sm' data-test='" + escapeHtml(test.id) + "' style='margin:0 8px 8px 0;'>" + escapeHtml(label) + "</button>"\n          + renderMentorRemark(test.mentorRemark)`,
-    `          + "<button type='button' class='btn-primary sm' data-test='" + escapeHtml(test.id) + "' style='margin:0 8px 8px 0;'>" + escapeHtml(label) + "</button>"\n          + (test.kind === 'paper-test' && test.answerUploadAllowed ? "<button type='button' class='btn-primary sm' data-test-upload='" + escapeHtml(test.id) + "' style='margin:0 8px 8px 0;background:#7c3aed;'>📤 Upload answer sheet</button>" : "")\n          + renderMentorRemark(test.mentorRemark)`,
-  ],
-  [
-    "reopened paper upload CTA opens upload flow",
-    `      list.querySelectorAll("[data-test]").forEach((btn) => {\n        btn.onclick = () => startWebTest(tests.find((item) => item.id === btn.dataset.test), player);\n      });`,
-    `      list.querySelectorAll("[data-test]").forEach((btn) => {\n        btn.onclick = () => startWebTest(tests.find((item) => item.id === btn.dataset.test), player);\n      });\n      list.querySelectorAll("[data-test-upload]").forEach((btn) => {\n        btn.onclick = () => startWebTest(tests.find((item) => item.id === btn.dataset.testUpload), player);\n      });`,
-  ],
-]);
-
 // The gateway relay itself must use the authoritative API. The old Apps Script
 // action does not check test windows. The backend endpoint applies window and
 // makeup-time checks before persisting the file.
