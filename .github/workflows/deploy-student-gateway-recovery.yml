@@ -45,6 +45,8 @@ jobs:
               fi
             fi
           done
+          grep -q "id='start-timed-test'" app.js
+          grep -q "Start Test" mobile/src/screens/MentorTestScreen.tsx
           node ../mentor-repo/ops/student-gateway/apply-student-test-materials.mjs app.js
           node ../mentor-repo/ops/student-gateway/enforce-test-upload-window.mjs .
 

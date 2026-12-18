@@ -55,6 +55,8 @@ jobs:
               echo "Student frontend already contains $(basename "$PATCH")."
             fi
           done
+          grep -q "id='start-timed-test'" app.js
+          grep -q "Start Test" mobile/src/screens/MentorTestScreen.tsx
           node "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/apply-student-test-materials.mjs" app.js
           node "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/enforce-test-upload-window.mjs" .
 
