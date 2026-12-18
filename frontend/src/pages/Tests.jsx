@@ -59,6 +59,16 @@ const audienceBatchesText = (g) => {
   return batches.length ? batches.join(' + ') : 'All Batches';
 };
 
+// A slow analytics or Students-sheet request must not leave the submissions tab
+// showing its loading skeleton forever. Resolve the UI request on a deadline;
+// the backend's own timeout/fallback still handles the underlying data source.
+function withDeadline(promise, ms, label) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} is taking too long. Please refresh and try again.`)), ms)),
+  ]);
+}
+
 function RosterRow({ who, tone, right, hint }) {
   return (
     <div className="flex items-start justify-between gap-3 py-1.5 border-b border-slate-100 dark:border-slate-800/60 last:border-0">
@@ -438,23 +448,38 @@ function Submissions({ scopedStudentIds } = {}) {
   const [openKey, setOpenKey] = useState(null);
   const [showFinished, setShowFinished] = useState(false);   // collapsed: past tests must not bury live ones
   const [scope, setScope] = useState({ source: 'sheet', note: '' });
+  const [groupsLoading, setGroupsLoading] = useState(true);
 
   useEffect(() => {
     let alive = true;
-    Promise.allSettled([fetchTestHistory(), fetchTestHistoryGroups()]).then(([flat, grouped]) => {
-      if (!alive) return;
-      if (flat.status === 'fulfilled') setEntries((flat.value?.entries || []).filter(e => !scopedStudentIds || scopedStudentIds.includes(e.studentId)));
-      else setError(flat.reason?.message || 'Could not load test records');
-      if (grouped.status === 'fulfilled' && Array.isArray(grouped.value?.groups)) {
-        setGroups(grouped.value.groups.map(g => scopedStudentIds ? ({ ...g, submitted: (g.submitted || []).filter(s => scopedStudentIds.includes(s.studentId)), notSubmitted: (g.notSubmitted || []).filter(s => scopedStudentIds.includes(s.studentId)), unknownScope: [] }) : g).filter(g => !scopedStudentIds || g.submitted.length || g.notSubmitted.length));
-        setScope({ source: grouped.value.scopeSource || 'sheet', note: grouped.value.scopeNote || '' });
-      } else {
-        // Grouping needs the /test-history/groups endpoint. On a backend that predates
-        // it, do not show an empty "by test" tab - fall back to the flat list.
+    setLoading(true);
+    setGroupsLoading(true);
+    setError('');
+
+    // Render the flat attempt feed as soon as it arrives; do not make it wait for
+    // audience grouping, which also reads the external Students sheet.
+    withDeadline(fetchTestHistory(), 20000, 'Student submissions')
+      .then((data) => {
+        if (alive) setEntries((data?.entries || []).filter(e => !scopedStudentIds || scopedStudentIds.includes(e.studentId)));
+      })
+      .catch((e) => { if (alive) setError(e?.message || 'Could not load test records'); })
+      .finally(() => { if (alive) setLoading(false); });
+
+    withDeadline(fetchTestHistoryGroups(), 20000, 'Submission rosters')
+      .then((data) => {
+        if (!alive) return;
+        if (!Array.isArray(data?.groups)) throw new Error('The submission roster response was invalid.');
+        setGroups(data.groups.map(g => scopedStudentIds ? ({ ...g, submitted: (g.submitted || []).filter(s => scopedStudentIds.includes(s.studentId)), notSubmitted: (g.notSubmitted || []).filter(s => scopedStudentIds.includes(s.studentId)), unknownScope: [] }) : g).filter(g => !scopedStudentIds || g.submitted.length || g.notSubmitted.length));
+        setScope({ source: data.scopeSource || 'sheet', note: data.scopeNote || '' });
+      })
+      .catch((e) => {
+        if (!alive) return;
+        setError((current) => current || e?.message || 'Could not load submission rosters');
+        // Preserve access to attempts even when the roster endpoint is unavailable.
         setMode('flat');
-      }
-      setLoading(false);
-    });
+      })
+      .finally(() => { if (alive) setGroupsLoading(false); });
+
     return () => { alive = false; };
   }, [scopedStudentIds]);
 
@@ -611,12 +636,12 @@ function Submissions({ scopedStudentIds } = {}) {
               <span>{scope.note || 'The Students sheet could not be read, so batch and group below come from the app’s own records.'}</span>
             </div>
           ) : null}
-          {loading && Array.from({ length: 3 }).map((_, i) => (
+          {groupsLoading && Array.from({ length: 3 }).map((_, i) => (
             <div key={i} className="border border-slate-200 dark:border-slate-800 rounded-xl p-4 bg-white dark:bg-slate-900">
               <Skeleton className="h-5 w-52" />
             </div>
           ))}
-          {!loading && visibleGroups.length === 0 ? (
+          {!groupsLoading && visibleGroups.length === 0 ? (
             <div className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 px-4 py-10 text-center text-sm text-slate-500">
               {groups.length === 0
                 ? 'No test submissions yet. Publish a test (or wait for students to sync their attempts) and every test will appear here with its two rosters — who submitted, who still owes one.'
