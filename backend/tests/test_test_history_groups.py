@@ -258,6 +258,30 @@ def test_falls_back_to_app_records_when_sheet_unreadable(db):
     assert payload["scopeSource"] == "accounts" and "unreadable" in payload["scopeNote"]
 
 
+def test_slow_students_sheet_does_not_block_by_test_rosters(db, monkeypatch):
+    async def slow_rows():
+        await asyncio.sleep(1)
+        return _rows(PEOPLE)
+
+    async def no_contact_lookup(_student_ids):
+        return {}
+
+    monkeypatch.setattr(student_auth, "_sheet_students_rows", slow_rows)
+    monkeypatch.setattr(test_history, "SCOPE_SHEET_READ_TIMEOUT_SEC", 0.01)
+    monkeypatch.setattr(student_auth, "lookup_contact_phones", no_contact_lookup, raising=False)
+    db.seed(
+        accounts=[_acc("UMP0201", "G2 Aniya", "Before Result Batch 2", "Group 2")],
+        tests=[_test("TST_G2", "BRB2 Group 2", "2026-10-15", "Before Result Batch 2", "Group 2")],
+        entries=[_entry("UMP0201", "G2 Aniya", "TST_G2", "BRB2 Group 2", "2026-10-15", 82)],
+    )
+
+    payload = asyncio.run(test_history.mentor_test_history_groups({"sub": "mentor"}))
+
+    assert payload["scopeSource"] == "accounts"
+    assert len(payload["groups"]) == 1
+    assert payload["groups"][0]["submitted"][0]["studentId"] == "UMP0201"
+
+
 def test_submitted_row_keeps_the_bucket_for_filtering(db):
     """A student who submitted is still shown with the group the sheet gives them."""
     _seeded(
