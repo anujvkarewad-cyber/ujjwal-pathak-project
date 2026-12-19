@@ -62,6 +62,7 @@ from group_bucket import (
 )
 
 SCOPE_TTL_SEC = 120
+SCOPE_SHEET_READ_TIMEOUT_SEC = 6.0
 _scope_cache: dict = {"at": None, "rows": {}, "ok": False}
 
 
@@ -94,7 +95,11 @@ async def _sheet_scopes() -> dict:
     try:
         from routers.student_auth import _sheet_students_rows
 
-        rows = await _sheet_students_rows()
+        # Grouping should remain available even when the external roster sheet is
+        # responsive only after its much longer general-purpose request timeout.
+        # On timeout the existing app-record fallback keeps every submitted attempt
+        # visible and marks the response scope as degraded.
+        rows = await asyncio.wait_for(_sheet_students_rows(), timeout=SCOPE_SHEET_READ_TIMEOUT_SEC)
         ok = True
         header = rows[0] if rows else []
         i_sid = _header_index(header, "student id", "studentid", "id")
