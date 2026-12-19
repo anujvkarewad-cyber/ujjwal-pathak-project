@@ -56,7 +56,7 @@ test('renders student attempts without waiting for the slower audience roster re
   await act(async () => groups.resolve({ groups: [] }));
 });
 
-test('forces Flat list when roster loading fails so filtered attempts remain visible', async () => {
+test('keeps submissions visible by test when the roster request fails', async () => {
   fetchTestHistory.mockResolvedValue({ entries: [{
     id: 'paper-1', entryId: 'paper-1', studentId: 'STU-2', studentName: 'Ravi Kulkarni',
     title: 'Paper Test', kind: 'paper-test', score: 72, total: 100, at: '2026-12-02T10:00:00Z',
@@ -71,9 +71,12 @@ test('forces Flat list when roster loading fails so filtered attempts remain vis
   await act(async () => paperFilter.click());
   await flush();
 
-  expect(container.querySelector('[data-testid="mode-flat"]')?.className).toContain('bg-slate-900');
-  expect(container.querySelector('[data-testid="mode-byTest"]')?.disabled).toBe(true);
+  expect(container.querySelector('[data-testid="mode-byTest"]')?.className).toContain('bg-slate-900');
+  expect(container.querySelector('[data-testid="mode-byTest"]')?.disabled).toBe(false);
+  const group = container.querySelector('[data-testid^="test-group-"]');
+  expect(group).not.toBeNull();
+  expect(group.textContent).toContain('Paper Test');
+  await act(async () => group.click());
   expect(container.textContent).toContain('Ravi Kulkarni');
-  expect(container.textContent).toContain('Paper Test');
-  expect(container.textContent).toContain('Submission rosters is taking too long.');
+  expect(container.textContent).toContain('Submitted attempts are shown above; missing students are not guessed.');
 });

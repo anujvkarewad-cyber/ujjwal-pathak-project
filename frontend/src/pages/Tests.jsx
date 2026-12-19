@@ -45,6 +45,54 @@ const phoneHref = (raw) => {
 // upload form. Empty means the test was published to the whole batch.
 const scopeLabel = (raw) => String(raw || '').trim() || 'All groups';
 
+// Minimal per-test groups are synthesized from the flat attempt feed if the server's
+// roster endpoint is unavailable. This keeps submitted students visible by test without
+// pretending we know who is still missing from the audience.
+function groupAttemptsByTest(entries) {
+  const byTest = new Map();
+  for (const entry of entries) {
+    const title = String(entry.title || 'Untitled test');
+    const key = String(entry.testId || `title::${title.trim().toLowerCase()}::${entry.kind || ''}`);
+    let group = byTest.get(key);
+    if (!group) {
+      group = {
+        key, testId: entry.testId || '', title, kind: entry.kind || '', subject: entry.subject || '',
+        batch: entry.batch || '', testDate: entry.testDate || entry.test_date || '',
+        knownAudience: false, audienceSize: 0, totalStudents: 0, submitted: [], notSubmitted: [],
+        unknownScope: [], outsideAudience: [], noAccess: [], groupLabels: [], entryCount: 0,
+        isFinished: false, published: false,
+      };
+      group._students = new Map();
+      byTest.set(key, group);
+    }
+    group.entryCount += 1;
+    const studentId = String(entry.studentId || '');
+    if (!studentId) continue;
+    let student = group._students.get(studentId);
+    if (!student) {
+      student = { studentId, studentName: entry.studentName || studentId, batch: entry.batch || '', groupText: entry.groupText || '', attempts: [] };
+      group._students.set(studentId, student);
+    }
+    student.attempts.push(entry);
+  }
+  return [...byTest.values()].map((group) => {
+    const submitted = [...group._students.values()].map((student) => {
+      const attempts = student.attempts.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
+      const best = attempts.find((attempt) => attempt.scorePct != null) || attempts[0];
+      return {
+        studentId: student.studentId, studentName: student.studentName, batch: student.batch,
+        groupText: student.groupText, attempts: attempts.length, lastAt: attempts[0]?.at || '',
+        score: best?.score ?? null, total: best?.total ?? null, scorePct: best?.scorePct ?? null,
+        selfMarks: !!best?.selfMarks, kind: best?.kind || group.kind,
+      };
+    });
+    delete group._students;
+    group.submitted = submitted;
+    group.totalStudents = submitted.length;
+    return group;
+  });
+}
+
 // A test can be published to several groups at once (the authoring form has checkboxes):
 // "Group 1" + "Both" is two selections, not the whole batch and not the Both bucket alone.
 // The backend resolves the same arrays, so this only formats what the roster was built from.
@@ -218,7 +266,7 @@ function CohortMatrix({ g, openCell, onToggleCell }) {
   );
 }
 
-function GroupCard({ g, open, onToggle, degraded, scoped = false }) {
+function GroupCard({ g, open, onToggle, degraded, scoped = false, rosterUnavailable = false }) {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState('');
   const [status, setStatus] = useState('');
@@ -343,7 +391,7 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false }) {
             </div>
             <div className="border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1">
               {!g.knownAudience ? (
-                <div className="py-3 text-xs text-slate-400">This record has no test on file, so the audience cannot be worked out — only attempts are listed.</div>
+                <div className="py-3 text-xs text-slate-400">{rosterUnavailable ? 'The full audience roster could not be loaded. Submitted attempts are shown above; missing students are not guessed.' : 'This record has no test on file, so the audience cannot be worked out — only attempts are listed.'}</div>
               ) : pending === 0 ? (
                 <div className="py-3 text-xs text-emerald-600 dark:text-emerald-400 font-semibold">Everyone in the audience has submitted. 🎉</div>
               ) : g.notSubmitted.map((s) => <RosterRow key={s.studentId} who={s} tone="miss" right={(
@@ -450,7 +498,7 @@ function Submissions({ scopedStudentIds } = {}) {
   const [scope, setScope] = useState({ source: 'sheet', note: '' });
   const [groupsLoading, setGroupsLoading] = useState(true);
   const [groupsUnavailable, setGroupsUnavailable] = useState(false);
-  const displayMode = groupsUnavailable ? 'flat' : mode;
+  const displayMode = mode;
 
   useEffect(() => {
     let alive = true;
@@ -480,27 +528,32 @@ function Submissions({ scopedStudentIds } = {}) {
       .catch((e) => {
         if (!alive) return;
         setError((current) => current || e?.message || 'Could not load submission rosters');
-        // Force the flat attempts view when rosters fail; do not rely on a tab state
-        // update alone, which could leave an empty by-test panel visible on mobile.
+        // Keep By test selected and build submitted-only groups from the flat feed;
+        // the missing roster must never make existing attempts disappear.
         setGroupsUnavailable(true);
-        setMode('flat');
       })
       .finally(() => { if (alive) setGroupsLoading(false); });
 
     return () => { alive = false; };
   }, [scopedStudentIds]);
 
+  const useAttemptFallback = groupsUnavailable || (groups.length === 0 && entries.length > 0);
+  const displayedGroups = useMemo(
+    () => useAttemptFallback ? groupAttemptsByTest(entries) : groups,
+    [useAttemptFallback, entries, groups],
+  );
+
   // The flat list comes from the raw attempt feed, which has no group field - borrow
-  // the labels from the grouped payload so both views say the same thing.
+  // the labels from whichever per-test payload is currently available.
   const groupsBySid = useMemo(() => {
     const m = {};
-    groups.forEach((g) => {
+    displayedGroups.forEach((g) => {
       [...(g.submitted || []), ...(g.notSubmitted || [])].forEach((r) => {
         if (r?.studentId && !m[r.studentId]) m[r.studentId] = groupOf(r) ? [groupOf(r)] : [];
       });
     });
     return m;
-  }, [groups]);
+  }, [displayedGroups]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -515,7 +568,7 @@ function Submissions({ scopedStudentIds } = {}) {
 
   const visibleGroups = useMemo(() => {
     const q = query.trim().toLowerCase();
-    return groups.filter((g) => {
+    return displayedGroups.filter((g) => {
       if (filter === 'mcq-test' && g.kind !== 'mcq-test') return false;
       if (filter === 'paper-test' && g.kind !== 'paper-test') return false;
       if (onlyPending && !(g.notSubmitted || []).length) return false;
@@ -528,9 +581,9 @@ function Submissions({ scopedStudentIds } = {}) {
         .flat().filter(Boolean).map((v) => String(v).toLowerCase());
       return hay.some((v) => v.includes(q));
     });
-  }, [groups, filter, onlyPending, query]);
+  }, [displayedGroups, filter, onlyPending, query]);
 
-  const pendingTotal = useMemo(() => groups.reduce((a, g) => a + (g.notSubmitted?.length || 0), 0), [groups]);
+  const pendingTotal = useMemo(() => displayedGroups.reduce((a, g) => a + (g.notSubmitted?.length || 0), 0), [displayedGroups]);
 
   // Two buckets, not one long list. A test whose window has closed is done: it keeps
   // its rosters (and its question paper still opens), but it must not sit between the
@@ -584,9 +637,8 @@ function Submissions({ scopedStudentIds } = {}) {
               type="button"
               data-testid={`mode-${m.key}`}
               onClick={() => setMode(m.key)}
-              disabled={groupsUnavailable && m.key === 'byTest'}
               className={cn(
-                'px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed',
+                'px-3 py-1.5 text-xs font-semibold transition-colors',
                 displayMode === m.key
                   ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
                   : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60',
@@ -610,7 +662,7 @@ function Submissions({ scopedStudentIds } = {}) {
             {f.label}
           </button>
         ))}
-        {displayMode === 'byTest' && groups.length > 0 ? (
+        {displayMode === 'byTest' && displayedGroups.length > 0 ? (
           <button
             type="button"
             onClick={() => setOnlyPending((v) => !v)}
@@ -644,14 +696,14 @@ function Submissions({ scopedStudentIds } = {}) {
               <span>{scope.note || 'The Students sheet could not be read, so batch and group below come from the app’s own records.'}</span>
             </div>
           ) : null}
-          {groupsLoading && Array.from({ length: 3 }).map((_, i) => (
+          {(groupsLoading || (useAttemptFallback && loading)) && Array.from({ length: 3 }).map((_, i) => (
             <div key={i} className="border border-slate-200 dark:border-slate-800 rounded-xl p-4 bg-white dark:bg-slate-900">
               <Skeleton className="h-5 w-52" />
             </div>
           ))}
-          {!groupsLoading && visibleGroups.length === 0 ? (
+          {!groupsLoading && !(useAttemptFallback && loading) && visibleGroups.length === 0 ? (
             <div className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 px-4 py-10 text-center text-sm text-slate-500">
-              {groups.length === 0
+              {displayedGroups.length === 0
                 ? 'No test submissions yet. Publish a test (or wait for students to sync their attempts) and every test will appear here with its two rosters — who submitted, who still owes one.'
                 : 'No test matches this filter.'}
             </div>
@@ -664,6 +716,7 @@ function Submissions({ scopedStudentIds } = {}) {
                   open={openKey === g.key}
                   scoped={!!scopedStudentIds}
                   degraded={scope.source !== 'sheet'}
+                  rosterUnavailable={useAttemptFallback}
                   onToggle={() => setOpenKey((k) => (k === g.key ? null : g.key))}
                 />
               ))}
@@ -703,6 +756,7 @@ function Submissions({ scopedStudentIds } = {}) {
                           open={openKey === g.key}
                           scoped={!!scopedStudentIds}
                           degraded={scope.source !== 'sheet'}
+                          rosterUnavailable={useAttemptFallback}
                           onToggle={() => setOpenKey((k) => (k === g.key ? null : g.key))}
                         />
                       ))}
