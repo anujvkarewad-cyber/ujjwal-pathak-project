@@ -93,6 +93,66 @@ test('keeps submissions visible by test when the roster request fails', async ()
   expect(container.textContent).toContain('Submitted attempts are shown above; missing students are not guessed.');
 });
 
+test('shows stored answer PDFs on the mentor roster', async () => {
+  fetchTestHistory.mockResolvedValue({ entries: [] });
+  fetchTestHistoryGroups.mockResolvedValue({ groups: [{
+    key: 'MT-PDF', testId: 'MT-PDF', title: 'Paper with PDF', kind: 'paper-test',
+    knownAudience: true, audienceSize: 1, totalStudents: 1, submitted: [{
+      studentId: 'STU-PDF', studentName: 'Asha Patil', attempts: 1,
+      answerSheetUrl: '/api/student-tests/answer-sheet/AS-PDF-001',
+    }], notSubmitted: [], unknownScope: [], outsideAudience: [], noAccess: [],
+  }] });
+
+  await act(async () => root.render(<Tests />));
+  await act(async () => container.querySelector('[data-testid="tab-submissions"]').click());
+  await flush();
+  const card = container.querySelector('[data-testid="test-group-MT-PDF"]');
+  await act(async () => card.click());
+
+  expect(container.querySelector('[data-testid="answer-sheet-STU-PDF"]')?.textContent).toContain('View answer PDF');
+});
+
+test('keeps window-closed tests in the finished section when the roster endpoint fails', async () => {
+  fetchTestHistory.mockResolvedValue({ entries: [{
+    id: 'entry-old', entryId: 'entry-old', testId: 'MT-OLD', studentId: 'STU-OLD',
+    studentName: 'Old Student', title: 'Closed paper', kind: 'paper-test', at: '2026-01-02T10:00:00Z',
+  }] });
+  fetchTestHistoryGroups.mockRejectedValue(new Error('roster request failed'));
+  listMentorTests.mockResolvedValue({ items: [{
+    testId: 'MT-OLD', title: 'Closed paper', kind: 'paper-test', published: true,
+    window_end: '2026-01-01T10:00:00Z',
+  }] });
+
+  await act(async () => root.render(<Tests />));
+  await act(async () => container.querySelector('[data-testid="tab-submissions"]').click());
+  await flush();
+  const finished = container.querySelector('[data-testid="toggle-finished"]');
+  expect(finished).not.toBeNull();
+  expect(finished.textContent).toContain('1 test');
+  expect(container.querySelector('[data-testid="test-group-MT-OLD"]')).toBeNull();
+  await act(async () => finished.click());
+  expect(container.textContent).toContain('Closed paper');
+});
+
+test('shows published window-closed tests with no submissions in the fallback archive', async () => {
+  fetchTestHistory.mockResolvedValue({ entries: [] });
+  fetchTestHistoryGroups.mockRejectedValue(new Error('roster request failed'));
+  listMentorTests.mockResolvedValue({ items: [{
+    testId: 'MT-CLOSED-EMPTY', title: 'Closed with no attempts', kind: 'paper-test', published: true,
+    window_end: '2026-01-01T10:00:00Z',
+  }] });
+
+  await act(async () => root.render(<Tests />));
+  await act(async () => container.querySelector('[data-testid="tab-submissions"]').click());
+  await flush();
+
+  const finished = container.querySelector('[data-testid="toggle-finished"]');
+  expect(finished).not.toBeNull();
+  expect(finished.textContent).toContain('1 test');
+  await act(async () => finished.click());
+  expect(container.textContent).toContain('Closed with no attempts');
+});
+
 test('restores published audience label when a successful roster response raced test metadata', async () => {
   fetchTestHistory.mockResolvedValue({ entries: [] });
   fetchTestHistoryGroups.mockResolvedValue({ groups: [{

@@ -2,8 +2,8 @@
 // MCQ tests arrive auto-graded; paper tests carry the marks the student
 // wrote himself after checking the answer key + marking scheme.
 import { useEffect, useMemo, useState } from 'react';
-import { Archive, CheckCircle2, ChevronDown, ClipboardCheck, FileSearch, PenLine, Search, ShieldAlert, Timer, Users } from 'lucide-react';
-import { fetchTestHistory, fetchTestHistoryGroups, notifyMissingSubmissions, reopenMissingPaperUploads } from '@/api/tests';
+import { Archive, CheckCircle2, ChevronDown, ClipboardCheck, ExternalLink, FileSearch, FileText, PenLine, Search, ShieldAlert, Timer, Users } from 'lucide-react';
+import { fetchTestHistory, fetchTestHistoryGroups, notifyMissingSubmissions, openTestAnswerSheet, reopenMissingPaperUploads } from '@/api/tests';
 import { listMentorTests } from '@/api/mentorTestsAdmin';
 import TestAuthoring from '@/components/tests/TestAuthoring';
 import { Skeleton } from '@/components/common/Skeleton';
@@ -49,6 +49,34 @@ const scopeLabel = (raw) => String(raw || '').trim() || 'All groups';
 // Minimal per-test groups are synthesized from the flat attempt feed if the server's
 // roster endpoint is unavailable. This keeps submitted students visible by test without
 // pretending we know who is still missing from the audience.
+function windowIsFinished(value) {
+  const raw = String(value || '').trim();
+  if (!raw) return false;
+  const normalized = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? `${raw}T23:59:59Z` : raw;
+  const end = new Date(normalized);
+  return Number.isFinite(end.getTime()) && Date.now() > end.getTime();
+}
+
+function fallbackGroupFromTest(meta) {
+  const batches = Array.isArray(meta?.batches) ? meta.batches : (meta?.batch ? [meta.batch] : []);
+  const buckets = Array.isArray(meta?.groups) ? meta.groups : (meta?.group ? [meta.group] : []);
+  const windowEnd = meta?.window_end || meta?.windowEnd || '';
+  return {
+    key: String(meta?.testId || `title::${String(meta?.title || '').trim().toLowerCase()}`),
+    testId: meta?.testId || '', title: meta?.title || 'Untitled test',
+    kind: meta?.kind || '', subject: meta?.subject || '', batch: meta?.batch || batches.join(' + '),
+    testDate: meta?.test_date || meta?.testDate || '',
+    audienceMetadataAvailable: true,
+    audienceBatchLabel: batches.length ? batches.join(' + ') : 'All Batches',
+    audienceBatches: batches, audienceBuckets: buckets,
+    audienceGroup: meta?.group || '', audienceLabel: buckets.join(' + ') || meta?.group || '',
+    published: !!meta?.published, knownAudience: false, audienceSize: 0, totalStudents: 0,
+    submitted: [], notSubmitted: [], unknownScope: [], outsideAudience: [], noAccess: [],
+    groupLabels: [], entryCount: 0, windowStart: meta?.window_start || meta?.windowStart || '',
+    windowEnd, isFinished: windowIsFinished(windowEnd), _students: new Map(),
+  };
+}
+
 function groupAttemptsByTest(entries, testMetadata = []) {
   const byTest = new Map();
   const normalized = (value) => String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
@@ -92,7 +120,10 @@ function groupAttemptsByTest(entries, testMetadata = []) {
         audienceLabel: buckets.length ? buckets.join(' + ') : (meta?.group || ''),
         published: !!meta?.published, knownAudience: false, audienceSize: 0, totalStudents: 0,
         submitted: [], notSubmitted: [], unknownScope: [], outsideAudience: [], noAccess: [],
-        groupLabels: [], entryCount: 0, isFinished: false,
+        groupLabels: [], entryCount: 0,
+        windowStart: meta?.window_start || meta?.windowStart || '',
+        windowEnd: meta?.window_end || meta?.windowEnd || '',
+        isFinished: windowIsFinished(meta?.window_end || meta?.windowEnd),
       };
       group._students = new Map();
       byTest.set(key, group);
@@ -107,6 +138,15 @@ function groupAttemptsByTest(entries, testMetadata = []) {
     }
     student.attempts.push(entry);
   }
+  // If the grouping API is unavailable, retain published tests even when nobody has
+  // submitted yet. This is especially important for closed-window tests: they still
+  // need to appear in the finished archive, rather than disappearing with the roster.
+  for (const meta of testMetadata) {
+    const testId = String(meta?.testId || '').trim();
+    if (!meta?.published || !testId) continue;
+    const exists = [...byTest.values()].some((group) => String(group.testId || '').trim().toLowerCase() === testId.toLowerCase());
+    if (!exists) byTest.set(testId, fallbackGroupFromTest(meta));
+  }
   return [...byTest.values()].map((group) => {
     const submitted = [...group._students.values()].map((student) => {
       const attempts = student.attempts.sort((a, b) => String(b.at || '').localeCompare(String(a.at || '')));
@@ -115,6 +155,7 @@ function groupAttemptsByTest(entries, testMetadata = []) {
         studentId: student.studentId, studentName: student.studentName, batch: student.batch,
         groupText: student.groupText, attempts: attempts.length, lastAt: attempts[0]?.at || '',
         score: best?.score ?? null, total: best?.total ?? null, scorePct: best?.scorePct ?? null,
+        answerSheetUrl: attempts.find((attempt) => attempt.answerUrl)?.answerUrl || '',
         selfMarks: !!best?.selfMarks, kind: best?.kind || group.kind,
       };
     });
@@ -143,10 +184,42 @@ const audienceBatchesText = (g) => {
 // showing its loading skeleton forever. Resolve the UI request on a deadline;
 // the backend's own timeout/fallback still handles the underlying data source.
 function withDeadline(promise, ms, label) {
-  return Promise.race([
-    promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} is taking too long. Please refresh and try again.`)), ms)),
-  ]);
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${label} is taking too long. Please refresh and try again.`)), ms);
+    Promise.resolve(promise).then(
+      (value) => { clearTimeout(timer); resolve(value); },
+      (error) => { clearTimeout(timer); reject(error); },
+    );
+  });
+}
+
+function AnswerSheetLink({ url, studentId }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  if (!url) return null;
+  const open = async (event) => {
+    // openTestAnswerSheet opens the authenticated viewer synchronously from this click.
+    event.stopPropagation();
+    setBusy(true);
+    setError('');
+    try {
+      await openTestAnswerSheet(url);
+    } catch (err) {
+      setError(err?.message || 'Could not open answer sheet.');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <span className="inline-flex flex-wrap items-center gap-2 mt-0.5">
+      <button type="button" onClick={open} disabled={busy}
+        data-testid={`answer-sheet-${studentId}`}
+        className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#2563EB] hover:underline disabled:opacity-50">
+        <FileText className="w-3 h-3" /> {busy ? 'Opening PDF…' : 'View answer PDF'} <ExternalLink className="w-3 h-3" />
+      </button>
+      {error ? <span className="text-[11px] text-rose-600">{error}</span> : null}
+    </span>
+  );
 }
 
 function RosterRow({ who, tone, right, hint }) {
@@ -174,6 +247,7 @@ function RosterRow({ who, tone, right, hint }) {
             {phoneOf(who)}
           </a>
         ) : null}
+        {who.answerSheetUrl ? <div><AnswerSheetLink url={who.answerSheetUrl} studentId={who.studentId} /></div> : null}
       </div>
       {right ? <div className="text-xs text-slate-500 whitespace-nowrap text-right shrink-0">{right}</div> : null}
     </div>
@@ -430,6 +504,7 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false, rosterUnavaila
                 <div className="text-right">
                   <span className="text-amber-600 dark:text-amber-400 font-semibold">not submitted</span>
                   {s.answerUploadedAt ? <div className="text-[11px] text-emerald-600">Answer sheet · {fmtDate(s.answerUploadedAt)}</div> : null}
+                  {s.answerSheetUrl ? <AnswerSheetLink url={s.answerSheetUrl} studentId={s.studentId} /> : null}
                   {s.lateUploadOpen ? <div className="text-[11px] text-violet-600">Late upload open</div> : null}
                 </div>
               )} />)}
@@ -928,7 +1003,7 @@ function Submissions({ scopedStudentIds } = {}) {
 
       {error ? (
         <div className="border border-rose-200 dark:border-rose-900/60 bg-rose-50/60 dark:bg-rose-500/5 rounded-lg px-4 py-3 text-sm text-rose-700 dark:text-rose-300">
-          {error} — make sure the mentor backend is running.
+          {error} {error.toLowerCase().includes('roster') ? 'Submitted attempts are still available above; refresh to retry the full roster.' : 'Please refresh to retry.'}
         </div>
       ) : null}
     </div>

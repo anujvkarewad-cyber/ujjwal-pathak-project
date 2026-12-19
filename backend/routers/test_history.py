@@ -550,14 +550,25 @@ async def build_test_groups(db) -> list[dict]:
                 tests_by_title.setdefault(title_key, []).append(doc)
     upload_meta: dict[tuple[str, str], dict] = {}
     if tests:
-        async for file_doc in db[ANSWER_SHEET_FILES].find({"testId": {"$in": list(tests)}}):
+        # Answer-sheet documents can contain legacy inline base64 data. Fetch only
+        # metadata here; pulling every PDF into the roster response made the whole
+        # submissions screen slow (or time out) as uploads accumulated.
+        async for file_doc in db[ANSWER_SHEET_FILES].find(
+            {"testId": {"$in": list(tests)}},
+            {"_id": 0, "fileId": 1, "studentId": 1, "testId": 1,
+             "createdAt": 1, "filename": 1, "mimeType": 1},
+        ):
             key = (_clean_sid(file_doc.get("testId")), _clean_sid(file_doc.get("studentId")))
             previous = upload_meta.get(key)
             if not previous or str(file_doc.get("createdAt") or "") > str(previous.get("createdAt") or ""):
                 upload_meta[key] = file_doc
     open_unlocks: set[tuple[str, str]] = set()
-    async for unlock in db[LATE_TEST_UPLOAD_UNLOCKS].find({"status": "open"}):
-        open_unlocks.add((_clean_sid(unlock.get("testId")), _clean_sid(unlock.get("studentId"))))
+    if tests:
+        async for unlock in db[LATE_TEST_UPLOAD_UNLOCKS].find(
+            {"status": "open", "testId": {"$in": list(tests)}},
+            {"_id": 0, "testId": 1, "studentId": 1},
+        ):
+            open_unlocks.add((_clean_sid(unlock.get("testId")), _clean_sid(unlock.get("studentId"))))
 
     accounts: dict[str, dict] = {}
     async for acc in db[STUDENT_ACCOUNTS].find(
@@ -692,9 +703,12 @@ async def build_test_groups(db) -> list[dict]:
             if sid not in by_sid
         ]
         for row in missing:
-            upload_record = upload_meta.get((str(g.get("testId") or ""), row["studentId"]))
+            upload_record = upload_meta.get((_clean_sid(g.get("testId")), row["studentId"]))
             row["answerUploadedAt"] = upload_record.get("createdAt") if upload_record else None
-            row["lateUploadOpen"] = (str(g.get("testId") or ""), row["studentId"]) in open_unlocks
+            row["answerSheetUrl"] = (f"/api/student-tests/answer-sheet/{upload_record['fileId']}"
+                                      if upload_record and upload_record.get("fileId") else "")
+            row["answerSheetName"] = upload_record.get("filename") if upload_record else ""
+            row["lateUploadOpen"] = (_clean_sid(g.get("testId")), row["studentId"]) in open_unlocks
         upload_pending = [row for row in missing if not row.get("answerUploadedAt")]
         upload_unlocked = [row for row in upload_pending if row.get("lateUploadOpen")]
 
@@ -702,6 +716,11 @@ async def build_test_groups(db) -> list[dict]:
         for sid, row in by_sid.items():
             attempts = sorted(row["entries"], key=lambda d: str(d.get("at") or ""), reverse=True)
             best = next((a for a in attempts if a.get("scorePct") is not None), attempts[0])
+            upload_record = upload_meta.get((_clean_sid(g.get("testId")), sid)) or {}
+            answer_sheet_url = (
+                f"/api/student-tests/answer-sheet/{upload_record['fileId']}"
+                if upload_record.get("fileId") else str(best.get("answerUrl") or "").strip()
+            )
             submitted.append({
                 "studentId": sid,
                 "studentName": row["studentName"],
@@ -712,7 +731,9 @@ async def build_test_groups(db) -> list[dict]:
                 "phone": row.get("phone") or "",
                 "attempts": len(attempts),
                 "lastAt": best.get("at"),
-                "answerUploadedAt": (upload_meta.get((str(g.get("testId") or ""), sid)) or {}).get("createdAt"),
+                "answerUploadedAt": upload_record.get("createdAt"),
+                "answerSheetUrl": answer_sheet_url,
+                "answerSheetName": upload_record.get("filename") or "",
                 "score": best.get("score"),
                 "total": best.get("total"),
                 "scorePct": best.get("scorePct"),
