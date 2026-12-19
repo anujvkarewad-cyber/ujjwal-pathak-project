@@ -305,11 +305,55 @@ async def build_test_groups(db) -> list[dict]:
             "accounts" if acc["bucket"] else "")
         accounts[sid] = acc
 
+    # Student history predates dashboard-created test IDs in some installs. Recover
+    # metadata only when the published-test catalog identifies one unambiguous match;
+    # never attach an audience based on a fuzzy/partial guess.
+    def _norm(value) -> str:
+        return " ".join(str(value or "").strip().casefold().split())
+
+    def _date(value) -> str:
+        return str(value or "").strip()[:10]
+
+    def _metadata_for(entry: dict) -> tuple[str, dict | None]:
+        entry_tid = _clean_sid(entry.get("testId"))
+        if entry_tid in tests:
+            return entry_tid, tests[entry_tid]
+        title = _norm(entry.get("title"))
+        if not title:
+            return entry_tid, None
+        candidates = [doc for doc in tests.values() if _norm(doc.get("title")) == title]
+        for field in ("kind", "subject"):
+            value = _norm(entry.get(field))
+            if value:
+                narrowed = [doc for doc in candidates if _norm(doc.get(field)) == value]
+                if narrowed:
+                    candidates = narrowed
+        date = _date(entry.get("test_date") or entry.get("testDate"))
+        if date:
+            narrowed = [doc for doc in candidates if _date(doc.get("test_date")) == date]
+            if narrowed:
+                candidates = narrowed
+        batch = _norm(entry.get("batch"))
+        if batch:
+            narrowed = [doc for doc in candidates if _norm(doc.get("batch")) == batch]
+            if narrowed:
+                candidates = narrowed
+        if len(candidates) == 1:
+            matched = candidates[0]
+            return _clean_sid(matched.get("testId")), matched
+        return entry_tid, None
+
     groups: dict[str, dict] = {}
-    for e in entries:
-        tid = _clean_sid(e.get("testId"))
+    for original in entries:
+        e = dict(original)
+        tid, meta = _metadata_for(e)
+        if meta and tid:
+            e["testId"] = tid
         key = tid or f"title::{str(e.get('title') or '').strip().lower()}"
-        groups.setdefault(key, {"testId": tid, "meta": tests.get(tid) if tid else None, "entries": []})
+        groups.setdefault(key, {"testId": tid, "meta": meta, "entries": []})
+        # Existing metadata wins; otherwise preserve the first safe match.
+        if meta and not groups[key].get("meta"):
+            groups[key]["meta"] = meta
         groups[key]["entries"].append(e)
     for tid, doc in tests.items():
         if not doc.get("published"):

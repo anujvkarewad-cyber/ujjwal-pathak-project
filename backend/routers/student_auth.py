@@ -870,7 +870,9 @@ async def _sheet_students_rows() -> list:
     from routers.notes_inbox import _google_token
 
     try:
-        token = _google_token()
+        # OAuth token refresh uses blocking requests I/O. Keep it off the event loop so
+        # the sheet read's async timeout and concurrent API requests can progress.
+        token = await asyncio.to_thread(_google_token)
     except HTTPException as exc:
         raise HTTPException(status_code=503, detail=str(exc.detail)) from exc
     except Exception as exc:

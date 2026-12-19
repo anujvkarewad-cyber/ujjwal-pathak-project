@@ -323,3 +323,29 @@ def test_outside_box_is_empty_when_audience_is_unknown(db):
     g = _one(db, "TST_ORPHAN")
     assert g["outsideAudience"] == [] and g["outsideAudienceCount"] == 0
     assert g["totalStudents"] == 1
+
+
+def test_stale_attempt_id_recovers_unique_published_test_audience(db):
+    _seeded(
+        db,
+        [_test("TST_CANONICAL", "Paper Test", "2026-10-15", "Before Result Batch 2", "Group 2")],
+        entries=[_entry("UMP0201", "G2 Aniya", "legacy-local-id", "Paper Test", "2026-10-15", 71)],
+    )
+    g = _one(db, "TST_CANONICAL")
+    assert g["knownAudience"] is True
+    assert g["audienceGroup"] == "Group 2"
+    assert g["audienceSize"] == 2
+    assert [row["studentId"] for row in g["submitted"]] == ["UMP0201"]
+    assert [row["studentId"] for row in g["notSubmitted"]] == ["UMP0202"]
+
+
+def test_ambiguous_stale_test_id_keeps_audience_unknown(db):
+    _seeded(
+        db,
+        [_test("TST_A", "Repeated Paper", "2026-10-15", "Before Result Batch 2", "Group 2"),
+         _test("TST_B", "Repeated Paper", "2026-10-15", "Before Result Batch 2", "Group 1")],
+        entries=[_entry("UMP0201", "G2 Aniya", "legacy-local-id", "Repeated Paper", "2026-10-15", 71)],
+    )
+    g = _one(db, "LEGACY-LOCAL-ID")
+    assert g["knownAudience"] is False
+    assert g["notSubmitted"] == []
