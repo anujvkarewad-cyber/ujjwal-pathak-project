@@ -2,12 +2,15 @@ import React, { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import Tests from './Tests';
 import { fetchTestHistory, fetchTestHistoryGroups } from '@/api/tests';
+import { listMentorTests } from '@/api/mentorTestsAdmin';
 
 jest.mock('@/api/tests', () => ({
   fetchTestHistory: jest.fn(),
   fetchTestHistoryGroups: jest.fn(),
   notifyMissingSubmissions: jest.fn(),
 }));
+
+jest.mock('@/api/mentorTestsAdmin', () => ({ listMentorTests: jest.fn() }));
 
 jest.mock('@/components/tests/TestAuthoring', () => () => <div>Test authoring</div>);
 
@@ -29,6 +32,7 @@ beforeEach(() => {
   root = createRoot(container);
   fetchTestHistory.mockReset();
   fetchTestHistoryGroups.mockReset();
+  listMentorTests.mockReset().mockResolvedValue({ items: [] });
 });
 
 afterEach(() => {
@@ -58,10 +62,14 @@ test('renders student attempts without waiting for the slower audience roster re
 
 test('keeps submissions visible by test when the roster request fails', async () => {
   fetchTestHistory.mockResolvedValue({ entries: [{
-    id: 'paper-1', entryId: 'paper-1', studentId: 'STU-2', studentName: 'Ravi Kulkarni',
-    title: 'Paper Test', kind: 'paper-test', score: 72, total: 100, at: '2026-12-02T10:00:00Z',
+    id: 'paper-1', entryId: 'paper-1', testId: 'legacy-paper-id', studentId: 'STU-2', studentName: 'Ravi Kulkarni',
+    title: 'Paper Test', kind: 'paper-test', subject: 'Audit', batch: 'Before Result Batch 2', score: 72, total: 100, at: '2026-12-02T10:00:00Z',
   }] });
   fetchTestHistoryGroups.mockRejectedValue(new Error('Submission rosters is taking too long.'));
+  listMentorTests.mockResolvedValue({ items: [{
+    testId: 'paper-id', title: 'Paper Test', kind: 'paper-test', subject: 'Audit',
+    batch: 'Before Result Batch 2', group: 'Group 2', groups: ['Group 2'], batches: ['Before Result Batch 2'], published: true,
+  }] });
 
   await act(async () => root.render(<Tests />));
   await act(async () => container.querySelector('[data-testid="tab-submissions"]').click());
@@ -76,6 +84,10 @@ test('keeps submissions visible by test when the roster request fails', async ()
   const group = container.querySelector('[data-testid^="test-group-"]');
   expect(group).not.toBeNull();
   expect(group.textContent).toContain('Paper Test');
+  expect(group.textContent).toContain('Group 2');
+  expect(group.textContent).toContain('Before Result Batch 2');
+  expect(group.textContent).toContain('roster unavailable');
+  expect(group.textContent).not.toContain('audience unknown');
   await act(async () => group.click());
   expect(container.textContent).toContain('Ravi Kulkarni');
   expect(container.textContent).toContain('Submitted attempts are shown above; missing students are not guessed.');

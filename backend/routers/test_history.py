@@ -131,6 +131,55 @@ def _clean_sid(value) -> str:
     return str(value or "").strip().upper()
 
 
+def _normal_test_title(value) -> str:
+    return " ".join(str(value or "").casefold().split())
+
+
+def _match_test_metadata(entry: dict, tests_by_title: dict[str, list[dict]]) -> Optional[dict]:
+    """Recover test metadata when older student attempts carry a stale test ID.
+
+    Student builds have historically sent IDs that no longer match the mentor-test
+    document. Exact title is a safe first join; when titles repeat, use matching
+    subject/date/batch fields and only accept an unambiguous best candidate.
+    """
+    candidates = tests_by_title.get(_normal_test_title(entry.get("title")), [])
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+
+    scores: list[tuple[int, dict]] = []
+    for candidate in candidates:
+        score = 0
+        subject = str(entry.get("subject") or "").strip().casefold()
+        candidate_subject = str(candidate.get("subject") or "").strip().casefold()
+        if subject and candidate_subject:
+            if subject != candidate_subject:
+                continue
+            score += 4
+
+        entry_date = str(entry.get("test_date") or entry.get("testDate") or "")[:10]
+        candidate_date = str(candidate.get("test_date") or candidate.get("testDate") or "")[:10]
+        if entry_date and candidate_date:
+            if entry_date != candidate_date:
+                continue
+            score += 2
+
+        entry_batch = str(entry.get("batch") or "").strip()
+        candidate_batches = candidate.get("batches") or candidate.get("batch") or ""
+        if entry_batch and candidate_batches:
+            if not _batch_matches(candidate_batches, entry_batch):
+                continue
+            score += 1
+        scores.append((score, candidate))
+
+    if not scores:
+        return None
+    best_score = max(score for score, _candidate in scores)
+    best = [candidate for score, candidate in scores if score == best_score]
+    return best[0] if best_score > 0 and len(best) == 1 else None
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -491,10 +540,14 @@ async def build_test_groups(db) -> list[dict]:
     entries = await db[ANALYTICS_TEST_HISTORY].find({}).sort("at", -1).to_list(None)
     sheet = await _sheet_scopes()
     tests: dict[str, dict] = {}
+    tests_by_title: dict[str, list[dict]] = {}
     async for doc in db[MENTOR_TESTS].find({}, {"_id": 0}):
         tid = _clean_sid(doc.get("testId"))
         if tid:
             tests[tid] = doc
+            title_key = _normal_test_title(doc.get("title"))
+            if title_key:
+                tests_by_title.setdefault(title_key, []).append(doc)
     upload_meta: dict[tuple[str, str], dict] = {}
     if tests:
         async for file_doc in db[ANSWER_SHEET_FILES].find({"testId": {"$in": list(tests)}}):
@@ -551,9 +604,18 @@ async def build_test_groups(db) -> list[dict]:
     groups: dict[str, dict] = {}
     for e in entries:
         tid = _clean_sid(e.get("testId"))
+        meta = tests.get(tid) if tid else None
+        if not meta:
+            meta = _match_test_metadata(e, tests_by_title)
+            if meta:
+                # Canonicalize the key so attempts with a legacy ID fold into the
+                # published test and can recover its batch/group audience.
+                tid = _clean_sid(meta.get("testId")) or tid
         key = tid or f"title::{str(e.get('title') or '').strip().lower()}"
-        groups.setdefault(key, {"testId": tid, "meta": tests.get(tid) if tid else None, "entries": []})
-        groups[key]["entries"].append(e)
+        group = groups.setdefault(key, {"testId": tid, "meta": meta, "entries": []})
+        if meta and not group.get("meta"):
+            group["meta"] = meta
+        group["entries"].append(e)
     for tid, doc in tests.items():
         if not doc.get("published"):
             continue  # an unpublished test cannot expect submissions
