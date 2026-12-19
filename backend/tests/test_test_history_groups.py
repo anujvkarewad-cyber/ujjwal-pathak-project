@@ -282,6 +282,22 @@ def test_slow_students_sheet_does_not_block_by_test_rosters(db, monkeypatch):
     assert payload["groups"][0]["submitted"][0]["studentId"] == "UMP0201"
 
 
+def test_legacy_attempt_id_matches_published_test_by_title(db):
+    """Older app builds may sync a stale test ID; the real audience still joins by title."""
+    db.seed(
+        accounts=_accounts_from_sheet(),
+        tests=[_test("TST_G2", "BRB2 Group 2", "2026-10-15", "Before Result Batch 2", "Group 2")],
+        entries=[_entry("UMP0201", "G2 Aniya", "OLD_TEST_ID", "BRB2 Group 2", "2026-10-15", 82)],
+    )
+
+    group = _one(db, "TST_G2")
+
+    assert group["knownAudience"] is True
+    assert group["audienceSize"] == 2
+    assert group["totalStudents"] == 1
+    assert [row["studentId"] for row in group["notSubmitted"]] == ["UMP0202"]
+
+
 def test_submitted_row_keeps_the_bucket_for_filtering(db):
     """A student who submitted is still shown with the group the sheet gives them."""
     _seeded(

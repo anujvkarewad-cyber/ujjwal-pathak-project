@@ -870,7 +870,9 @@ async def _sheet_students_rows() -> list:
     from routers.notes_inbox import _google_token
 
     try:
-        token = _google_token()
+        # Token refresh uses synchronous OAuth I/O; keep it off the event loop so
+        # roster deadlines and other async requests can still fire during a slow exchange.
+        token = await asyncio.to_thread(_google_token)
     except HTTPException as exc:
         raise HTTPException(status_code=503, detail=str(exc.detail)) from exc
     except Exception as exc:
@@ -983,7 +985,8 @@ async def lookup_contact_phones(student_ids: list[str]) -> dict[str, str]:
         try:
             from routers.notes_inbox import _google_token
 
-            token = _google_token()
+            # OAuth token refresh is blocking requests I/O; do not freeze the event loop.
+            token = await asyncio.to_thread(_google_token)
             url = f"https://sheets.googleapis.com/v4/spreadsheets/{CONTACT_RESPONSES_SHEET_ID}/values:batchGet"
             async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as client:
                 response = await client.get(

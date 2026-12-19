@@ -4,6 +4,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Archive, CheckCircle2, ChevronDown, ClipboardCheck, FileSearch, PenLine, Search, ShieldAlert, Timer, Users } from 'lucide-react';
 import { fetchTestHistory, fetchTestHistoryGroups, notifyMissingSubmissions, reopenMissingPaperUploads } from '@/api/tests';
+import { listMentorTests } from '@/api/mentorTestsAdmin';
 import TestAuthoring from '@/components/tests/TestAuthoring';
 import { Skeleton } from '@/components/common/Skeleton';
 import { cn } from '@/utils/format';
@@ -48,19 +49,50 @@ const scopeLabel = (raw) => String(raw || '').trim() || 'All groups';
 // Minimal per-test groups are synthesized from the flat attempt feed if the server's
 // roster endpoint is unavailable. This keeps submitted students visible by test without
 // pretending we know who is still missing from the audience.
-function groupAttemptsByTest(entries) {
+function groupAttemptsByTest(entries, testMetadata = []) {
   const byTest = new Map();
+  const normalized = (value) => String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  const metadataFor = (entry) => {
+    const id = String(entry.testId || '').trim().toLowerCase();
+    const exactId = testMetadata.find((test) => String(test.testId || '').trim().toLowerCase() === id);
+    if (exactId) return exactId;
+    const title = normalized(entry.title);
+    let candidates = testMetadata.filter((test) => normalized(test.title) === title && title);
+    if (candidates.length > 1 && entry.subject) {
+      const subject = normalized(entry.subject);
+      const sameSubject = candidates.filter((test) => normalized(test.subject) === subject);
+      if (sameSubject.length) candidates = sameSubject;
+    }
+    if (candidates.length > 1 && entry.batch) {
+      const batch = normalized(entry.batch);
+      const sameBatch = candidates.filter((test) => {
+        const batches = Array.isArray(test.batches) ? test.batches : [test.batch].filter(Boolean);
+        return batches.some((value) => normalized(value) === batch);
+      });
+      if (sameBatch.length) candidates = sameBatch;
+    }
+    return candidates.length === 1 ? candidates[0] : null;
+  };
+
   for (const entry of entries) {
     const title = String(entry.title || 'Untitled test');
-    const key = String(entry.testId || `title::${title.trim().toLowerCase()}::${entry.kind || ''}`);
+    const meta = metadataFor(entry);
+    const canonicalId = meta?.testId || entry.testId || '';
+    const key = String(canonicalId || `title::${title.trim().toLowerCase()}::${entry.kind || ''}`);
     let group = byTest.get(key);
     if (!group) {
+      const batches = Array.isArray(meta?.batches) ? meta.batches : (meta?.batch ? [meta.batch] : []);
+      const buckets = Array.isArray(meta?.groups) ? meta.groups : (meta?.group ? [meta.group] : []);
       group = {
-        key, testId: entry.testId || '', title, kind: entry.kind || '', subject: entry.subject || '',
-        batch: entry.batch || '', testDate: entry.testDate || entry.test_date || '',
-        knownAudience: false, audienceSize: 0, totalStudents: 0, submitted: [], notSubmitted: [],
-        unknownScope: [], outsideAudience: [], noAccess: [], groupLabels: [], entryCount: 0,
-        isFinished: false, published: false,
+        key, testId: canonicalId, title: meta?.title || title, kind: meta?.kind || entry.kind || '',
+        subject: meta?.subject || entry.subject || '', batch: entry.batch || meta?.batch || batches.join(' + '),
+        testDate: meta?.test_date || entry.testDate || entry.test_date || '',
+        audienceMetadataAvailable: !!meta, audienceBatchLabel: meta ? (batches.length ? batches.join(' + ') : 'All Batches') : '',
+        audienceBatches: batches, audienceBuckets: buckets, audienceGroup: meta?.group || '',
+        audienceLabel: buckets.length ? buckets.join(' + ') : (meta?.group || ''),
+        published: !!meta?.published, knownAudience: false, audienceSize: 0, totalStudents: 0,
+        submitted: [], notSubmitted: [], unknownScope: [], outsideAudience: [], noAccess: [],
+        groupLabels: [], entryCount: 0, isFinished: false,
       };
       group._students = new Map();
       byTest.set(key, group);
@@ -300,7 +332,7 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false, rosterUnavaila
     } catch (e) { setStatus(e?.message || 'Could not reopen uploads'); }
     finally { setReopenBusy(false); }
   };
-  const scope = g.knownAudience ? audienceGroupsText(g) : '';
+  const scope = g.knownAudience || g.audienceMetadataAvailable ? audienceGroupsText(g) : '';
   return (
     <div className="border border-slate-200 dark:border-slate-800 rounded-xl bg-white dark:bg-slate-900 overflow-hidden">
       <button type="button" onClick={onToggle} data-testid={`test-group-${g.key}`}
@@ -330,7 +362,7 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false, rosterUnavaila
           </div>
           <div className="text-[11px] text-slate-400 mt-0.5 truncate">
             {[g.subject, g.testDate, g.batch].filter(Boolean).join(' · ')}
-            {g.knownAudience ? ` · ${g.totalStudents} of ${g.audienceSize} submitted` : ''}
+            {g.knownAudience ? ` · ${g.totalStudents} of ${g.audienceSize} submitted` : (g.audienceMetadataAvailable ? ` · ${g.totalStudents} submitted` : '')}
             {g.unknownScope?.length ? ` · ${g.unknownScope.length} unverified` : ''}
           </div>
         </div>
@@ -340,7 +372,7 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false, rosterUnavaila
               ? <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-50 text-amber-700 dark:bg-amber-500/10 dark:text-amber-300">{pending} did not submit</span>
               : <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-50 text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300">everyone in</span>
           ) : (
-            <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">audience unknown</span>
+            <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400">{g.audienceMetadataAvailable ? 'roster unavailable' : 'audience unknown'}</span>
           )}
           <span className="text-sm font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
             {g.totalStudents}{g.knownAudience ? `/${g.audienceSize}` : ''}
@@ -487,6 +519,7 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false, rosterUnavaila
 function Submissions({ scopedStudentIds } = {}) {
   const [entries, setEntries] = useState([]);
   const [groups, setGroups] = useState([]);
+  const [fallbackTests, setFallbackTests] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [filter, setFilter] = useState('all');
@@ -505,7 +538,11 @@ function Submissions({ scopedStudentIds } = {}) {
     setLoading(true);
     setGroupsLoading(true);
     setGroupsUnavailable(false);
+    setFallbackTests([]);
     setError('');
+    const loadFallbackTests = () => withDeadline(listMentorTests(), 12000, 'Test details')
+      .then((data) => { if (alive) setFallbackTests(Array.isArray(data?.items) ? data.items : []); })
+      .catch(() => {});
 
     // Render the flat attempt feed as soon as it arrives; do not make it wait for
     // audience grouping, which also reads the external Students sheet.
@@ -524,6 +561,10 @@ function Submissions({ scopedStudentIds } = {}) {
         if (!Array.isArray(data?.groups)) throw new Error('The submission roster response was invalid.');
         setGroups(data.groups.map(g => scopedStudentIds ? ({ ...g, submitted: (g.submitted || []).filter(s => scopedStudentIds.includes(s.studentId)), notSubmitted: (g.notSubmitted || []).filter(s => scopedStudentIds.includes(s.studentId)), unknownScope: [] }) : g).filter(g => !scopedStudentIds || g.submitted.length || g.notSubmitted.length));
         setScope({ source: data.scopeSource || 'sheet', note: data.scopeNote || '' });
+        if (!data.groups.length) {
+          setGroupsUnavailable(true);
+          loadFallbackTests();
+        }
       })
       .catch((e) => {
         if (!alive) return;
@@ -531,6 +572,7 @@ function Submissions({ scopedStudentIds } = {}) {
         // Keep By test selected and build submitted-only groups from the flat feed;
         // the missing roster must never make existing attempts disappear.
         setGroupsUnavailable(true);
+        loadFallbackTests();
       })
       .finally(() => { if (alive) setGroupsLoading(false); });
 
@@ -539,8 +581,8 @@ function Submissions({ scopedStudentIds } = {}) {
 
   const useAttemptFallback = groupsUnavailable || (groups.length === 0 && entries.length > 0);
   const displayedGroups = useMemo(
-    () => useAttemptFallback ? groupAttemptsByTest(entries) : groups,
-    [useAttemptFallback, entries, groups],
+    () => useAttemptFallback ? groupAttemptsByTest(entries, fallbackTests) : groups,
+    [useAttemptFallback, entries, groups, fallbackTests],
   );
 
   // The flat list comes from the raw attempt feed, which has no group field - borrow
