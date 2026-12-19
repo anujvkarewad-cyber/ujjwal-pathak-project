@@ -115,6 +115,26 @@ def _seeded(db, tests, entries=()):
     db.seed(accounts=_accounts_from_sheet(), tests=tests, entries=entries)
 
 
+def test_submission_feeds_have_no_fixed_1000_or_2000_record_cap(db):
+    total = 2105
+    entries = [
+        _entry(f"STU{i:05d}", f"Student {i}", "TST_MANY", "Large Paper", "2026-10-15", i % 100,
+               at=f"2026-10-{(i % 28) + 1:02d}T10:00:00Z")
+        for i in range(total)
+    ]
+    db.seed(
+        tests=[_test("TST_MANY", "Large Paper", "2026-10-15", "", "")],
+        entries=entries,
+    )
+
+    flat = asyncio.run(test_history.list_test_history(None, {"sub": "mentor"}))
+    grouped = asyncio.run(test_history.build_test_groups(get_db()))
+
+    assert len(flat["entries"]) == total
+    assert grouped[0]["entryCount"] == total
+    assert grouped[0]["totalStudents"] == total
+
+
 def test_bucket_is_the_sheets_own_vocabulary():
     assert test_history._bucket("Group 1") == "Group 1"
     assert test_history._bucket("Group 2") == "Group 2"

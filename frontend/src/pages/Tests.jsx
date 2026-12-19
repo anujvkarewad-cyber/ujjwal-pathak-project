@@ -468,7 +468,9 @@ function Submissions({ scopedStudentIds } = {}) {
       .catch((e) => { if (alive) setError(e?.message || 'Could not load test records'); })
       .finally(() => { if (alive) setLoading(false); });
 
-    withDeadline(fetchTestHistoryGroups(), 20000, 'Submission rosters')
+    // The backend may refresh the authoritative Students sheet (up to 25s); allow
+    // that bounded read to finish instead of switching to Flat list prematurely.
+    withDeadline(fetchTestHistoryGroups(), 35000, 'Submission rosters')
       .then((data) => {
         if (!alive) return;
         if (!Array.isArray(data?.groups)) throw new Error('The submission roster response was invalid.');

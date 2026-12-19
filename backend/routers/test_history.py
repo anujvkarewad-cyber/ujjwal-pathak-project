@@ -14,6 +14,7 @@ Sync contract mirrors /api/progress-sync (student_sync.py):
 - Paper-test entries upsert in place per student+test (one submission,
   marks can be updated); MCQ attempts append (entry id is unique).
 """
+import asyncio
 import time
 from datetime import datetime, timezone
 from typing import Optional
@@ -185,7 +186,7 @@ async def list_test_history(
     """Mentor view: latest-first test attempts of all students (or one)."""
     db = get_db()
     query = {"studentId": student_id} if student_id else {}
-    docs = await db[ANALYTICS_TEST_HISTORY].find(query).sort("at", -1).to_list(length=1000)
+    docs = await db[ANALYTICS_TEST_HISTORY].find(query).sort("at", -1).to_list(None)
     for doc in docs:
         doc.pop("_id", None)
     return {"ok": True, "entries": docs}
@@ -345,7 +346,7 @@ async def reopen_missing_paper_uploads(test_key: str, claims: dict = Depends(req
 @router.get("/test-history/{student_id}")
 async def student_test_history(student_id: str, claims: dict = Depends(require_mentor)):
     db = get_db()
-    docs = await db[ANALYTICS_TEST_HISTORY].find({"studentId": student_id}).sort("at", -1).to_list(length=300)
+    docs = await db[ANALYTICS_TEST_HISTORY].find({"studentId": student_id}).sort("at", -1).to_list(None)
     for doc in docs:
         doc.pop("_id", None)
     return {"ok": True, "studentId": student_id, "entries": docs}
@@ -358,7 +359,7 @@ async def student_test_summary(db, student_id: str) -> dict:
         await db[ANALYTICS_TEST_HISTORY]
         .find({"studentId": sid})
         .sort("at", -1)
-        .to_list(length=300)
+        .to_list(None)
     )
     groups = await build_test_groups(db)
     meta_by_key = {
@@ -482,7 +483,7 @@ async def build_test_groups(db) -> list[dict]:
     intended. The audience now covers every selected bucket in every selected batch, and
     each one is reported separately in ``breakdown`` (batch x group).
     """
-    entries = await db[ANALYTICS_TEST_HISTORY].find({}).sort("at", -1).to_list(2000)
+    entries = await db[ANALYTICS_TEST_HISTORY].find({}).sort("at", -1).to_list(None)
     sheet = await _sheet_scopes()
     tests: dict[str, dict] = {}
     async for doc in db[MENTOR_TESTS].find({}, {"_id": 0}):
@@ -530,7 +531,9 @@ async def build_test_groups(db) -> list[dict]:
     try:
         from routers.student_auth import lookup_contact_phones
 
-        contact_phones = await lookup_contact_phones(missing_phone)
+        # Contact numbers are an optional display enhancement. Do not let a slow
+        # Google Sheets lookup hold the entire per-test roster response open.
+        contact_phones = await asyncio.wait_for(lookup_contact_phones(missing_phone), timeout=3.0)
     except Exception:  # noqa: BLE001 - a contact lookup must never blank the roster
         contact_phones = {}
     for sid, acc in accounts.items():
