@@ -449,11 +449,14 @@ function Submissions({ scopedStudentIds } = {}) {
   const [showFinished, setShowFinished] = useState(false);   // collapsed: past tests must not bury live ones
   const [scope, setScope] = useState({ source: 'sheet', note: '' });
   const [groupsLoading, setGroupsLoading] = useState(true);
+  const [groupsUnavailable, setGroupsUnavailable] = useState(false);
+  const displayMode = groupsUnavailable ? 'flat' : mode;
 
   useEffect(() => {
     let alive = true;
     setLoading(true);
     setGroupsLoading(true);
+    setGroupsUnavailable(false);
     setError('');
 
     // Render the flat attempt feed as soon as it arrives; do not make it wait for
@@ -475,7 +478,9 @@ function Submissions({ scopedStudentIds } = {}) {
       .catch((e) => {
         if (!alive) return;
         setError((current) => current || e?.message || 'Could not load submission rosters');
-        // Preserve access to attempts even when the roster endpoint is unavailable.
+        // Force the flat attempts view when rosters fail; do not rely on a tab state
+        // update alone, which could leave an empty by-test panel visible on mobile.
+        setGroupsUnavailable(true);
         setMode('flat');
       })
       .finally(() => { if (alive) setGroupsLoading(false); });
@@ -577,9 +582,10 @@ function Submissions({ scopedStudentIds } = {}) {
               type="button"
               data-testid={`mode-${m.key}`}
               onClick={() => setMode(m.key)}
+              disabled={groupsUnavailable && m.key === 'byTest'}
               className={cn(
-                'px-3 py-1.5 text-xs font-semibold transition-colors',
-                mode === m.key
+                'px-3 py-1.5 text-xs font-semibold transition-colors disabled:opacity-50 disabled:cursor-not-allowed',
+                displayMode === m.key
                   ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900'
                   : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800/60',
               )}
@@ -602,7 +608,7 @@ function Submissions({ scopedStudentIds } = {}) {
             {f.label}
           </button>
         ))}
-        {mode === 'byTest' && groups.length > 0 ? (
+        {displayMode === 'byTest' && groups.length > 0 ? (
           <button
             type="button"
             onClick={() => setOnlyPending((v) => !v)}
@@ -628,7 +634,7 @@ function Submissions({ scopedStudentIds } = {}) {
         </div>
       </div>
 
-      {mode === 'byTest' ? (
+      {displayMode === 'byTest' ? (
         <div className="space-y-2.5">
           {!loading && scope.source !== 'sheet' ? (
             <div className="flex items-start gap-2 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 px-3 py-2 text-[11px] text-amber-800 dark:text-amber-200">
@@ -708,7 +714,7 @@ function Submissions({ scopedStudentIds } = {}) {
       ) : null}
 
       {/* Table (flat list) */}
-      <div className={cn('border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden bg-white dark:bg-slate-900', mode === 'byTest' && 'hidden')}>
+      <div className={cn('border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden bg-white dark:bg-slate-900', displayMode === 'byTest' && 'hidden')}>
         <div className="overflow-x-auto">
           <table className="w-full text-sm">
             <thead>

@@ -55,3 +55,25 @@ test('renders student attempts without waiting for the slower audience roster re
 
   await act(async () => groups.resolve({ groups: [] }));
 });
+
+test('forces Flat list when roster loading fails so filtered attempts remain visible', async () => {
+  fetchTestHistory.mockResolvedValue({ entries: [{
+    id: 'paper-1', entryId: 'paper-1', studentId: 'STU-2', studentName: 'Ravi Kulkarni',
+    title: 'Paper Test', kind: 'paper-test', score: 72, total: 100, at: '2026-12-02T10:00:00Z',
+  }] });
+  fetchTestHistoryGroups.mockRejectedValue(new Error('Submission rosters is taking too long.'));
+
+  await act(async () => root.render(<Tests />));
+  await act(async () => container.querySelector('[data-testid="tab-submissions"]').click());
+  await flush();
+
+  const paperFilter = [...container.querySelectorAll('button')].find((button) => button.textContent.trim() === 'Paper tests');
+  await act(async () => paperFilter.click());
+  await flush();
+
+  expect(container.querySelector('[data-testid="mode-flat"]')?.className).toContain('bg-slate-900');
+  expect(container.querySelector('[data-testid="mode-byTest"]')?.disabled).toBe(true);
+  expect(container.textContent).toContain('Ravi Kulkarni');
+  expect(container.textContent).toContain('Paper Test');
+  expect(container.textContent).toContain('Submission rosters is taking too long.');
+});
