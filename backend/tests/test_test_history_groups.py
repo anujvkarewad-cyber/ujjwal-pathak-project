@@ -400,6 +400,35 @@ def test_outside_box_is_empty_when_audience_is_unknown(db):
     assert g["totalStudents"] == 1
 
 
+def test_submitted_student_has_authenticated_answer_pdf_url(db):
+    """Keep the uploaded answer sheet reachable from the mentor submission roster."""
+    test = _test("MT-PDF", "Paper with upload", "2026-12-10", "Before Result Batch 2", "Group 2")
+    _seeded(db, [test], [_entry("UMP0201", "G2 Aniya", "MT-PDF", "Paper with upload", "2026-12-10", 70)])
+
+    async def save_upload():
+        await get_db()["answer_sheet_files"].insert_one({
+            "fileId": "AS-PDF-001", "studentId": "UMP0201", "testId": "MT-PDF",
+            "filename": "answer.pdf", "mimeType": "application/pdf", "createdAt": "2026-12-10T12:00:00Z",
+            "data": "large inline data must not be returned in roster metadata",
+        })
+
+    asyncio.run(save_upload())
+    submitted = _one(db, "MT-PDF")["submitted"][0]
+    assert submitted["answerSheetUrl"] == "/api/student-tests/answer-sheet/AS-PDF-001"
+    assert submitted["answerSheetName"] == "answer.pdf"
+    assert submitted["answerUploadedAt"] == "2026-12-10T12:00:00Z"
+
+
+def test_legacy_answer_url_remains_available_when_file_metadata_is_missing(db):
+    test = _test("MT-LEGACY-PDF", "Legacy paper", "2026-12-10", "Before Result Batch 2", "Group 2")
+    entry = _entry("UMP0201", "G2 Aniya", "MT-LEGACY-PDF", "Legacy paper", "2026-12-10", 70)
+    entry["answerUrl"] = "https://files.example.test/legacy-answer.pdf"
+    _seeded(db, [test], [entry])
+
+    submitted = _one(db, "MT-LEGACY-PDF")["submitted"][0]
+    assert submitted["answerSheetUrl"] == entry["answerUrl"]
+
+
 # --------------------------------------------------------------------------- #
 # finished tests are bucketed apart from live ones (owner, 14-Dec-2026)
 # --------------------------------------------------------------------------- #

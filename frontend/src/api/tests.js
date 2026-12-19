@@ -22,16 +22,27 @@ export const openTestAnswerSheet = async (rawUrl) => {
     window.open(value, '_blank', 'noopener,noreferrer');
     return;
   }
-  const token = getToken();
-  const res = await fetch(apiUrl(value), {
-    method: 'GET',
-    headers: token ? { Authorization: `Bearer ${token}` } : {},
-  });
-  if (!res.ok) throw new Error(`Could not open answer sheet (HTTP ${res.status})`);
-  const blob = await res.blob();
-  const blobUrl = URL.createObjectURL(blob);
-  window.open(blobUrl, '_blank', 'noopener,noreferrer');
-  setTimeout(() => URL.revokeObjectURL(blobUrl), 120000);
+
+  // Open the tab synchronously inside the click handler. Opening it only after
+  // fetch() resolves is blocked by Safari/iPad and other popup blockers.
+  const viewer = window.open('', '_blank');
+  if (!viewer) throw new Error('Please allow pop-ups to view the answer sheet.');
+  try {
+    try { viewer.opener = null; } catch { /* browser may make opener read-only */ }
+    const token = getToken();
+    const res = await fetch(apiUrl(value), {
+      method: 'GET',
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) throw new Error(`Could not open answer sheet (HTTP ${res.status})`);
+    const blob = await res.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    viewer.location.href = blobUrl;
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 120000);
+  } catch (error) {
+    viewer.close();
+    throw error;
+  }
 };
 
 // Manual-only: ping exactly the students listed as "still missing" for one test.
