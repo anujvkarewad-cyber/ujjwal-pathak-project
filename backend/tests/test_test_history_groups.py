@@ -298,6 +298,21 @@ def test_legacy_attempt_id_matches_published_test_by_title(db):
     assert [row["studentId"] for row in group["notSubmitted"]] == ["UMP0202"]
 
 
+def test_ambiguous_legacy_id_does_not_guess_an_audience(db):
+    db.seed(
+        accounts=_accounts_from_sheet(),
+        tests=[_test("TST_G2", "Repeated Paper", "2026-10-15", "Before Result Batch 2", "Group 2"),
+              _test("TST_G1", "Repeated Paper", "2026-10-15", "Before Result Batch 2", "Group 1")],
+        entries=[_entry("UMP0201", "G2 Aniya", "OLD_TEST_ID", "Repeated Paper", "2026-10-15", 82)],
+    )
+
+    group = _one(db, "OLD_TEST_ID")
+
+    assert group["knownAudience"] is False
+    assert group["notSubmitted"] == []
+    assert group["audienceSize"] == 0
+
+
 def test_submitted_row_keeps_the_bucket_for_filtering(db):
     """A student who submitted is still shown with the group the sheet gives them."""
     _seeded(
