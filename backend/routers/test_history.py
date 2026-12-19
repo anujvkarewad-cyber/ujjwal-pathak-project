@@ -14,6 +14,7 @@ Sync contract mirrors /api/progress-sync (student_sync.py):
 - Paper-test entries upsert in place per student+test (one submission,
   marks can be updated); MCQ attempts append (entry id is unique).
 """
+import asyncio
 import time
 from datetime import datetime, timezone
 from typing import Optional
@@ -26,11 +27,14 @@ from db import (
     ANALYTICS_AUDIT_SYNC,
     ANALYTICS_CONSENTS,
     ANALYTICS_TEST_HISTORY,
+    ANSWER_SHEET_FILES,
+    LATE_TEST_UPLOAD_UNLOCKS,
     MENTOR_TESTS,
     STUDENT_ACCOUNTS,
     get_db,
 )
 from models import TestHistorySyncRequest
+from routers import access_events as access_lib
 import push as push_service
 from push import matches_audience  # still the rule for pushes; the sheet bucket rule below is what the rosters use
 
@@ -48,18 +52,23 @@ _last_sync: dict = {}
 # into a Group 2 test. They were not, and they are not: a test aimed at Group 2 shows the
 # Group 2 rows of that batch, full stop. A test aimed at "Both Groups" shows the "Both"
 # rows. Nobody appears in a test they were not published for.
-from group_bucket import GROUP_BUCKETS, bucket_of as _bucket, group_text_of as _group_text
+from group_bucket import (
+    GROUP_BUCKETS,
+    batch_matches as _batch_matches_any,
+    bucket_matches as _bucket_matches_any,
+    bucket_of as _bucket,
+    group_text_of as _group_text,
+    resolve_test_audience,
+)
 
-_ALL_SCOPES = ("", "all", "all batches", "everyone")
 SCOPE_TTL_SEC = 120
+SCOPE_SHEET_READ_TIMEOUT_SEC = 6.0
 _scope_cache: dict = {"at": None, "rows": {}, "ok": False}
 
 
-def _batch_matches(want: str, have: str) -> bool:
-    w = str(want or "").strip().casefold()
-    if not w or w in _ALL_SCOPES:
-        return True  # no batch chosen = the whole program
-    return w == str(have or "").strip().casefold()
+def _batch_matches(want, have: str) -> bool:
+    """A student's batch against a test's batch(es) - accepts the list and the legacy string."""
+    return _batch_matches_any(want, have)
 
 
 def _header_index(header: list, *names: str) -> int:
@@ -86,7 +95,11 @@ async def _sheet_scopes() -> dict:
     try:
         from routers.student_auth import _sheet_students_rows
 
-        rows = await _sheet_students_rows()
+        # Grouping should remain available even when the external roster sheet is
+        # responsive only after its much longer general-purpose request timeout.
+        # On timeout the existing app-record fallback keeps every submitted attempt
+        # visible and marks the response scope as degraded.
+        rows = await asyncio.wait_for(_sheet_students_rows(), timeout=SCOPE_SHEET_READ_TIMEOUT_SEC)
         ok = True
         header = rows[0] if rows else []
         i_sid = _header_index(header, "student id", "studentid", "id")
@@ -116,6 +129,55 @@ async def _sheet_scopes() -> dict:
 
 def _clean_sid(value) -> str:
     return str(value or "").strip().upper()
+
+
+def _normal_test_title(value) -> str:
+    return " ".join(str(value or "").casefold().split())
+
+
+def _match_test_metadata(entry: dict, tests_by_title: dict[str, list[dict]]) -> Optional[dict]:
+    """Recover test metadata when older student attempts carry a stale test ID.
+
+    Student builds have historically sent IDs that no longer match the mentor-test
+    document. Exact title is a safe first join; when titles repeat, use matching
+    subject/date/batch fields and only accept an unambiguous best candidate.
+    """
+    candidates = tests_by_title.get(_normal_test_title(entry.get("title")), [])
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+
+    scores: list[tuple[int, dict]] = []
+    for candidate in candidates:
+        score = 0
+        subject = str(entry.get("subject") or "").strip().casefold()
+        candidate_subject = str(candidate.get("subject") or "").strip().casefold()
+        if subject and candidate_subject:
+            if subject != candidate_subject:
+                continue
+            score += 4
+
+        entry_date = str(entry.get("test_date") or entry.get("testDate") or "")[:10]
+        candidate_date = str(candidate.get("test_date") or candidate.get("testDate") or "")[:10]
+        if entry_date and candidate_date:
+            if entry_date != candidate_date:
+                continue
+            score += 2
+
+        entry_batch = str(entry.get("batch") or "").strip()
+        candidate_batches = candidate.get("batches") or candidate.get("batch") or ""
+        if entry_batch and candidate_batches:
+            if not _batch_matches(candidate_batches, entry_batch):
+                continue
+            score += 1
+        scores.append((score, candidate))
+
+    if not scores:
+        return None
+    best_score = max(score for score, _candidate in scores)
+    best = [candidate for score, candidate in scores if score == best_score]
+    return best[0] if best_score > 0 and len(best) == 1 else None
 
 
 def _now() -> str:
@@ -178,7 +240,7 @@ async def list_test_history(
     """Mentor view: latest-first test attempts of all students (or one)."""
     db = get_db()
     query = {"studentId": student_id} if student_id else {}
-    docs = await db[ANALYTICS_TEST_HISTORY].find(query).sort("at", -1).to_list(length=1000)
+    docs = await db[ANALYTICS_TEST_HISTORY].find(query).sort("at", -1).to_list(None)
     for doc in docs:
         doc.pop("_id", None)
     return {"ok": True, "entries": docs}
@@ -248,18 +310,204 @@ async def notify_missing_submissions(
     return {"ok": True, "sent": sent, "targets": reachable, "noDevice": no_device}
 
 
+@router.get("/test-history/{student_id}/summary")
+async def mentor_student_test_summary(student_id: str, _mentor=Depends(require_mentor)):
+    """One student's mentor-test attempts plus assigned tests still pending.
+
+    The flat attempt feed answers "what did this student take"; the grouped feed
+    answers "what was this student expected to take".  Keeping both in one
+    mentor-authenticated response lets the profile show given and pending tests
+    without shipping the whole cohort roster to the browser.
+    """
+    sid = _clean_sid(student_id)
+    if not sid:
+        raise HTTPException(status_code=400, detail="A valid student ID is required.")
+    db = get_db()
+    if not await db[STUDENT_ACCOUNTS].find_one({"studentId": sid}, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="Student not found.")
+    return {"ok": True, "studentId": sid, **await student_test_summary(db, sid)}
+
+
+@router.post("/test-history/groups/{test_key}/reopen-uploads")
+async def reopen_missing_paper_uploads(test_key: str, claims: dict = Depends(require_mentor)):
+    """Grant a one-time, per-student late answer-sheet upload to missing students."""
+    db = get_db()
+    groups = await build_test_groups(db)
+    group = next((item for item in groups if item["key"] == test_key or item["testId"] == test_key), None)
+    if not group:
+        raise HTTPException(status_code=404, detail="Unknown test")
+    if (group.get("kind") or "") != "paper-test" or not group.get("testId"):
+        raise HTTPException(status_code=400, detail="Late uploads are only available for paper tests")
+    test = await db[MENTOR_TESTS].find_one({"testId": group["testId"], "published": True})
+    if not test or not _window_finished(test):
+        raise HTTPException(status_code=409, detail="Reopen uploads after the regular test window has closed")
+
+    from routers.student_tests import _account, window_state
+
+    now = datetime.now(timezone.utc)
+    now_iso = now.isoformat(timespec="seconds")
+    opened: list[dict] = []
+    already_open: list[str] = []
+    still_open_by_deadline: list[str] = []
+    already_uploaded: list[str] = []
+    for student in group.get("uploadPending") or []:
+        sid = _clean_sid(student.get("studentId"))
+        if not sid:
+            continue
+        if await db[ANSWER_SHEET_FILES].find_one({"studentId": sid, "testId": group["testId"]}):
+            already_uploaded.append(sid)
+            continue
+        account = await _account(db, sid)
+        extra = await access_lib.makeup_minutes(db, sid, test, account)
+        personal_window = access_lib.shifted_view(test, extra)
+        if window_state(personal_window, int(now.timestamp() * 1000)) == "open":
+            still_open_by_deadline.append(sid)
+            continue
+        key = {"studentId": sid, "testId": group["testId"]}
+        old = await db[LATE_TEST_UPLOAD_UNLOCKS].find_one(key)
+        if old and old.get("status") == "open":
+            already_open.append(sid)
+            continue
+        await db[LATE_TEST_UPLOAD_UNLOCKS].update_one(
+            key,
+            {
+                "$set": {"status": "open", "reopenedAt": now_iso, "openedBy": claims.get("sub") or "mentor"},
+                "$setOnInsert": {"studentId": sid, "testId": group["testId"], "createdAt": now_iso},
+                "$inc": {"reopenCount": 1},
+            },
+            upsert=True,
+        )
+        opened.append({"studentId": sid, "studentName": student.get("studentName") or sid})
+
+    await db[ANALYTICS_AUDIT_SYNC].insert_one({
+        "at": now_iso,
+        "studentId": claims.get("sub") or "mentor",
+        "action": "paper_test_late_upload_reopen",
+        "detail": {"testId": group["testId"], "opened": [row["studentId"] for row in opened]},
+    })
+    return {
+        "ok": True,
+        "testId": group["testId"],
+        "opened": opened,
+        "openedCount": len(opened),
+        "alreadyOpen": already_open,
+        "stillOpenByDeadline": still_open_by_deadline,
+        "alreadyUploaded": already_uploaded,
+        "message": "Each newly opened student may upload one answer sheet; access closes automatically after that upload.",
+    }
+
+
 @router.get("/test-history/{student_id}")
 async def student_test_history(student_id: str, claims: dict = Depends(require_mentor)):
     db = get_db()
-    docs = await db[ANALYTICS_TEST_HISTORY].find({"studentId": student_id}).sort("at", -1).to_list(length=300)
+    docs = await db[ANALYTICS_TEST_HISTORY].find({"studentId": student_id}).sort("at", -1).to_list(None)
     for doc in docs:
         doc.pop("_id", None)
     return {"ok": True, "studentId": student_id, "entries": docs}
 
 
+async def student_test_summary(db, student_id: str) -> dict:
+    """Fold one student's attempts and select only that student's pending rows."""
+    sid = _clean_sid(student_id)
+    docs = (
+        await db[ANALYTICS_TEST_HISTORY]
+        .find({"studentId": sid})
+        .sort("at", -1)
+        .to_list(None)
+    )
+    groups = await build_test_groups(db)
+    meta_by_key = {
+        str(group.get("testId") or group.get("key") or ""): group
+        for group in groups
+        if group.get("testId") or group.get("key")
+    }
+
+    folded: dict[str, list[dict]] = {}
+    for doc in docs:
+        tid = _clean_sid(doc.get("testId"))
+        key = tid or f"title::{str(doc.get('title') or '').strip().lower()}"
+        folded.setdefault(key, []).append(doc)
+
+    given: list[dict] = []
+    for key, attempts in folded.items():
+        attempts = sorted(attempts, key=lambda row: str(row.get("at") or ""), reverse=True)
+        if not attempts:
+            continue
+        latest = attempts[0]
+        best = next((row for row in attempts if row.get("scorePct") is not None), latest)
+        meta = meta_by_key.get(key) or {}
+        answer_url = next(
+            (str(row.get("answerUrl") or "").strip() for row in attempts if str(row.get("answerUrl") or "").strip()),
+            "",
+        )
+        given.append({
+            "key": key,
+            "testId": str(meta.get("testId") or latest.get("testId") or ""),
+            "title": meta.get("title") or latest.get("title") or "Untitled test",
+            "kind": meta.get("kind") or latest.get("kind") or "",
+            "subject": meta.get("subject") or latest.get("subject") or "",
+            "testDate": meta.get("testDate") or latest.get("test_date") or "",
+            "batch": meta.get("batch") or latest.get("batch") or "",
+            "audienceGroup": meta.get("audienceGroup") or "",
+            "attempts": len(attempts),
+            "lastAt": latest.get("at"),
+            "bestAt": best.get("at"),
+            "score": best.get("score"),
+            "total": best.get("total"),
+            "scorePct": best.get("scorePct"),
+            "selfMarks": bool(best.get("selfMarks")),
+            "answerUrl": answer_url,
+            "note": latest.get("note") or latest.get("remarks") or "",
+        })
+    given.sort(key=lambda row: str(row.get("lastAt") or ""), reverse=True)
+
+    pending: list[dict] = []
+    audience_unknown: list[dict] = []
+    for group in groups:
+        base = {
+            "key": group.get("key") or group.get("testId") or "",
+            "testId": group.get("testId") or "",
+            "title": group.get("title") or "Untitled test",
+            "kind": group.get("kind") or "",
+            "subject": group.get("subject") or "",
+            "testDate": group.get("testDate") or "",
+            "batch": group.get("batch") or "",
+            "audienceGroup": group.get("audienceGroup") or "",
+        }
+        if any(str(row.get("studentId") or "").upper() == sid for row in group.get("notSubmitted") or []):
+            pending.append(base)
+        if any(str(row.get("studentId") or "").upper() == sid for row in group.get("unknownScope") or []):
+            audience_unknown.append(base)
+
+    scope = _scope_summary()
+    return {
+        "given": given,
+        "pending": pending,
+        "audienceUnknown": audience_unknown,
+        "scopeSource": scope["scopeSource"],
+        "scopeNote": scope["scopeNote"],
+    }
+
+
 # --------------------------------------------------------------------------- #
 # mentor view: submissions grouped per test, with the people who owe one
 # --------------------------------------------------------------------------- #
+
+
+def _window_finished(meta: dict, now: Optional[datetime] = None) -> bool:
+    """Has this test's window closed?
+
+    Mirrors student_tests.window_state so the mentor screen and the student app cannot
+    disagree about which tests are done. No window_end means "always open" - a test
+    without a deadline is never finished, it just keeps collecting submissions.
+    """
+    end = access_lib.as_utc(meta.get("window_end"), end_of_day=True)
+    if end is None:
+        return False
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc) > end
 
 
 async def build_test_groups(db) -> list[dict]:
@@ -279,18 +527,42 @@ async def build_test_groups(db) -> list[dict]:
       * a student the sheet gives no group to is never counted as "did not submit" for a
         group test - they are listed under "group not set in the sheet" to be fixed,
         rather than accused of missing something they may never have received.
+
+    Several buckets and several batches at once (authoring form, 14-Dec-2026): the form
+    lets the owner tick "Group 1" and "Both" together and every batch. Those selections
+    are stored as the ``groups`` / ``batches`` arrays; ``resolve_test_audience`` reads
+    them (falling back to the scalar ``group`` / ``batch`` for older tests). Reading only
+    the scalar mapped "All Groups" to the *Both* bucket, which reported a 300-student
+    test as 77 and hid everyone else - the bug this docstring used to describe as
+    intended. The audience now covers every selected bucket in every selected batch, and
+    each one is reported separately in ``breakdown`` (batch x group).
     """
-    entries = await db[ANALYTICS_TEST_HISTORY].find({}).sort("at", -1).to_list(2000)
+    entries = await db[ANALYTICS_TEST_HISTORY].find({}).sort("at", -1).to_list(None)
     sheet = await _sheet_scopes()
     tests: dict[str, dict] = {}
+    tests_by_title: dict[str, list[dict]] = {}
     async for doc in db[MENTOR_TESTS].find({}, {"_id": 0}):
         tid = _clean_sid(doc.get("testId"))
         if tid:
-            doc["bucket"] = _bucket(doc.get("group"))
             tests[tid] = doc
+            title_key = _normal_test_title(doc.get("title"))
+            if title_key:
+                tests_by_title.setdefault(title_key, []).append(doc)
+    upload_meta: dict[tuple[str, str], dict] = {}
+    if tests:
+        async for file_doc in db[ANSWER_SHEET_FILES].find({"testId": {"$in": list(tests)}}):
+            key = (_clean_sid(file_doc.get("testId")), _clean_sid(file_doc.get("studentId")))
+            previous = upload_meta.get(key)
+            if not previous or str(file_doc.get("createdAt") or "") > str(previous.get("createdAt") or ""):
+                upload_meta[key] = file_doc
+    open_unlocks: set[tuple[str, str]] = set()
+    async for unlock in db[LATE_TEST_UPLOAD_UNLOCKS].find({"status": "open"}):
+        open_unlocks.add((_clean_sid(unlock.get("testId")), _clean_sid(unlock.get("studentId"))))
+
     accounts: dict[str, dict] = {}
     async for acc in db[STUDENT_ACCOUNTS].find(
-        {}, {"_id": 0, "studentId": 1, "studentName": 1, "batch": 1, "group": 1, "removedAt": 1, "accessEnabled": 1}
+        {}, {"_id": 0, "studentId": 1, "studentName": 1, "batch": 1, "group": 1,
+             "phone": 1, "whatsapp": 1, "removedAt": 1, "accessEnabled": 1}
     ):
         sid = _clean_sid(acc.get("studentId"))
         if not sid:
@@ -305,56 +577,45 @@ async def build_test_groups(db) -> list[dict]:
             "accounts" if acc["bucket"] else "")
         accounts[sid] = acc
 
-    # Student history predates dashboard-created test IDs in some installs. Recover
-    # metadata only when the published-test catalog identifies one unambiguous match;
-    # never attach an audience based on a fuzzy/partial guess.
-    def _norm(value) -> str:
-        return " ".join(str(value or "").strip().casefold().split())
+    # Contact numbers: the account's own phone/whatsapp first, then the contact
+    # information form (Student ID -> latest valid WhatsApp number). Read once for the
+    # whole roster so a name in the submissions list carries the same number the
+    # Students page shows, instead of the mentor having to jump between two screens
+    # (owner, 14-Dec-2026).
+    missing_phone = [
+        sid for sid, acc in accounts.items()
+        if not str(acc.get("phone") or "").strip() and not str(acc.get("whatsapp") or "").strip()
+    ]
+    try:
+        from routers.student_auth import lookup_contact_phones
 
-    def _date(value) -> str:
-        return str(value or "").strip()[:10]
-
-    def _metadata_for(entry: dict) -> tuple[str, dict | None]:
-        entry_tid = _clean_sid(entry.get("testId"))
-        if entry_tid in tests:
-            return entry_tid, tests[entry_tid]
-        title = _norm(entry.get("title"))
-        if not title:
-            return entry_tid, None
-        candidates = [doc for doc in tests.values() if _norm(doc.get("title")) == title]
-        for field in ("kind", "subject"):
-            value = _norm(entry.get(field))
-            if value:
-                narrowed = [doc for doc in candidates if _norm(doc.get(field)) == value]
-                if narrowed:
-                    candidates = narrowed
-        date = _date(entry.get("test_date") or entry.get("testDate"))
-        if date:
-            narrowed = [doc for doc in candidates if _date(doc.get("test_date")) == date]
-            if narrowed:
-                candidates = narrowed
-        batch = _norm(entry.get("batch"))
-        if batch:
-            narrowed = [doc for doc in candidates if _norm(doc.get("batch")) == batch]
-            if narrowed:
-                candidates = narrowed
-        if len(candidates) == 1:
-            matched = candidates[0]
-            return _clean_sid(matched.get("testId")), matched
-        return entry_tid, None
+        # Contact numbers are an optional display enhancement. Do not let a slow
+        # Google Sheets lookup hold the entire per-test roster response open.
+        contact_phones = await asyncio.wait_for(lookup_contact_phones(missing_phone), timeout=3.0)
+    except Exception:  # noqa: BLE001 - a contact lookup must never blank the roster
+        contact_phones = {}
+    for sid, acc in accounts.items():
+        acc["phone"] = (
+            str(acc.get("phone") or "").strip()
+            or str(acc.get("whatsapp") or "").strip()
+            or contact_phones.get(sid, "")
+        )
 
     groups: dict[str, dict] = {}
-    for original in entries:
-        e = dict(original)
-        tid, meta = _metadata_for(e)
-        if meta and tid:
-            e["testId"] = tid
+    for e in entries:
+        tid = _clean_sid(e.get("testId"))
+        meta = tests.get(tid) if tid else None
+        if not meta:
+            meta = _match_test_metadata(e, tests_by_title)
+            if meta:
+                # Canonicalize the key so attempts with a legacy ID fold into the
+                # published test and can recover its batch/group audience.
+                tid = _clean_sid(meta.get("testId")) or tid
         key = tid or f"title::{str(e.get('title') or '').strip().lower()}"
-        groups.setdefault(key, {"testId": tid, "meta": meta, "entries": []})
-        # Existing metadata wins; otherwise preserve the first safe match.
-        if meta and not groups[key].get("meta"):
-            groups[key]["meta"] = meta
-        groups[key]["entries"].append(e)
+        group = groups.setdefault(key, {"testId": tid, "meta": meta, "entries": []})
+        if meta and not group.get("meta"):
+            group["meta"] = meta
+        group["entries"].append(e)
     for tid, doc in tests.items():
         if not doc.get("published"):
             continue  # an unpublished test cannot expect submissions
@@ -378,31 +639,41 @@ async def build_test_groups(db) -> list[dict]:
                 row["groupText"] = acc.get("groupText") or ""
                 row["bucket"] = acc.get("bucket") or ""
                 row["scopeFrom"] = acc.get("scopeFrom") or ""
+                row["phone"] = acc.get("phone") or ""
         audience_sids: list[str] = []
         unknown_scope: list[dict] = []
         no_access: list[str] = []
         known_audience = bool(meta)
-        want_bucket = meta.get("bucket") or ""   # the one bucket this test was published for
-        group_unreadable = bool(str(meta.get("group") or "").strip()) and not want_bucket
+        # ONE reader for the audience: the multi-select arrays when the authoring form wrote
+        # them, the legacy single value otherwise. Reading only meta["group"] is what made a
+        # test published to "Group 1 + Both" across every batch look like a 77-student test.
+        audience = resolve_test_audience(meta)
+        want_batches = audience["batches"] or ["All Batches"]   # [] = every batch
+        # A test that names groups only owes those buckets; "All Groups" owes every student
+        # in the batch, including one the sheet has not placed in a bucket yet.
+        want_buckets = [] if audience["allGroups"] else audience["buckets"]
+        want_bucket = want_buckets[0] if len(want_buckets) == 1 else ""
+        group_unreadable = bool(audience["unreadable"]) and not want_buckets
+
         if known_audience:
             for sid, acc in accounts.items():
                 if acc.get("removedAt"):
                     continue
-                if not _batch_matches(meta.get("batch"), acc.get("batch")):
+                if not _batch_matches(want_batches, acc.get("batch")):
                     continue
-                if want_bucket:
-                    if not acc.get("bucket"):
-                        # The test is for one group and the sheet does not place this
-                        # student in any: shown for the mentor to fix, never accused.
-                        unknown_scope.append({
-                            "studentId": sid,
-                            "studentName": acc.get("studentName") or sid,
-                            "batch": acc.get("batch") or "",
-                            "groupText": acc.get("groupText") or "",
-                        })
-                        continue
-                    if acc["bucket"] != want_bucket:
-                        continue  # a different bucket: they were never in this test
+                if want_buckets and not acc.get("bucket"):
+                    # The test is for named groups and the sheet does not place this
+                    # student in any: shown for the mentor to fix, never accused.
+                    unknown_scope.append({
+                        "studentId": sid,
+                        "studentName": acc.get("studentName") or sid,
+                        "batch": acc.get("batch") or "",
+                        "groupText": acc.get("groupText") or "",
+                        "phone": acc.get("phone") or "",
+                    })
+                    continue
+                if want_buckets and acc["bucket"] not in want_buckets:
+                    continue  # a different bucket: they were never in this test
                 if acc.get("accessEnabled") is False:
                     no_access.append(sid)  # app locked for them: they cannot submit, don't count them as absent
                     continue
@@ -415,10 +686,18 @@ async def build_test_groups(db) -> list[dict]:
                 "groupText": accounts[sid].get("groupText") or "",
                 "bucket": accounts[sid].get("bucket") or "",
                 "scopeFrom": accounts[sid].get("scopeFrom") or "",
+                "phone": accounts[sid].get("phone") or "",
             }
             for sid in sorted(audience_sids)
             if sid not in by_sid
         ]
+        for row in missing:
+            upload_record = upload_meta.get((str(g.get("testId") or ""), row["studentId"]))
+            row["answerUploadedAt"] = upload_record.get("createdAt") if upload_record else None
+            row["lateUploadOpen"] = (str(g.get("testId") or ""), row["studentId"]) in open_unlocks
+        upload_pending = [row for row in missing if not row.get("answerUploadedAt")]
+        upload_unlocked = [row for row in upload_pending if row.get("lateUploadOpen")]
+
         submitted = []
         for sid, row in by_sid.items():
             attempts = sorted(row["entries"], key=lambda d: str(d.get("at") or ""), reverse=True)
@@ -430,8 +709,10 @@ async def build_test_groups(db) -> list[dict]:
                 "groupText": row.get("groupText") or "",
                 "bucket": row.get("bucket") or "",
                 "scopeFrom": row.get("scopeFrom") or "",
+                "phone": row.get("phone") or "",
                 "attempts": len(attempts),
                 "lastAt": best.get("at"),
+                "answerUploadedAt": (upload_meta.get((str(g.get("testId") or ""), sid)) or {}).get("createdAt"),
                 "score": best.get("score"),
                 "total": best.get("total"),
                 "scorePct": best.get("scorePct"),
@@ -447,17 +728,70 @@ async def build_test_groups(db) -> list[dict]:
         def _outside_this_audience(r: dict) -> bool:
             if not known_audience:
                 return False
-            if not _batch_matches(meta.get("batch"), r.get("batch")):
+            if not _batch_matches(want_batches, r.get("batch")):
                 return True
-            return bool(want_bucket) and bool(r.get("bucket")) and r["bucket"] != want_bucket
+            return bool(want_buckets) and bool(r.get("bucket")) and r["bucket"] not in want_buckets
 
         outside = [r for r in submitted if _outside_this_audience(r)]
         submitted = [r for r in submitted if not _outside_this_audience(r)]
+
+        # Batch x group breakdown — the mentor's second question after "who is missing":
+        # "which batch, which group". Only the cohorts this test actually went to appear, so
+        # a "Group 1 + Both" test shows Group 1 and Both rows and never a phantom Group 2.
+        breakdown: list[dict] = []
+        if known_audience:
+            cohorts: dict[tuple[str, str], dict] = {}
+            order_batches = list(dict.fromkeys(
+                [r.get("batch") or "" for r in submitted] + [r.get("batch") or "" for r in missing]
+            ))
+            bucket_order = list(GROUP_BUCKETS)
+            for batch in order_batches:
+                for bucket in bucket_order:
+                    if want_buckets and bucket not in want_buckets:
+                        continue
+                    key_ = (batch, bucket)
+                    rows = [r for r in submitted if (r.get("batch") or "") == batch and r.get("bucket") == bucket]
+                    owed = [r for r in missing if (r.get("batch") or "") == batch and r.get("bucket") == bucket]
+                    total = len(rows) + len(owed)
+                    if not total:
+                        continue
+                    cohorts[key_] = {
+                        "batch": batch,
+                        "bucket": bucket,
+                        "submittedCount": len(rows),
+                        "pendingCount": len(owed),
+                        "audienceSize": total,
+                        "submitted": rows,
+                        "notSubmitted": owed,
+                    }
+            # Batches without any bucket (the sheet left every row blank) still deserve a row.
+            for batch in order_batches:
+                if any(item["batch"] == batch for item in cohorts.values()):
+                    continue
+                rows = [r for r in submitted if (r.get("batch") or "") == batch and not r.get("bucket")]
+                owed = [r for r in missing if (r.get("batch") or "") == batch and not r.get("bucket")]
+                if not rows and not owed:
+                    continue
+                cohorts[(batch, "")] = {
+                    "batch": batch,
+                    "bucket": "",
+                    "submittedCount": len(rows),
+                    "pendingCount": len(owed),
+                    "audienceSize": len(rows) + len(owed),
+                    "submitted": rows,
+                    "notSubmitted": owed,
+                }
+            breakdown = sorted(cohorts.values(), key=lambda item: (
+                item["batch"].casefold(),
+                bucket_order.index(item["bucket"]) if item["bucket"] in bucket_order else len(bucket_order),
+            ))
+
         # Which of the sheet's group values appear in this test, spelled as the sheet
         # spells them. No union, no expansion: a Both test says "Both", not
         # "Group 1 + Group 2", which is what made it look like other students were in it.
         group_labels = sorted({r.get("groupText") or r.get("bucket") for r in (submitted + missing)
                                if (r.get("groupText") or r.get("bucket"))})
+        batch_labels = sorted({item["batch"] for item in breakdown if item["batch"]})
         out.append({
             "key": key,
             "testId": g["testId"] or "",
@@ -467,10 +801,24 @@ async def build_test_groups(db) -> list[dict]:
             "testDate": meta.get("test_date") or "",
             "batch": meta.get("batch") or "",
             "audienceGroup": meta.get("group") or "",
+            "audienceBatches": audience["batches"],
+            "audienceBuckets": want_buckets,
+            "audienceLabel": audience["groupText"] or ("All Groups" if known_audience else ""),
+            "audienceBatchLabel": "All Batches" if audience["allBatches"] else ", ".join(audience["batches"]),
+            "audienceUnreadable": audience["unreadable"],
             "audienceBucket": want_bucket,
             "audienceGroupUnreadable": group_unreadable,
             "groupLabels": group_labels,
+            "batchLabels": batch_labels,
+            "breakdown": breakdown,
             "published": bool(meta.get("published")),
+            # Window state drives the two-bucket view: a test whose window has closed is
+            # done and belongs in a collapsed "Finished" section, so the open tests a
+            # mentor acts on are not buried under months of history. An empty window_end
+            # means "always open" (existing rule), never "finished".
+            "windowStart": meta.get("window_start") or "",
+            "windowEnd": meta.get("window_end") or "",
+            "isFinished": _window_finished(meta),
             "knownAudience": known_audience,
             "totalStudents": len(submitted),
             "outsideAudience": outside,
@@ -478,6 +826,8 @@ async def build_test_groups(db) -> list[dict]:
             "audienceSize": len(audience_sids) if known_audience else 0,
             "submitted": submitted,
             "notSubmitted": missing,
+            "uploadPending": upload_pending if (meta.get("kind") or "") == "paper-test" else [],
+            "lateUploadOpen": upload_unlocked if (meta.get("kind") or "") == "paper-test" else [],
             "unknownScope": unknown_scope,
             "noAccess": no_access,
             "entryCount": len(g["entries"]),

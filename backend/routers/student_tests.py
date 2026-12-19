@@ -42,6 +42,7 @@ from file_chunks import get_file as get_stored_file, put_file as put_stored_file
 from db import (
     ANALYTICS_TEST_HISTORY,
     ANSWER_SHEET_FILES,
+    LATE_TEST_UPLOAD_UNLOCKS,
     CONTENT_QUESTIONS,
     MENTOR_TESTS,
     STUDENT_ACCOUNTS,
@@ -66,6 +67,10 @@ class StudentLogin(BaseModel):
 
 class PaperRequest(StudentLogin):
     testId: str = Field(min_length=2, max_length=96)
+
+
+class TestSessionRequest(PaperRequest):
+    """Start/end a per-student timer for a published test."""
 
 
 class SubmitRequest(PaperRequest):
@@ -191,17 +196,17 @@ def paper_submission(test: dict, self_marks: Optional[float], remarks: Optional[
 
 
 def window_state(test: dict, now_ms: int) -> str:
-    """open | upcoming | closed — plain string compare, dates are ISO-ish.
+    """Return open/upcoming/closed using the test window's actual timezone.
 
-    A student who was locked out during the window is handed a shifted copy of the
-    test (access_lib.shifted_view) instead of a second rule here, so the list, the
-    paper and the makeup flag can never disagree about their deadline."""
-    start = test.get("window_start")
-    end = test.get("window_end")
-    now_iso = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M")
-    if start and now_iso < str(start)[:16]:
+    Mentor forms submit local ``datetime-local`` values without an offset. Those
+    legacy values represent India Standard Time; explicit ISO offsets are honored.
+    """
+    now = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc)
+    start = access_lib.as_utc(test.get("window_start"))
+    end = access_lib.as_utc(test.get("window_end"), end_of_day=True)
+    if start and now < start:
         return "upcoming"
-    if end and now_iso > str(end)[:16]:
+    if end and now > end:
         return "closed"
     return "open"
 
@@ -231,24 +236,38 @@ def direct_download_url(url) -> str:
 
 
 def matches_target(test: dict, account: dict) -> bool:
-    """Batch/group targeting — blank on the test means 'everyone'."""
-    if test.get("exclusiveGroup"):
-        from routers.mentor_workspace import group_key
-        if not test.get("batch") or test.get("batch") != account.get("batch"):
-            return False
-        wanted = group_key(test.get("group"))
-        return wanted != "unknown" and wanted == group_key(account.get("group"))
-    want_batch = (test.get("batch") or "").strip().lower()
-    want_group = (test.get("group") or "").strip().lower()
+    """A blank/all target means everyone; explicit groups match exactly."""
+    from routers.mentor_workspace import group_key
+
+    batches = test.get("batches")
+    groups = test.get("groups")
+    if test.get("exclusiveGroup") and not isinstance(groups, list):
+        legacy_batch = str(test.get("batch") or "").strip().lower()
+        legacy_group = group_key(test.get("group"))
+        return (
+            legacy_batch == str(account.get("batch") or "").strip().lower()
+            and legacy_group != "unknown"
+            and legacy_group == group_key(account.get("group"))
+        )
+    if not isinstance(batches, list):
+        batches = [test.get("batch")] if test.get("batch") else []
+    if not isinstance(groups, list):
+        groups = [test.get("group")] if test.get("group") else []
+
+    want_batches = {str(value).strip().lower() for value in batches if value}
+    all_group_tokens = {"all", "all groups"}
+    raw_groups = {str(value).strip().lower() for value in groups if value}
+    want_groups = {
+        group_key(value)
+        for value in groups
+        if value and str(value).strip().lower() not in all_group_tokens
+    }
+    all_batches = not want_batches or bool(want_batches & {"all", "all batches", "both"})
+    all_groups = not raw_groups or bool(raw_groups & all_group_tokens)
+
     have_batch = str(account.get("batch") or "").strip().lower()
-    have_group = str(account.get("group") or "").strip().lower()
-    if want_batch and want_batch not in ("all batches", "all", "both"):
-        if want_batch != have_batch:
-            return False
-    if want_group and want_group not in ("both", "both groups", "all"):
-        if want_group != have_group:
-            return False
-    return True
+    have_group = group_key(account.get("group"))
+    return (all_batches or have_batch in want_batches) and (all_groups or have_group in want_groups)
 
 
 # --------------------------------------------------------------------------- #
@@ -266,7 +285,34 @@ async def _account(db, student_id: str) -> dict:
     doc = await db[STUDENT_ACCOUNTS].find_one({"studentId": student_id}) or {}
     if not doc:
         doc = await db["dashboard_students"].find_one({"studentId": student_id}) or {}
+    # The Students sheet is the authority for batch + group (Mongo's group cell is blank on
+    # many imported accounts). The mentor roster already reads it; a student asking for their
+    # own test list must be judged by the same values, or a Group 1 student with a blank Mongo
+    # cell would be told a Group 1 test is "not for your batch/group".
+    if doc and not str(doc.get("group") or "").strip():
+        try:
+            from routers.test_history import _sheet_scopes
+
+            scope = (await _sheet_scopes()).get(str(doc.get("studentId") or "").strip().upper()) or {}
+            if scope.get("groupText"):
+                doc = {**doc, "group": scope["groupText"]}
+            if scope.get("batch") and not str(doc.get("batch") or "").strip():
+                doc = {**doc, "batch": scope["batch"]}
+        except Exception:  # noqa: BLE001 - the sheet is an enhancement, never a hard dep
+            pass
     return doc
+
+
+async def _late_upload_unlock(db, student_id: str, test_id: str) -> dict | None:
+    return await db[LATE_TEST_UPLOAD_UNLOCKS].find_one({
+        "studentId": student_id, "testId": test_id, "status": "open",
+    })
+
+
+async def _latest_answer_upload(db, student_id: str, test_id: str) -> dict | None:
+    return await db[ANSWER_SHEET_FILES].find_one(
+        {"studentId": student_id, "testId": test_id}, sort=[("createdAt", -1)]
+    )
 
 
 async def _candidates(db, test: dict) -> list[dict]:
@@ -321,15 +367,26 @@ async def list_tests(body: StudentLogin):
             continue
         tid = test.get("testId")
         previous = done.get(tid)
+        session = await db["student_test_sessions"].find_one({"studentId": sid, "testId": tid})
+        upload = await _latest_answer_upload(db, sid, str(tid or ""))
+        unlock = await _late_upload_unlock(db, sid, str(tid or ""))
         extra = access_lib.credit_for(lockouts, test)
         view = access_lib.shifted_view(test, extra)
+        state = window_state(view, now)
+        is_paper_test = (test.get("kind") or "mcq-test") == "paper-test"
+        late_upload_allowed = bool(is_paper_test and unlock and not upload)
+        answer_upload_allowed = bool(
+            is_paper_test and not upload and (state == "open" or late_upload_allowed)
+        )
         items.append({
             "testId": tid,
             "title": test.get("title"),
             "kind": test.get("kind") or "mcq-test",
             "subject": test.get("subject") or "",
             "group": test.get("group") or "",
+            "groups": test.get("groups") or [test.get("group") or "All Groups"],
             "batch": test.get("batch") or "",
+            "batches": test.get("batches") or [test.get("batch") or "All Batches"],
             "test_date": test.get("test_date") or "",
             "window_start": view.get("window_start") or "",
             "window_end": view.get("window_end") or "",
@@ -342,13 +399,80 @@ async def list_tests(body: StudentLogin):
             "hasAnswerSheet": bool(test.get("answer_sheet_url") or test.get("answer_sheet_text")),
             "hasMarkingScheme": bool(test.get("marking_scheme")),
             "hasPaper": bool(test.get("paper_url")),
-            "status": window_state(view, now),
+            "status": "open" if late_upload_allowed else state,
+            "lateUploadAllowed": late_upload_allowed,
+            "answerUploadAllowed": answer_upload_allowed,
+            "answerUploadedAt": upload.get("createdAt") if upload else None,
             "attempted": bool(previous),
+            "startedAt": session.get("startedAt") if session else None,
+            "endedAt": session.get("endedAt") if session else None,
+            "elapsedSeconds": (
+                max(0, (int(session.get("endedAt") or now) - int(session.get("startedAt") or now)) // 1000)
+                if session
+                else 0
+            ),
             "lastScore": previous.get("score") if previous else None,
             "lastTotal": previous.get("total") if previous else None,
             "lastAt": previous.get("at") if previous else None,
+            # A closed test stays in the list so the student can still open its paper.
+            # Give the client the direct link up front, so a closed card can offer
+            # "Question paper" without a second round trip that used to 409.
+            "paperUrl": direct_download_url(test.get("paper_url") or ""),
+            "answerSheetUrl": direct_download_url(test.get("answer_sheet_url") or ""),
         })
     return {"ok": True, "studentId": sid, "tests": items, "batch": account.get("batch") or ""}
+
+
+@router.post("/start")
+async def start_test(body: TestSessionRequest):
+    """Start (or resume) this student's timer; repeated requests never reset it."""
+    sid = body.studentId.strip().upper()
+    await _validate_existing_student_login(sid, body.password)
+    db = get_db()
+    test = await db[MENTOR_TESTS].find_one({"testId": body.testId, "published": True})
+    if not test:
+        raise HTTPException(status_code=404, detail="Test not found or not published")
+    account = await _account(db, sid)
+    if not matches_target(test, account):
+        raise HTTPException(status_code=403, detail="This test is not assigned to your batch/group")
+    window = access_lib.shifted_view(test, await access_lib.makeup_minutes(db, sid, test, account))
+    if window_state(window, _now_ms()) != "open":
+        raise HTTPException(status_code=409, detail="Test is not currently open")
+    now = _now_ms()
+    sessions = db["student_test_sessions"]
+    key = {"studentId": sid, "testId": body.testId}
+    session = await sessions.find_one(key)
+    if not session:
+        await sessions.update_one(key, {"$setOnInsert": {
+            **key, "startedAt": now, "endedAt": None, "durationMinutes": int(test.get("duration_minutes") or 0)
+        }}, upsert=True)
+        session = await sessions.find_one(key)
+    if session.get("endedAt"):
+        raise HTTPException(status_code=409, detail="This test has already been ended")
+    return {
+        "ok": True, "testId": body.testId, "startedAt": session.get("startedAt"),
+        "durationMinutes": session.get("durationMinutes", 0),
+        "elapsedSeconds": max(0, (now - int(session.get("startedAt") or now)) // 1000),
+    }
+
+
+@router.post("/end")
+async def end_test(body: TestSessionRequest):
+    """Stop and persist the timer. Calling End Test repeatedly is safe."""
+    sid = body.studentId.strip().upper()
+    await _validate_existing_student_login(sid, body.password)
+    db = get_db()
+    key = {"studentId": sid, "testId": body.testId}
+    session = await db["student_test_sessions"].find_one(key)
+    if not session:
+        raise HTTPException(status_code=409, detail="Start the test before ending it")
+    now = _now_ms()
+    ended = int(session.get("endedAt") or now)
+    if not session.get("endedAt"):
+        await db["student_test_sessions"].update_one(key, {"$set": {"endedAt": now}})
+    started = int(session.get("startedAt") or ended)
+    return {"ok": True, "testId": body.testId, "startedAt": started, "endedAt": ended,
+            "elapsedSeconds": max(0, (ended - started) // 1000)}
 
 
 @router.post("/paper")
@@ -366,12 +490,24 @@ async def paper(body: PaperRequest):
     if not matches_target(test, account):
         raise HTTPException(status_code=403, detail="Ye test aapke batch/group ke liye nahi hai")
 
+    is_paper_test = (test.get("kind") or "mcq-test") == "paper-test"
     view = access_lib.shifted_view(test, await access_lib.makeup_minutes(db, sid, test, account))
     state = window_state(view, _now_ms())
-    if state == "closed":
-        raise HTTPException(status_code=409, detail="Is test ki window band ho gayi")
+    answer_upload = await _latest_answer_upload(db, sid, body.testId)
+    late_unlock = await _late_upload_unlock(db, sid, body.testId)
+    late_upload_allowed = bool(is_paper_test and state == "closed" and late_unlock and not answer_upload)
+    # A closed window stops SUBMISSIONS, not the paper itself. The student is still owed
+    # the question paper to read/practise after the deadline (owner, 14-Dec-2026) - the
+    # closed test stays in the list on purpose, and hiding its paper left that entry
+    # opening a 409 wall. `readOnly` tells the client this is a closed-window read so it
+    # can render the paper without an attempt form; /submit still refuses.
 
-    if (test.get("kind") or "mcq-test") == "paper-test":
+    if is_paper_test:
+        if not str(test.get("paper_url") or "").strip():
+            raise HTTPException(
+                status_code=409,
+                detail="No question paper is attached to this test yet. Ask your mentor to upload the paper.",
+            )
         # Paper test: app me solve karne ke liye questions nahi hote — student
         # khud paper karta hai, phir answer sheet + marking scheme se check karke
         # apne marks bharta hai.
@@ -393,7 +529,13 @@ async def paper(body: PaperRequest):
             "answerSheetText": test.get("answer_sheet_text") or "",
             "markingScheme": test.get("marking_scheme") or "",
             "markingSchemeUrl": direct_download_url(test.get("marking_scheme_url") or ""),
-            "status": state,
+            "status": "open" if late_upload_allowed else state,
+            "lateUploadAllowed": late_upload_allowed,
+            "answerUploadAllowed": state == "open" or late_upload_allowed,
+            "answerUploadedAt": answer_upload.get("createdAt") if answer_upload else None,
+            # The reopened student may upload once; everybody else remains in the
+            # unchanged read-only flow after the original window closes.
+            "readOnly": state == "closed" and not late_upload_allowed,
         }
         return {
             "ok": True,
@@ -423,6 +565,7 @@ async def paper(body: PaperRequest):
             "maxMarks": test.get("total_marks") or len(chosen),
             "instructions": test.get("instructions") or "",
             "status": state,
+            "readOnly": state == "closed",
         },
         "questions": [public_question(row, round(marks_each, 2)) for row in chosen],
     }
@@ -443,11 +586,21 @@ async def submit(body: SubmitRequest):
     now_ms = _now_ms()
     account = await _account(db, sid)
     attempt_id = f"mentor-test:{body.testId}:{sid}"
-    # /submit has no deadline of its own (the paper is the gate), so an attempt can
-    # legitimately land after the window. When it is covered by granted makeup days,
-    # record that: the mentor's analysis must tell "late with credit" from "on time".
+    # Enforce the student's effective deadline server-side; the browser's test
+    # window display is not an authorization boundary. Makeup time is included in
+    # student_view above, and only a submission within that shifted window passes.
     makeup_minutes = await access_lib.makeup_minutes(db, sid, test, account)
+    student_view = access_lib.shifted_view(test, makeup_minutes)
+    state = window_state(student_view, now_ms)
+    if state != "open":
+        detail = "Is test ki window abhi shuru nahi hui" if state == "upcoming" else "Is test ki window band ho gayi; ab submission nahi ho sakta"
+        raise HTTPException(status_code=409, detail=detail)
     makeup_attempt = bool(makeup_minutes) and window_state(test, now_ms) == "closed"
+    timer_session = await db["student_test_sessions"].find_one({"studentId": sid, "testId": body.testId})
+    elapsed_seconds = 0
+    if timer_session and timer_session.get("startedAt"):
+        timer_end = int(timer_session.get("endedAt") or now_ms)
+        elapsed_seconds = max(0, (timer_end - int(timer_session["startedAt"])) // 1000)
 
     if kind == "paper-test":
         # Self-evaluation: student ke bataye marks hi final maane jaate hain.
@@ -465,6 +618,9 @@ async def submit(body: SubmitRequest):
             "subject": test.get("subject") or "",
             "at": _now_iso(),
             "at_ms": now_ms,
+            "durationSeconds": elapsed_seconds,
+            "startedAt": timer_session.get("startedAt") if timer_session else None,
+            "endedAt": timer_session.get("endedAt") if timer_session else None,
             "score": result["score"],
             "total": result["total"],
             "scorePct": result["scorePct"],
@@ -512,6 +668,9 @@ async def submit(body: SubmitRequest):
         "subject": test.get("subject") or "",
         "at": _now_iso(),
         "at_ms": now_ms,
+        "durationSeconds": elapsed_seconds,
+        "startedAt": timer_session.get("startedAt") if timer_session else None,
+        "endedAt": timer_session.get("endedAt") if timer_session else None,
         "score": result["score"],
         "total": result["total"],
         "scorePct": result["scorePct"],
@@ -598,6 +757,18 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
     if not test:
         raise HTTPException(status_code=404, detail="Test nahi mila ya abhi publish nahi hua")
 
+    if (test.get("kind") or "mcq-test") != "paper-test":
+        raise HTTPException(status_code=400, detail="Answer-sheet uploads are only for paper tests")
+    account = await _account(db, sid)
+    if not matches_target(test, account):
+        raise HTTPException(status_code=403, detail="This test is not assigned to your batch/group")
+    makeup_minutes = await access_lib.makeup_minutes(db, sid, test, account)
+    state = window_state(access_lib.shifted_view(test, makeup_minutes), _now_ms())
+    late_unlock = await _late_upload_unlock(db, sid, body.testId)
+    if state == "upcoming" or (state == "closed" and not late_unlock):
+        detail = "Is test ki window abhi shuru nahi hui" if state == "upcoming" else "Is test ki window band hai; mentor se late upload reopen karne ko kahen"
+        raise HTTPException(status_code=409, detail=detail)
+
     if body.stagedId:
         from routers.chunked_uploads import release_staged, resolve_staged
 
@@ -623,6 +794,7 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
         raise HTTPException(status_code=415, detail="Only PDF, JPEG, PNG ya WebP allowed")
 
     file_id = f"AS-{int(time.time() * 1000)}-{hashlib.md5(file_bytes).hexdigest()[:8]}"
+    uploaded_at = _now_iso()
     await db[ANSWER_SHEET_FILES].update_one(
         {"fileId": file_id},
         {
@@ -633,13 +805,18 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
                 "filename": body.filename[:200],
                 "mimeType": mime,
                 "size": len(file_bytes),
-                "createdAt": _now_iso(),
+                "createdAt": uploaded_at,
             },
             "$unset": {"data": ""},
         },
         upsert=True,
     )
     await put_stored_file(db, ANSWER_SHEET_FILES, file_id, file_bytes)
+    if state == "closed" and late_unlock:
+        await db[LATE_TEST_UPLOAD_UNLOCKS].update_one(
+            {"studentId": sid, "testId": body.testId, "status": "open"},
+            {"$set": {"status": "submitted", "submittedAt": uploaded_at, "fileId": file_id}},
+        )
 
     return {
         "ok": True,

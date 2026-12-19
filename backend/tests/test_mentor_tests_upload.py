@@ -148,6 +148,43 @@ def test_upload_never_retries_uncertain_creation(client, mentor_headers, monkeyp
     assert attempts["n"] == 1
 
 
+def test_paper_test_cannot_be_published_without_a_question_paper(client, mentor_headers):
+    created = client.post(
+        "/api/mentor/tests",
+        headers=mentor_headers,
+        json={
+            "title": "GST Test 1",
+            "kind": "paper-test",
+            "subject": "GST",
+            "chapters": ["Ch 1 — GST in India - An Introduction"],
+        },
+    )
+    assert created.status_code == 201, created.text
+    test_id = created.json()["test"]["testId"]
+
+    publish = client.post(
+        f"/api/mentor/tests/{test_id}/publish",
+        headers=mentor_headers,
+        json={"published": True},
+    )
+    assert publish.status_code == 422, publish.text
+    assert publish.json()["detail"] == "Attach a question paper before publishing this paper test."
+
+    # Once the mentor attaches a paper, the same draft can be published.
+    updated = client.patch(
+        f"/api/mentor/tests/{test_id}",
+        headers=mentor_headers,
+        json={"paper_url": "https://drive.google.com/file/d/GST-QP/view"},
+    )
+    assert updated.status_code == 200, updated.text
+    ready = client.post(
+        f"/api/mentor/tests/{test_id}/publish",
+        headers=mentor_headers,
+        json={"published": True},
+    )
+    assert ready.status_code == 200, ready.text
+
+
 def test_create_then_publish_a_paper_test_keeps_the_uploaded_links(client, mentor_headers, monkeypatch):
     """End-to-end mentor flow: upload → create → publish (push fires once)."""
     pushed = []

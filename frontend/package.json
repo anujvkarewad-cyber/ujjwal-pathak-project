@@ -66,7 +66,9 @@
     "start": "craco start",
     "build": "craco build",
     "test": "craco test",
-    "prebuild": "node scripts/check-build-env.js"
+    "prebuild": "node scripts/check-build-env.js",
+    "postbuild": "node scripts/verify-build.mjs",
+    "verify:build": "node scripts/verify-build.mjs"
   },
   "browserslist": {
     "production": [

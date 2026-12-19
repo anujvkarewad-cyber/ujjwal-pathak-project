@@ -115,6 +115,26 @@ def _seeded(db, tests, entries=()):
     db.seed(accounts=_accounts_from_sheet(), tests=tests, entries=entries)
 
 
+def test_submission_feeds_have_no_fixed_1000_or_2000_record_cap(db):
+    total = 2105
+    entries = [
+        _entry(f"STU{i:05d}", f"Student {i}", "TST_MANY", "Large Paper", "2026-10-15", i % 100,
+               at=f"2026-10-{(i % 28) + 1:02d}T10:00:00Z")
+        for i in range(total)
+    ]
+    db.seed(
+        tests=[_test("TST_MANY", "Large Paper", "2026-10-15", "", "")],
+        entries=entries,
+    )
+
+    flat = asyncio.run(test_history.list_test_history(None, {"sub": "mentor"}))
+    grouped = asyncio.run(test_history.build_test_groups(get_db()))
+
+    assert len(flat["entries"]) == total
+    assert grouped[0]["entryCount"] == total
+    assert grouped[0]["totalStudents"] == total
+
+
 def test_bucket_is_the_sheets_own_vocabulary():
     assert test_history._bucket("Group 1") == "Group 1"
     assert test_history._bucket("Group 2") == "Group 2"
@@ -238,6 +258,61 @@ def test_falls_back_to_app_records_when_sheet_unreadable(db):
     assert payload["scopeSource"] == "accounts" and "unreadable" in payload["scopeNote"]
 
 
+def test_slow_students_sheet_does_not_block_by_test_rosters(db, monkeypatch):
+    async def slow_rows():
+        await asyncio.sleep(1)
+        return _rows(PEOPLE)
+
+    async def no_contact_lookup(_student_ids):
+        return {}
+
+    monkeypatch.setattr(student_auth, "_sheet_students_rows", slow_rows)
+    monkeypatch.setattr(test_history, "SCOPE_SHEET_READ_TIMEOUT_SEC", 0.01)
+    monkeypatch.setattr(student_auth, "lookup_contact_phones", no_contact_lookup, raising=False)
+    db.seed(
+        accounts=[_acc("UMP0201", "G2 Aniya", "Before Result Batch 2", "Group 2")],
+        tests=[_test("TST_G2", "BRB2 Group 2", "2026-10-15", "Before Result Batch 2", "Group 2")],
+        entries=[_entry("UMP0201", "G2 Aniya", "TST_G2", "BRB2 Group 2", "2026-10-15", 82)],
+    )
+
+    payload = asyncio.run(test_history.mentor_test_history_groups({"sub": "mentor"}))
+
+    assert payload["scopeSource"] == "accounts"
+    assert len(payload["groups"]) == 1
+    assert payload["groups"][0]["submitted"][0]["studentId"] == "UMP0201"
+
+
+def test_legacy_attempt_id_matches_published_test_by_title(db):
+    """Older app builds may sync a stale test ID; the real audience still joins by title."""
+    db.seed(
+        accounts=_accounts_from_sheet(),
+        tests=[_test("TST_G2", "BRB2 Group 2", "2026-10-15", "Before Result Batch 2", "Group 2")],
+        entries=[_entry("UMP0201", "G2 Aniya", "OLD_TEST_ID", "BRB2 Group 2", "2026-10-15", 82)],
+    )
+
+    group = _one(db, "TST_G2")
+
+    assert group["knownAudience"] is True
+    assert group["audienceSize"] == 2
+    assert group["totalStudents"] == 1
+    assert [row["studentId"] for row in group["notSubmitted"]] == ["UMP0202"]
+
+
+def test_ambiguous_legacy_id_does_not_guess_an_audience(db):
+    db.seed(
+        accounts=_accounts_from_sheet(),
+        tests=[_test("TST_G2", "Repeated Paper", "2026-10-15", "Before Result Batch 2", "Group 2"),
+              _test("TST_G1", "Repeated Paper", "2026-10-15", "Before Result Batch 2", "Group 1")],
+        entries=[_entry("UMP0201", "G2 Aniya", "OLD_TEST_ID", "Repeated Paper", "2026-10-15", 82)],
+    )
+
+    group = _one(db, "OLD_TEST_ID")
+
+    assert group["knownAudience"] is False
+    assert group["notSubmitted"] == []
+    assert group["audienceSize"] == 0
+
+
 def test_submitted_row_keeps_the_bucket_for_filtering(db):
     """A student who submitted is still shown with the group the sheet gives them."""
     _seeded(
@@ -325,27 +400,32 @@ def test_outside_box_is_empty_when_audience_is_unknown(db):
     assert g["totalStudents"] == 1
 
 
-def test_stale_attempt_id_recovers_unique_published_test_audience(db):
-    _seeded(
-        db,
-        [_test("TST_CANONICAL", "Paper Test", "2026-10-15", "Before Result Batch 2", "Group 2")],
-        entries=[_entry("UMP0201", "G2 Aniya", "legacy-local-id", "Paper Test", "2026-10-15", 71)],
-    )
-    g = _one(db, "TST_CANONICAL")
-    assert g["knownAudience"] is True
-    assert g["audienceGroup"] == "Group 2"
-    assert g["audienceSize"] == 2
-    assert [row["studentId"] for row in g["submitted"]] == ["UMP0201"]
-    assert [row["studentId"] for row in g["notSubmitted"]] == ["UMP0202"]
+# --------------------------------------------------------------------------- #
+# finished tests are bucketed apart from live ones (owner, 14-Dec-2026)
+# --------------------------------------------------------------------------- #
+def test_finished_flag_follows_the_window_and_never_hides_an_open_test(db):
+    """The mentor screen splits on `isFinished`, so it must mirror `window_state`."""
+    from datetime import datetime, timedelta, timezone
 
+    from routers.test_history import _window_finished, build_test_groups
 
-def test_ambiguous_stale_test_id_keeps_audience_unknown(db):
-    _seeded(
-        db,
-        [_test("TST_A", "Repeated Paper", "2026-10-15", "Before Result Batch 2", "Group 2"),
-         _test("TST_B", "Repeated Paper", "2026-10-15", "Before Result Batch 2", "Group 1")],
-        entries=[_entry("UMP0201", "G2 Aniya", "legacy-local-id", "Repeated Paper", "2026-10-15", 71)],
-    )
-    g = _one(db, "LEGACY-LOCAL-ID")
-    assert g["knownAudience"] is False
-    assert g["notSubmitted"] == []
+    now = datetime.now(timezone.utc)
+    stamp = lambda delta: (now + timedelta(hours=delta)).strftime("%Y-%m-%dT%H:%M")
+
+    batch = "After Result Batch 1"
+    finished = _test("MT-OLD-1", "Old test", "2026-12-10", batch, "Group 1")
+    finished.update(window_start=stamp(-30), window_end=stamp(-2))
+    live = _test("MT-LIVE-1", "Live test", "2026-12-14", batch, "Group 1")
+    live.update(window_start=stamp(-2), window_end=stamp(6))
+    forever = _test("MT-FOREVER-1", "Always open", "2026-12-14", batch, "Group 1")
+    forever.update(window_start=stamp(-2), window_end="")
+
+    db.seed(accounts=_accounts_from_sheet(), tests=[finished, live, forever], entries=[])
+    rows = {g["testId"]: g for g in asyncio.run(build_test_groups(get_db()))}
+
+    assert rows["MT-OLD-1"]["isFinished"] is True
+    assert rows["MT-LIVE-1"]["isFinished"] is False
+    assert rows["MT-FOREVER-1"]["isFinished"] is False, "no window_end means always open"
+
+    # an unpublished-free rule check: the flag must not depend on submissions existing
+    assert all(r["isFinished"] == _window_finished({"window_end": r["windowEnd"]}) for r in rows.values())

@@ -17,7 +17,10 @@ already uses, so a mixed history (legacy rows without events) still compares san
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import Iterable, Optional
+
+INDIA_TZ = ZoneInfo("Asia/Kolkata")
 
 from db import (
     ANALYTICS_TEST_HISTORY,
@@ -35,24 +38,22 @@ def _now_iso() -> str:
 
 
 def parse_ts(value) -> Optional[datetime]:
-    """Best-effort ISO parser for both `...T18:00` (window fields) and full
-    `...+00:00` timestamps. Naive values are read as UTC, which is what
-    window_state() already assumes."""
+    """Parse ISO timestamps; naive values from datetime-local are India time."""
     text = str(value or "").strip()
     if not text:
         return None
     if text.endswith("Z"):
         text = text[:-1] + "+00:00"
-    for candidate in (text[:19], text):
+    for candidate in (text, text[:19]):
         try:
             stamp = datetime.fromisoformat(candidate)
         except ValueError:
             continue
         if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=timezone.utc)
-        return stamp
+            stamp = stamp.replace(tzinfo=INDIA_TZ)
+        return stamp.astimezone(timezone.utc)
     try:  # date-only, e.g. "2026-10-14"
-        return datetime.fromisoformat(text[:10]).replace(tzinfo=timezone.utc)
+        return datetime.fromisoformat(text[:10]).replace(tzinfo=INDIA_TZ).astimezone(timezone.utc)
     except ValueError:
         return None
 
@@ -144,10 +145,23 @@ def shifted_view(test: dict, extra_minutes: int) -> dict:
     """
     if extra_minutes <= 0 or not test.get("window_end"):
         return test
-    end = as_utc(test.get("window_end"), end_of_day=True)
+    raw_end = str(test.get("window_end") or "")
+    end = as_utc(raw_end, end_of_day=True)
     if end is None:
         return test
-    return {**test, "window_end": (end + timedelta(minutes=extra_minutes)).strftime("%Y-%m-%dT%H:%M")}
+    shifted = end + timedelta(minutes=extra_minutes)
+    try:
+        parsed = datetime.fromisoformat(raw_end.replace("Z", "+00:00"))
+    except ValueError:
+        parsed = None
+    # Keep legacy datetime-local windows in local wall time; explicit ISO
+    # timestamps retain a UTC offset so they are never reinterpreted as IST.
+    shifted_end = (
+        shifted.isoformat(timespec="minutes")
+        if parsed and parsed.tzinfo
+        else shifted.astimezone(INDIA_TZ).strftime("%Y-%m-%dT%H:%M")
+    )
+    return {**test, "window_end": shifted_end}
 
 
 def credit_for(spans, test: dict, now: Optional[datetime] = None) -> int:

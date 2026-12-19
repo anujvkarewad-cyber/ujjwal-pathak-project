@@ -85,6 +85,64 @@ def test_upload_and_retrieve_answer_sheet(client, mentor_headers):
     assert "my-answers.pdf" in res2.headers["content-disposition"]
 
 
+def test_open_paper_test_lists_upload_action_independent_of_session_end(client, mentor_headers):
+    _seed_paper_test("PAPER-OPEN-UPLOAD")
+    _seed_student(client, mentor_headers, "UMP0011", "test-pass-123")
+    # A completed/ended timer session must not hide the answer-sheet action while
+    # the regular upload window remains open.
+    async def seed_ended_session():
+        db = get_db()
+        await db["student_test_sessions"].insert_one({
+            "studentId": "UMP0011", "testId": "PAPER-OPEN-UPLOAD",
+            "startedAt": 1_800_000_000_000, "endedAt": 1_800_000_300_000,
+        })
+    asyncio.run(seed_ended_session())
+
+    result = client.post("/api/student-tests/list", json={
+        "studentId": "UMP0011", "password": "test-pass-123",
+    })
+    assert result.status_code == 200, result.text
+    test = next(item for item in result.json()["tests"] if item["testId"] == "PAPER-OPEN-UPLOAD")
+    assert test["answerUploadAllowed"] is True
+    assert test["lateUploadAllowed"] is False
+    assert test["status"] == "open"
+
+
+def test_closed_window_rejects_upload_until_mentor_reopens(client, mentor_headers):
+    from datetime import datetime, timedelta, timezone
+    from db import LATE_TEST_UPLOAD_UNLOCKS
+
+    _seed_paper_test("PAPER-LATE")
+    _seed_student(client, mentor_headers, "UMP0010", "test-pass-123")
+    async def close_window():
+        db = get_db()
+        await db[MENTOR_TESTS].update_one(
+            {"testId": "PAPER-LATE"},
+            {"$set": {"window_end": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()}},
+        )
+    asyncio.run(close_window())
+    payload = {
+        "studentId": "UMP0010", "password": "test-pass-123", "testId": "PAPER-LATE",
+        "base64": base64.b64encode(b"late sheet").decode(), "mimeType": "application/pdf",
+    }
+    rejected = client.post("/api/student-tests/upload", json=payload)
+    assert rejected.status_code == 409
+
+    async def reopen():
+        await get_db()[LATE_TEST_UPLOAD_UNLOCKS].insert_one({
+            "studentId": "UMP0010", "testId": "PAPER-LATE", "status": "open",
+        })
+    asyncio.run(reopen())
+    accepted = client.post("/api/student-tests/upload", json=payload)
+    assert accepted.status_code == 200, accepted.text
+
+    async def assert_consumed():
+        unlock = await get_db()[LATE_TEST_UPLOAD_UNLOCKS].find_one({"studentId": "UMP0010", "testId": "PAPER-LATE"})
+        assert unlock["status"] == "submitted"
+    asyncio.run(assert_consumed())
+    assert client.post("/api/student-tests/upload", json=payload).status_code == 409
+
+
 def test_upload_rejects_wrong_password(client, mentor_headers):
     _seed_paper_test()
     _seed_student(client, mentor_headers, "UMP0002", "correct-pass")
@@ -181,6 +239,37 @@ def test_retrieve_as_mentor(client, mentor_headers):
 def test_retrieve_unknown_file(client, mentor_headers):
     res = client.get("/api/student-tests/answer-sheet/AS-NOPE", headers=mentor_headers)
     assert res.status_code == 404
+
+
+def test_upload_and_submission_reject_closed_test(client, mentor_headers):
+    """A closed test remains readable elsewhere, but students cannot upload or submit."""
+    from db import MENTOR_TESTS, get_db
+    import asyncio
+
+    _seed_paper_test("PAPER-CLOSED")
+    _seed_student(client, mentor_headers, "UMP0008", "pass-123")
+
+    async def _close_window():
+        await get_db()[MENTOR_TESTS].update_one(
+            {"testId": "PAPER-CLOSED"},
+            {"$set": {"window_start": "2020-01-01T00:00", "window_end": "2020-01-02T00:00"}},
+        )
+    asyncio.run(_close_window())
+
+    upload = client.post("/api/student-tests/upload", json={
+        "studentId": "UMP0008", "password": "pass-123", "testId": "PAPER-CLOSED",
+        "base64": base64.b64encode(b"answers").decode(), "mimeType": "application/pdf", "filename": "answers.pdf",
+    })
+    assert upload.status_code == 409
+    assert "band" in upload.json()["detail"]
+
+    submit = client.post("/api/student-tests/submit", json={
+        "studentId": "UMP0008", "password": "pass-123", "testId": "PAPER-CLOSED",
+        "selfMarks": 50, "remarks": "checked", "answerUrl": "https://example.invalid/answer.pdf",
+        "answers": {}, "durationSeconds": 60,
+    })
+    assert submit.status_code == 409
+    assert "band" in submit.json()["detail"]
 
 
 def test_upload_rejects_oversized_file(client, mentor_headers, monkeypatch):
