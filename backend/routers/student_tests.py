@@ -742,8 +742,9 @@ class AnswerSheetUpload(BaseModel):
 
 @router.post("/upload")
 async def upload_answer_sheet(body: AnswerSheetUpload):
-    """Upload a paper-test answer sheet (base64) — replaces the dead Apps Script
-    `student.test.uploadSubmission` action.
+    """Upload a paper-test answer sheet — replaces the dead Apps Script
+    `student.test.uploadSubmission` action. Larger files arrive through the
+    shared, Mongo-backed chunk staging endpoint.
 
     The file is stored in MongoDB (``answer_sheet_files``) and a retrieval URL
     is returned.  The student later passes that URL as ``answerUrl`` to
@@ -772,9 +773,8 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
     if body.stagedId:
         from routers.chunked_uploads import release_staged, resolve_staged
 
-        staged_path, _meta = resolve_staged(body.stagedId)
-        file_bytes = staged_path.read_bytes()
-        release_staged(body.stagedId)
+        file_bytes, _meta = await resolve_staged(body.stagedId)
+        await release_staged(body.stagedId)
     else:
         try:
             file_bytes = base64.b64decode(body.base64)

@@ -463,11 +463,10 @@ async def upload_test_file(
         )
 
     if body.stagedId:
-        # Chunked path: bytes were assembled on disk by /api/uploads — no
-        # transport ceiling, only the Drive-relay payload wall applies.
-        path, _meta = resolve_staged(body.stagedId)
-        content = path.read_bytes()
-        release_staged(body.stagedId)
+        # Chunked path: bytes are reassembled from shared /api/uploads staging —
+        # no transport ceiling, only the Drive-relay payload wall applies.
+        content, _meta = await resolve_staged(body.stagedId)
+        await release_staged(body.stagedId)
         raw = base64.b64encode(content).decode("ascii")
     else:
         raw = body.base64.strip()

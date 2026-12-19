@@ -2930,9 +2930,8 @@ async def _store_solved_chapter_attachment(
     if attachment.stagedId:
         from routers.chunked_uploads import release_staged, resolve_staged
 
-        staged_path, _meta = resolve_staged(attachment.stagedId)
-        raw_bytes = staged_path.read_bytes()
-        release_staged(attachment.stagedId)
+        raw_bytes, _meta = await resolve_staged(attachment.stagedId)
+        await release_staged(attachment.stagedId)
     else:
         raw_b64 = str(attachment.base64 or "").strip()
         if "," in raw_b64 and raw_b64.startswith("data:"):
