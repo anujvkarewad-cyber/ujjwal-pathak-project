@@ -878,15 +878,14 @@ def _decode_b64_pdf(raw_b64: str) -> bytes:
     return data
 
 
-def _read_staged_pdf(staged_id: Optional[str]) -> Optional[bytes]:
-    """Resolve a chunked-upload stagedId to PDF bytes (None when absent)."""
+async def _read_staged_pdf(staged_id: Optional[str]) -> Optional[bytes]:
+    """Resolve a shared chunked-upload stagedId to PDF bytes (None when absent)."""
     if not staged_id:
         return None
     from routers.chunked_uploads import release_staged, resolve_staged
 
-    path, _meta = resolve_staged(staged_id)
-    data = path.read_bytes()
-    release_staged(staged_id)
+    data, _meta = await resolve_staged(staged_id)
+    await release_staged(staged_id)
     if len(data) > PARSE_MAX_BYTES:
         raise HTTPException(
             status_code=413,
@@ -943,10 +942,10 @@ async def mentor_parse_pdf_json(
         default_marks = payload.defaultMarks
         raw_text = payload.rawText
         answer_raw_text = payload.answerRawText
-        pdf_bytes = _read_staged_pdf(payload.pdfStagedId)
+        pdf_bytes = await _read_staged_pdf(payload.pdfStagedId)
         if payload.pdfBase64:
             pdf_bytes = _decode_b64_pdf(payload.pdfBase64)
-        answer_pdf_bytes = _read_staged_pdf(payload.answerPdfStagedId)
+        answer_pdf_bytes = await _read_staged_pdf(payload.answerPdfStagedId)
         if payload.answerPdfBase64:
             answer_pdf_bytes = _decode_b64_pdf(payload.answerPdfBase64)
 
@@ -1003,7 +1002,7 @@ async def mentor_parse_answer_pdf(
         answer_file_name = payload.fileName or answer_file_name
         answer_raw_text = payload.rawText
         existing_questions = [q for q in payload.questions if isinstance(q, dict)]
-        answer_pdf_bytes = _read_staged_pdf(payload.pdfStagedId)
+        answer_pdf_bytes = await _read_staged_pdf(payload.pdfStagedId)
         if payload.pdfBase64:
             answer_pdf_bytes = _decode_b64_pdf(payload.pdfBase64)
 

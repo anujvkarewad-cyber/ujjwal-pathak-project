@@ -3,6 +3,7 @@
 Covers the session protocol (init → chunks → stagedId → flow endpoint) and
 the chunked Mongo storage round-trip used by the paper-test answer sheets.
 """
+import asyncio
 import base64
 import time
 
@@ -50,16 +51,43 @@ def test_chunked_roundtrip_and_resolve(client, monkeypatch):
         else:
             assert body == {"done": True, "stagedId": plan["uploadId"], "bytes": len(payload)}
 
-    path, meta = chunked.resolve_staged(plan["uploadId"])
-    assert path.read_bytes() == payload
+    file_bytes, meta = asyncio.run(chunked.resolve_staged(plan["uploadId"]))
+    assert file_bytes == payload
     assert meta["name"] == "sheet.pdf"
     assert meta["mime"] == "application/pdf"
 
     # Consuming (release) makes the stagedId unusable.
-    chunked.release_staged(plan["uploadId"])
+    asyncio.run(chunked.release_staged(plan["uploadId"]))
     with pytest.raises(HTTPException) as exc:
-        chunked.resolve_staged(plan["uploadId"])
+        asyncio.run(chunked.resolve_staged(plan["uploadId"]))
     assert exc.value.status_code == 404
+
+
+def test_chunks_are_persisted_for_cross_instance_upload_flow(client, monkeypatch):
+    """No init/PUT/consume step depends on process-local session state."""
+    from db import get_db
+
+    monkeypatch.setattr(chunked, "CHUNK_SIZE", 10)
+    payload = b"0123456789abcdefghij"
+    plan = _init(client, len(payload))
+    first = _put(client, plan["uploadId"], 0, payload[:10])
+    assert first.json() == {"done": False, "received": 1, "chunks": 2}
+
+    db = get_db()
+    session = asyncio.run(db[chunked.UPLOAD_STAGING].find_one({"uploadId": plan["uploadId"]}))
+    stored_chunk = asyncio.run(db[chunked.UPLOAD_STAGING_CHUNKS].find_one({
+        "uploadId": plan["uploadId"], "index": 0,
+    }))
+    assert session is not None and session["received"] == [0]
+    assert stored_chunk["data"] == payload[:10]
+
+    # Retrying a chunk must not increment completion twice.
+    retry = _put(client, plan["uploadId"], 0, payload[:10])
+    assert retry.json() == {"done": False, "received": 1, "chunks": 2}
+    done = _put(client, plan["uploadId"], 1, payload[10:])
+    assert done.json()["done"] is True
+    file_bytes, _ = asyncio.run(chunked.resolve_staged(plan["uploadId"]))
+    assert file_bytes == payload
 
 
 def test_incomplete_upload_is_not_resolvable(client, monkeypatch):
@@ -68,7 +96,7 @@ def test_incomplete_upload_is_not_resolvable(client, monkeypatch):
     res = _put(client, plan["uploadId"], 0, b"0123456789")
     assert res.json()["done"] is False
     with pytest.raises(HTTPException) as exc:
-        chunked.resolve_staged(plan["uploadId"])
+        asyncio.run(chunked.resolve_staged(plan["uploadId"]))
     assert exc.value.status_code == 409
 
 
@@ -83,19 +111,23 @@ def test_rejects_bad_index_and_wrong_chunk_size(client, monkeypatch):
 
 
 def test_abort_and_expiry(client, monkeypatch):
+    from db import get_db
+
     monkeypatch.setattr(chunked, "CHUNK_SIZE", 10)
     plan = _init(client, 25)
-    # TTL sweep drops the session (and its temp file).
-    chunked._sweep(now=time.time() + chunked.STAGED_TTL + 1)
-    assert plan["uploadId"] not in chunked._sessions
+    # Expiry is persisted in the shared session metadata and enforced on any instance.
+    asyncio.run(get_db()[chunked.UPLOAD_STAGING].update_one(
+        {"uploadId": plan["uploadId"]}, {"$set": {"expiresAt": int(time.time()) - 1}}
+    ))
     assert _put(client, plan["uploadId"], 0, b"0123456789").status_code == 404
     with pytest.raises(HTTPException):
-        chunked.resolve_staged(plan["uploadId"])
+        asyncio.run(chunked.resolve_staged(plan["uploadId"]))
 
-    # Abort endpoint is idempotent.
+    # Abort endpoint is idempotent and removes persisted parts.
     plan2 = _init(client, 10)
     assert client.delete(f"/api/uploads/{plan2['uploadId']}").json()["ok"] is True
     assert client.delete(f"/api/uploads/{plan2['uploadId']}").json()["ok"] is True
+    assert asyncio.run(get_db()[chunked.UPLOAD_STAGING].find_one({"uploadId": plan2["uploadId"]})) is None
 
 
 def test_init_validates_size(client):
