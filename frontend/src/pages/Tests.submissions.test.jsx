@@ -92,3 +92,29 @@ test('keeps submissions visible by test when the roster request fails', async ()
   expect(container.textContent).toContain('Ravi Kulkarni');
   expect(container.textContent).toContain('Submitted attempts are shown above; missing students are not guessed.');
 });
+
+test('restores published audience label when a successful roster response raced test metadata', async () => {
+  fetchTestHistory.mockResolvedValue({ entries: [] });
+  fetchTestHistoryGroups.mockResolvedValue({ groups: [{
+    key: 'legacy-paper-id', testId: 'legacy-paper-id', title: 'Paper Test', kind: 'paper-test',
+    subject: 'Audit', batch: '', knownAudience: false, audienceSize: 0, totalStudents: 1,
+    submitted: [{ studentId: 'STU-2', studentName: 'Ravi Kulkarni', batch: '', attempts: 1 }],
+    notSubmitted: [], unknownScope: [],
+  }] });
+  listMentorTests.mockResolvedValue({ items: [{
+    testId: 'canonical-paper-id', title: 'Paper Test', kind: 'paper-test', subject: 'Audit',
+    batch: 'Before Result Batch 2', group: 'Group 2', published: true,
+  }] });
+
+  await act(async () => root.render(<Tests />));
+  await act(async () => container.querySelector('[data-testid="tab-submissions"]').click());
+  await flush();
+
+  const card = container.querySelector('[data-testid^="test-group-"]');
+  expect(card).not.toBeNull();
+  expect(card.textContent).toContain('Group 2');
+  expect(card.textContent).toContain('Before Result Batch 2');
+  expect(card.textContent).toContain('roster unavailable');
+  expect(card.textContent).not.toContain('audience unknown');
+  expect(card.textContent).not.toContain('did not submit');
+});

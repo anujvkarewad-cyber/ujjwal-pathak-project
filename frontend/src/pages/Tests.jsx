@@ -543,6 +543,10 @@ function Submissions({ scopedStudentIds } = {}) {
     const loadFallbackTests = () => withDeadline(listMentorTests(), 12000, 'Test details')
       .then((data) => { if (alive) setFallbackTests(Array.isArray(data?.items) ? data.items : []); })
       .catch(() => {});
+    // Read the test catalog independently of roster grouping. The roster can race
+    // test publication / Sheets refresh; these records provide only the published
+    // audience configuration, never an inferred student roster.
+    loadFallbackTests();
 
     // Render the flat attempt feed as soon as it arrives; do not make it wait for
     // audience grouping, which also reads the external Students sheet.
@@ -580,10 +584,41 @@ function Submissions({ scopedStudentIds } = {}) {
   }, [scopedStudentIds]);
 
   const useAttemptFallback = groupsUnavailable || (groups.length === 0 && entries.length > 0);
-  const displayedGroups = useMemo(
-    () => useAttemptFallback ? groupAttemptsByTest(entries, fallbackTests) : groups,
-    [useAttemptFallback, entries, groups, fallbackTests],
-  );
+  const displayedGroups = useMemo(() => {
+    if (useAttemptFallback) return groupAttemptsByTest(entries, fallbackTests);
+    const norm = (value) => String(value || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    return groups.map((group) => {
+      if (group.knownAudience || group.audienceMetadataAvailable) return group;
+      const id = norm(group.testId);
+      const exact = fallbackTests.find((test) => norm(test.testId) === id && id);
+      let matches = exact ? [exact] : fallbackTests.filter((test) => norm(test.title) === norm(group.title) && norm(group.title));
+      if (matches.length > 1 && group.subject) {
+        const narrowed = matches.filter((test) => norm(test.subject) === norm(group.subject));
+        if (narrowed.length) matches = narrowed;
+      }
+      const date = String(group.testDate || '').slice(0, 10);
+      if (matches.length > 1 && date) {
+        const narrowed = matches.filter((test) => String(test.test_date || '').slice(0, 10) === date);
+        if (narrowed.length) matches = narrowed;
+      }
+      const batch = norm(group.batch);
+      if (matches.length > 1 && batch) {
+        const narrowed = matches.filter((test) => norm(test.batch) === batch);
+        if (narrowed.length) matches = narrowed;
+      }
+      if (matches.length !== 1) return group;
+      const meta = matches[0];
+      const batches = Array.isArray(meta.batches) ? meta.batches : (meta.batch ? [meta.batch] : []);
+      const buckets = Array.isArray(meta.groups) ? meta.groups : (meta.group ? [meta.group] : []);
+      return {
+        ...group, title: meta.title || group.title, subject: meta.subject || group.subject,
+        batch: group.batch || meta.batch || batches.join(' + '), testDate: meta.test_date || group.testDate,
+        audienceMetadataAvailable: true, audienceBatches: batches, audienceBuckets: buckets,
+        audienceGroup: meta.group || '', audienceLabel: buckets.join(' + ') || meta.group || '',
+        audienceBatchLabel: batches.join(' + ') || 'All Batches',
+      };
+    });
+  }, [useAttemptFallback, entries, groups, fallbackTests]);
 
   // The flat list comes from the raw attempt feed, which has no group field - borrow
   // the labels from whichever per-test payload is currently available.
