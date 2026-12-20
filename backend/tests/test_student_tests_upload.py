@@ -19,6 +19,7 @@ def _seed_paper_test(test_id="PAPER-001"):
             "subject": "Accounts",
             "kind": "paper-test",
             "published": True,
+            "paper_url": "https://example.test/question-paper.pdf",
             "total_marks": 100,
             "question_count": 0,
             "chapters": [],
@@ -72,6 +73,59 @@ def test_upload_and_retrieve_answer_sheet(client, mentor_headers):
     assert data["ok"] is True
     assert data["fileId"].startswith("AS-")
     assert "/api/student-tests/answer-sheet/" in data["url"]
+    assert data["attempted"] is True
+    assert data["submissionStatus"] == "answer-uploaded"
+
+    # Re-entering the upload screen after leaving returns the saved sheet instead
+    # of creating a new upload or making the student submit it again.
+    retry = client.post("/api/student-tests/upload", json={
+        "studentId": "UMP0001", "password": "test-pass-123", "testId": "PAPER-001",
+        "base64": "b3RoZXItZmlsZQ==", "mimeType": "application/pdf", "filename": "retry.pdf",
+    })
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["alreadyUploaded"] is True
+    assert retry.json()["url"] == data["url"]
+    assert retry.json()["marksSubmissionAllowed"] is True
+
+    # The student app gets an explicit uploaded state and a direct URL on its next
+    # list refresh, while the mentor roster can see the upload as a real submission.
+    listed = client.post("/api/student-tests/list", json={
+        "studentId": "UMP0001", "password": "test-pass-123",
+    })
+    assert listed.status_code == 200
+    listed_test = next(item for item in listed.json()["tests"] if item["testId"] == "PAPER-001")
+    assert listed_test["attempted"] is True
+    assert listed_test["submissionStatus"] == "answer-uploaded"
+    assert listed_test["answerSheetUploaded"] is True
+    assert listed_test["uploadedAnswerUrl"] == data["url"]
+    assert listed_test["uploadedAnswerFilename"] == "my-answers.pdf"
+    assert listed_test["marksSubmissionAllowed"] is True
+
+    paper = client.post("/api/student-tests/paper", json={
+        "studentId": "UMP0001", "password": "test-pass-123", "testId": "PAPER-001",
+    })
+    assert paper.status_code == 200, paper.text
+    assert paper.json()["test"]["uploadedAnswerUrl"] == data["url"]
+    assert paper.json()["test"]["marksSubmissionAllowed"] is True
+
+    # Entering marks completes the same placeholder record rather than creating a
+    # second attempt; the student then sees the normal marked state.
+    marked = client.post("/api/student-tests/submit", json={
+        "studentId": "UMP0001", "password": "test-pass-123", "testId": "PAPER-001",
+        "selfMarks": 72, "remarks": "checked", "answers": {},
+    })
+    assert marked.status_code == 200, marked.text
+    assert marked.json()["answerUrl"] == data["url"]
+    history = asyncio.run(get_db()["analytics_test_history"].find({
+        "studentId": "UMP0001", "testId": "PAPER-001", "kind": "paper-test",
+    }).to_list(None))
+    assert len(history) == 1 and history[0]["score"] == 72
+    paper_after_marks = client.post("/api/student-tests/paper", json={
+        "studentId": "UMP0001", "password": "test-pass-123", "testId": "PAPER-001",
+    })
+    assert paper_after_marks.status_code == 200, paper_after_marks.text
+    assert paper_after_marks.json()["test"]["selfMarksSubmitted"] is True
+    assert paper_after_marks.json()["test"]["selfMarks"] == 72
 
     # Retrieve as student (own file)
     file_id = data["fileId"]
@@ -118,7 +172,10 @@ def test_closed_window_rejects_upload_until_mentor_reopens(client, mentor_header
         db = get_db()
         await db[MENTOR_TESTS].update_one(
             {"testId": "PAPER-LATE"},
-            {"$set": {"window_end": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()}},
+            {"$set": {
+                "window_end": (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat(),
+                "paper_url": "https://example.test/paper.pdf",
+            }},
         )
     asyncio.run(close_window())
     payload = {
@@ -140,7 +197,34 @@ def test_closed_window_rejects_upload_until_mentor_reopens(client, mentor_header
         unlock = await get_db()[LATE_TEST_UPLOAD_UNLOCKS].find_one({"studentId": "UMP0010", "testId": "PAPER-LATE"})
         assert unlock["status"] == "submitted"
     asyncio.run(assert_consumed())
-    assert client.post("/api/student-tests/upload", json=payload).status_code == 409
+
+    # A reopened, already-uploaded paper remains visible and writable for marks;
+    # the upload was one-time, but self-evaluation is still allowed.
+    listed = client.post("/api/student-tests/list", json={
+        "studentId": "UMP0010", "password": "test-pass-123",
+    })
+    late_item = next(item for item in listed.json()["tests"] if item["testId"] == "PAPER-LATE")
+    assert late_item["status"] == "open"
+    assert late_item["lateSubmissionAllowed"] is True
+    assert late_item["answerUploadAllowed"] is False
+
+    paper = client.post("/api/student-tests/paper", json={
+        "studentId": "UMP0010", "password": "test-pass-123", "testId": "PAPER-LATE",
+    })
+    assert paper.status_code == 200, paper.text
+    assert paper.json()["test"]["readOnly"] is False
+    assert paper.json()["test"]["lateSubmissionAllowed"] is True
+
+    marks = client.post("/api/student-tests/submit", json={
+        "studentId": "UMP0010", "password": "test-pass-123", "testId": "PAPER-LATE",
+        "selfMarks": 68, "remarks": "late marks", "answers": {},
+    })
+    assert marks.status_code == 200, marks.text
+    assert marks.json()["answerUrl"] == accepted.json()["url"]
+    retry_upload = client.post("/api/student-tests/upload", json=payload)
+    assert retry_upload.status_code == 200, retry_upload.text
+    assert retry_upload.json()["alreadyUploaded"] is True
+    assert retry_upload.json()["url"] == accepted.json()["url"]
 
 
 def test_upload_rejects_wrong_password(client, mentor_headers):

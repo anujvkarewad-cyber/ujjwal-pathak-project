@@ -702,6 +702,8 @@ async def build_test_groups(db) -> list[dict]:
             for sid in sorted(audience_sids)
             if sid not in by_sid
         ]
+        uploaded_only: list[dict] = []
+        still_missing: list[dict] = []
         for row in missing:
             upload_record = upload_meta.get((_clean_sid(g.get("testId")), row["studentId"]))
             row["answerUploadedAt"] = upload_record.get("createdAt") if upload_record else None
@@ -709,10 +711,28 @@ async def build_test_groups(db) -> list[dict]:
                                       if upload_record and upload_record.get("fileId") else "")
             row["answerSheetName"] = upload_record.get("filename") if upload_record else ""
             row["lateUploadOpen"] = (_clean_sid(g.get("testId")), row["studentId"]) in open_unlocks
+            if upload_record:
+                # A saved answer PDF is a submission even before the student
+                # enters self-marks. Keep the row visible as marks-due, not in
+                # the audience's missing/notify/reopen list.
+                uploaded_only.append({
+                    **row,
+                    "attempts": 0,
+                    "lastAt": upload_record.get("createdAt") or "",
+                    "score": None,
+                    "total": None,
+                    "scorePct": None,
+                    "selfMarks": False,
+                    "kind": "paper-test",
+                    "uploadOnly": True,
+                })
+            else:
+                still_missing.append(row)
+        missing = still_missing
         upload_pending = [row for row in missing if not row.get("answerUploadedAt")]
         upload_unlocked = [row for row in upload_pending if row.get("lateUploadOpen")]
 
-        submitted = []
+        submitted = list(uploaded_only)
         for sid, row in by_sid.items():
             attempts = sorted(row["entries"], key=lambda d: str(d.get("at") or ""), reverse=True)
             best = next((a for a in attempts if a.get("scorePct") is not None), attempts[0])

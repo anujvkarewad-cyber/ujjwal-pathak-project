@@ -483,6 +483,7 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false, rosterUnavaila
                           {s.scorePct != null ? <span className={cn('ml-1.5 font-bold', s.scorePct >= 60 ? 'text-emerald-600' : 'text-amber-600')}>{s.scorePct}%</span> : null}
                         </span>
                       )}
+                    {s.uploadOnly ? <div className="text-[11px] text-emerald-600 font-medium">Answer sheet received · marks pending</div> : null}
                     <div className="text-[11px] text-slate-400 font-normal">
                       {fmtDate(s.lastAt)}{s.attempts > 1 ? ` · ${s.attempts} attempts` : ''}{s.selfMarks ? ' · self marks' : ''}
                     </div>

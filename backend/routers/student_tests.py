@@ -303,9 +303,12 @@ async def _account(db, student_id: str) -> dict:
     return doc
 
 
-async def _late_upload_unlock(db, student_id: str, test_id: str) -> dict | None:
+async def _late_upload_unlock(
+    db, student_id: str, test_id: str, *, include_submitted: bool = False
+) -> dict | None:
+    statuses = ["open", "submitted"] if include_submitted else ["open"]
     return await db[LATE_TEST_UPLOAD_UNLOCKS].find_one({
-        "studentId": student_id, "testId": test_id, "status": "open",
+        "studentId": student_id, "testId": test_id, "status": {"$in": statuses},
     })
 
 
@@ -369,14 +372,24 @@ async def list_tests(body: StudentLogin):
         previous = done.get(tid)
         session = await db["student_test_sessions"].find_one({"studentId": sid, "testId": tid})
         upload = await _latest_answer_upload(db, sid, str(tid or ""))
-        unlock = await _late_upload_unlock(db, sid, str(tid or ""))
+        unlock = await _late_upload_unlock(db, sid, str(tid or ""), include_submitted=True)
         extra = access_lib.credit_for(lockouts, test)
         view = access_lib.shifted_view(test, extra)
         state = window_state(view, now)
         is_paper_test = (test.get("kind") or "mcq-test") == "paper-test"
-        late_upload_allowed = bool(is_paper_test and unlock and not upload)
+        late_upload_allowed = bool(is_paper_test and unlock and unlock.get("status") == "open" and not upload)
+        late_submission_allowed = bool(
+            is_paper_test and state == "closed" and unlock and unlock.get("status") == "submitted" and upload
+        )
         answer_upload_allowed = bool(
             is_paper_test and not upload and (state == "open" or late_upload_allowed)
+        )
+        marks_submission_allowed = bool(
+            is_paper_test and upload and (state == "open" or late_submission_allowed)
+        )
+        upload_url = (
+            f"/api/student-tests/answer-sheet/{upload['fileId']}"
+            if upload and upload.get("fileId") else ""
         )
         items.append({
             "testId": tid,
@@ -399,11 +412,20 @@ async def list_tests(body: StudentLogin):
             "hasAnswerSheet": bool(test.get("answer_sheet_url") or test.get("answer_sheet_text")),
             "hasMarkingScheme": bool(test.get("marking_scheme")),
             "hasPaper": bool(test.get("paper_url")),
-            "status": "open" if late_upload_allowed else state,
+            "status": "open" if (late_upload_allowed or late_submission_allowed) else state,
             "lateUploadAllowed": late_upload_allowed,
+            "lateSubmissionAllowed": late_submission_allowed,
             "answerUploadAllowed": answer_upload_allowed,
+            "marksSubmissionAllowed": marks_submission_allowed,
             "answerUploadedAt": upload.get("createdAt") if upload else None,
-            "attempted": bool(previous),
+            "uploadedAnswerFilename": upload.get("filename") if upload else "",
+            "answerSheetUploaded": bool(upload),
+            "uploadedAnswerUrl": upload_url,
+            "attempted": bool(previous or upload),
+            "submissionStatus": (
+                "marked" if previous and previous.get("score") is not None
+                else "answer-uploaded" if upload else "not-started"
+            ),
             "startedAt": session.get("startedAt") if session else None,
             "endedAt": session.get("endedAt") if session else None,
             "elapsedSeconds": (
@@ -494,8 +516,20 @@ async def paper(body: PaperRequest):
     view = access_lib.shifted_view(test, await access_lib.makeup_minutes(db, sid, test, account))
     state = window_state(view, _now_ms())
     answer_upload = await _latest_answer_upload(db, sid, body.testId)
-    late_unlock = await _late_upload_unlock(db, sid, body.testId)
-    late_upload_allowed = bool(is_paper_test and state == "closed" and late_unlock and not answer_upload)
+    prior_paper_submission = await db[ANALYTICS_TEST_HISTORY].find_one({
+        "studentId": sid, "testId": body.testId, "kind": "paper-test",
+    })
+    late_unlock = await _late_upload_unlock(db, sid, body.testId, include_submitted=True)
+    late_upload_allowed = bool(
+        is_paper_test and state == "closed" and late_unlock and late_unlock.get("status") == "open" and not answer_upload
+    )
+    late_submission_allowed = bool(
+        is_paper_test and state == "closed" and late_unlock and late_unlock.get("status") == "submitted" and answer_upload
+    )
+    late_access_allowed = late_upload_allowed or late_submission_allowed
+    marks_submission_allowed = bool(
+        answer_upload and (state == "open" or late_submission_allowed)
+    )
     # A closed window stops SUBMISSIONS, not the paper itself. The student is still owed
     # the question paper to read/practise after the deadline (owner, 14-Dec-2026) - the
     # closed test stays in the list on purpose, and hiding its paper left that entry
@@ -529,13 +563,23 @@ async def paper(body: PaperRequest):
             "answerSheetText": test.get("answer_sheet_text") or "",
             "markingScheme": test.get("marking_scheme") or "",
             "markingSchemeUrl": direct_download_url(test.get("marking_scheme_url") or ""),
-            "status": "open" if late_upload_allowed else state,
+            "status": "open" if late_access_allowed else state,
             "lateUploadAllowed": late_upload_allowed,
-            "answerUploadAllowed": state == "open" or late_upload_allowed,
+            "lateSubmissionAllowed": late_submission_allowed,
+            "answerUploadAllowed": not answer_upload and (state == "open" or late_upload_allowed),
+            "marksSubmissionAllowed": marks_submission_allowed,
             "answerUploadedAt": answer_upload.get("createdAt") if answer_upload else None,
-            # The reopened student may upload once; everybody else remains in the
-            # unchanged read-only flow after the original window closes.
-            "readOnly": state == "closed" and not late_upload_allowed,
+            "uploadedAnswerFilename": answer_upload.get("filename") if answer_upload else "",
+            "answerSheetUploaded": bool(answer_upload),
+            "selfMarksSubmitted": bool(prior_paper_submission and prior_paper_submission.get("selfMarks")),
+            "selfMarks": prior_paper_submission.get("score") if prior_paper_submission else None,
+            "uploadedAnswerUrl": (
+                f"/api/student-tests/answer-sheet/{answer_upload['fileId']}"
+                if answer_upload and answer_upload.get("fileId") else ""
+            ),
+            # A one-time reopened upload keeps its paper/marks flow available
+            # after upload so the student can still enter self-evaluation marks.
+            "readOnly": state == "closed" and not late_access_allowed,
         }
         return {
             "ok": True,
@@ -592,10 +636,17 @@ async def submit(body: SubmitRequest):
     makeup_minutes = await access_lib.makeup_minutes(db, sid, test, account)
     student_view = access_lib.shifted_view(test, makeup_minutes)
     state = window_state(student_view, now_ms)
-    if state != "open":
+    late_paper_submission_allowed = False
+    if kind == "paper-test" and state == "closed":
+        late_unlock = await _late_upload_unlock(db, sid, body.testId, include_submitted=True)
+        uploaded_sheet = await _latest_answer_upload(db, sid, body.testId)
+        late_paper_submission_allowed = bool(
+            late_unlock and late_unlock.get("status") == "submitted" and uploaded_sheet
+        )
+    if state != "open" and not late_paper_submission_allowed:
         detail = "Is test ki window abhi shuru nahi hui" if state == "upcoming" else "Is test ki window band ho gayi; ab submission nahi ho sakta"
         raise HTTPException(status_code=409, detail=detail)
-    makeup_attempt = bool(makeup_minutes) and window_state(test, now_ms) == "closed"
+    makeup_attempt = (bool(makeup_minutes) and window_state(test, now_ms) == "closed") or late_paper_submission_allowed
     timer_session = await db["student_test_sessions"].find_one({"studentId": sid, "testId": body.testId})
     elapsed_seconds = 0
     if timer_session and timer_session.get("startedAt"):
@@ -604,7 +655,12 @@ async def submit(body: SubmitRequest):
 
     if kind == "paper-test":
         # Self-evaluation: student ke bataye marks hi final maane jaate hain.
-        result = paper_submission(test, body.selfMarks, body.remarks, body.answerUrl)
+        uploaded_sheet = await _latest_answer_upload(db, sid, body.testId)
+        uploaded_url = (
+            f"/api/student-tests/answer-sheet/{uploaded_sheet['fileId']}"
+            if uploaded_sheet and uploaded_sheet.get("fileId") else ""
+        )
+        result = paper_submission(test, body.selfMarks, body.remarks, body.answerUrl or uploaded_url)
         if result.get("error"):
             raise HTTPException(status_code=422, detail=result["error"])
         history = {
@@ -765,6 +821,48 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
         raise HTTPException(status_code=403, detail="This test is not assigned to your batch/group")
     makeup_minutes = await access_lib.makeup_minutes(db, sid, test, account)
     state = window_state(access_lib.shifted_view(test, makeup_minutes), _now_ms())
+    existing_upload = await _latest_answer_upload(db, sid, body.testId)
+    if existing_upload and body.stagedId:
+        # Only treat a fresh, complete staged retry as an idempotent upload.
+        # Reusing a consumed stagedId must still report its normal 404.
+        from routers.chunked_uploads import UPLOAD_STAGING, release_staged
+
+        staged = await db[UPLOAD_STAGING].find_one({
+            "uploadId": body.stagedId, "expiresAt": {"$gt": int(time.time())},
+        })
+        if not staged or len(staged.get("received") or []) != int(staged.get("chunks") or 0):
+            existing_upload = None
+        else:
+            await release_staged(body.stagedId)
+    if existing_upload:
+        # Re-entry/retry after leaving the app should return the saved submission
+        # instead of making the client upload the same sheet again.
+        unlock = await _late_upload_unlock(db, sid, body.testId, include_submitted=True)
+        previous_submission = await db[ANALYTICS_TEST_HISTORY].find_one({
+            "studentId": sid, "testId": body.testId, "kind": "paper-test",
+        })
+        existing_url = (
+            f"/api/student-tests/answer-sheet/{existing_upload['fileId']}"
+            if existing_upload.get("fileId") else ""
+        )
+        marks_allowed = bool(
+            state == "open"
+            or (state == "closed" and unlock and unlock.get("status") == "submitted")
+        )
+        return {
+            "ok": True,
+            "fileId": existing_upload.get("fileId"),
+            "url": existing_url,
+            "uploadedAnswerUrl": existing_url,
+            "filename": existing_upload.get("filename") or "",
+            "answerUploadedAt": existing_upload.get("createdAt"),
+            "answerSheetUploaded": True,
+            "alreadyUploaded": True,
+            "attempted": True,
+            "submissionStatus": "marked" if previous_submission and previous_submission.get("selfMarks") else "answer-uploaded",
+            "marksSubmissionAllowed": marks_allowed,
+        }
+
     late_unlock = await _late_upload_unlock(db, sid, body.testId)
     if state == "upcoming" or (state == "closed" and not late_unlock):
         detail = "Is test ki window abhi shuru nahi hui" if state == "upcoming" else "Is test ki window band hai; mentor se late upload reopen karne ko kahen"
@@ -818,10 +916,55 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
             {"$set": {"status": "submitted", "submittedAt": uploaded_at, "fileId": file_id}},
         )
 
+    answer_url = f"/api/student-tests/answer-sheet/{file_id}"
+    # An uploaded paper is already a real submission, even if self-marks have
+    # not been entered yet. Record it immediately so the mentor roster and the
+    # student's Tests list stop treating the student as absent. /submit upserts
+    # this same stable attempt ID when marks arrive, replacing the placeholder.
+    existing_attempt = await db[ANALYTICS_TEST_HISTORY].find_one({
+        "studentId": sid, "testId": body.testId, "kind": "paper-test",
+    })
+    if not existing_attempt:
+        attempt_id = f"mentor-test:{body.testId}:{sid}"
+        await db[ANALYTICS_TEST_HISTORY].update_one(
+            {"studentId": sid, "id": attempt_id},
+            {"$setOnInsert": {
+                "id": attempt_id,
+                "entryId": attempt_id,
+                "testId": body.testId,
+                "studentId": sid,
+                "studentName": account.get("studentName") or sid,
+                "batch": account.get("batch") or "",
+                "kind": "paper-test",
+                "title": test.get("title"),
+                "subject": test.get("subject") or "",
+                "at": uploaded_at,
+                "at_ms": _now_ms(),
+                "score": None,
+                "total": test.get("total_marks"),
+                "scorePct": None,
+                "selfMarks": False,
+                "answerUrl": answer_url,
+            }},
+            upsert=True,
+        )
+    else:
+        await db[ANALYTICS_TEST_HISTORY].update_one(
+            {"_id": existing_attempt["_id"]}, {"$set": {"answerUrl": answer_url}}
+        )
+
     return {
         "ok": True,
         "fileId": file_id,
-        "url": f"/api/student-tests/answer-sheet/{file_id}",
+        "url": answer_url,
+        "uploadedAnswerUrl": answer_url,
+        "filename": body.filename[:200],
+        "answerUploadedAt": uploaded_at,
+        "answerSheetUploaded": True,
+        "alreadyUploaded": False,
+        "attempted": True,
+        "marksSubmissionAllowed": True,
+        "submissionStatus": "answer-uploaded",
     }
 
 

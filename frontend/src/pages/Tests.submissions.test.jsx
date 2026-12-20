@@ -93,6 +93,30 @@ test('keeps submissions visible by test when the roster request fails', async ()
   expect(container.textContent).toContain('Submitted attempts are shown above; missing students are not guessed.');
 });
 
+test('shows uploaded answer sheets as submitted with marks pending, not as missing', async () => {
+  fetchTestHistory.mockResolvedValue({ entries: [] });
+  fetchTestHistoryGroups.mockResolvedValue({ groups: [{
+    key: 'MT-UPLOADED', testId: 'MT-UPLOADED', title: 'Paper upload only', kind: 'paper-test',
+    knownAudience: true, audienceSize: 2, totalStudents: 1, submitted: [{
+      studentId: 'STU-UPLOADED', studentName: 'Asha Patil', attempts: 0,
+      lastAt: '2026-12-19T10:00:00Z', answerUploadedAt: '2026-12-19T10:00:00Z',
+      answerSheetUrl: '/api/student-tests/answer-sheet/AS-UPLOADED', uploadOnly: true,
+    }], notSubmitted: [{ studentId: 'STU-MISSING', studentName: 'Ravi', groupText: 'Group 1' }],
+    unknownScope: [], outsideAudience: [], noAccess: [],
+  }] });
+
+  await act(async () => root.render(<Tests />));
+  await act(async () => container.querySelector('[data-testid="tab-submissions"]').click());
+  await flush();
+  const card = container.querySelector('[data-testid="test-group-MT-UPLOADED"]');
+  await act(async () => card.click());
+
+  expect(container.textContent).toContain('Answer sheet received · marks pending');
+  expect(container.querySelector('[data-testid="answer-sheet-STU-UPLOADED"]')).not.toBeNull();
+  expect(container.textContent).toContain('Still missing · 1');
+  expect(container.textContent).toContain('Ravi');
+});
+
 test('shows stored answer PDFs on the mentor roster', async () => {
   fetchTestHistory.mockResolvedValue({ entries: [] });
   fetchTestHistoryGroups.mockResolvedValue({ groups: [{
