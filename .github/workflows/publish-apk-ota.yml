@@ -88,6 +88,7 @@ jobs:
             echo "::error title=Missing EXPO_TOKEN::Cannot republish the previous Android update without the configured Expo connection."
             exit 1
           fi
+          npm ci --ignore-scripts --no-audit --no-fund
           if ! groups=$(npx --yes eas-cli@25.2.0 update:list --branch production --platform android --runtime-version "$RUNTIME_VERSION" --limit 10 --json 2>/tmp/eas-update-list-error.log); then
             tail -20 /tmp/eas-update-list-error.log >> "$GITHUB_STEP_SUMMARY" || true
             echo "$groups" | tail -20 >> "$GITHUB_STEP_SUMMARY"
