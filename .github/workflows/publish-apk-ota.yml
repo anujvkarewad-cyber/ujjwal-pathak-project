@@ -114,7 +114,7 @@ jobs:
             echo "::error title=Unexpected Android OTA history response::No rollback was published."
             exit 1
           }
-          jq -r '.currentPage[:3][] | "group=\(.group) message=\(.message) runtime=\(.runtimeVersion) platforms=\(.platforms|join(","))"' <<< "$groups" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -c '.currentPage[:3][] | {group, message, runtimeVersion, platforms}' <<< "$groups" | tee -a "$GITHUB_STEP_SUMMARY" || true
           if (( group_count < 3 )); then
             echo "::error title=Insufficient Android OTA history::Expected both upload releases and one previous update; no rollback was published."
             exit 1
