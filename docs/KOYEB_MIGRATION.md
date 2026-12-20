@@ -1,4 +1,9 @@
-# Container migration (replaces the disabled Vercel deployment)
+# Historical container migration notes (not the current deployment path)
+
+> **This document is retained for historical reference only.** The current
+> deployment source of truth is [DEPLOYMENT.md](DEPLOYMENT.md): this repository
+> deploys the mentor dashboard and backend through the Cloud Run workflow. Do not
+> follow the platform setup steps below for a current release.
 
 > ## ⚠️ Read first: Koyeb has no free tier for new accounts
 > Mistral AI acquired Koyeb in February 2026. New sign-ups are **paid-only**
@@ -11,11 +16,9 @@
 > [`render.yaml`](../render.yaml); see "Render (Docker)" at the bottom of this
 > file. The Koyeb instructions below remain valid for a paid/existing org.
 
-**Why:** the Vercel deployment started answering every request with
-`HTTP 402 … DEPLOYMENT_DISABLED` (account/plan level — nothing in this repo
-can fix it). Koyeb runs the FastAPI app as a real long-running container,
-which this backend needs anyway (startup import, in-process store,
-background persistence).
+**Historical context:** this guide documented an earlier container-hosting
+migration. Its platform choices and setup steps are superseded by the current
+Cloud Run deployment policy in [DEPLOYMENT.md](DEPLOYMENT.md).
 
 One container serves everything:
 

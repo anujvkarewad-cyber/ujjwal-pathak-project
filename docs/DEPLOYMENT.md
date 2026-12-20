@@ -1,97 +1,29 @@
-# Deployment: Vercel (frontend) + Render/Railway/Fly (backend)
+# Deployment policy
 
-> **Current production host: Koyeb.** The Vercel deployment returns
-> `HTTP 402 DEPLOYMENT_DISABLED` (account/plan level). The repo-root
-> `Dockerfile` runs the API *and* the mentor SPA in one container —
-> see **[KOYEB_MIGRATION.md](KOYEB_MIGRATION.md)** for the service setup,
-> the encrypted-secret list and the four-account emergency reset.
+## Current source of truth
 
-The mentor dashboard is a CRA SPA (static) and the API is FastAPI (long-running
-process). Vercel hosts the frontend; the backend needs a real server host —
-it will NOT work as Vercel serverless functions (in-memory store, startup
-import, background persistence).
+This repository (`ujjwal-pathak-project`) deploys the **mentor dashboard and backend to Google Cloud Run** through the `deploy-cloud-run` GitHub Actions workflow in `.github/workflows/deploy-cloud-run.yml`. The workflow runs on pushes to `main`, including after a PR merge, and performs the deployment and live health checks.
 
-## 1. Backend → Render (recommended, or Railway/Fly)
+**This project has no Vercel connection. Do not use, configure, recommend, or bring Vercel into deployment instructions or deployment troubleshooting for this project.** Treat the Cloud Run workflow above as the only deployment path for this repository.
 
-**Option A — Blueprint (one click):** Render → *New → Blueprint* → select this
-repo. `render.yaml` at the repo root configures everything below.
+## Student dashboard and OTA are separate
 
-**Option B — manual Web Service:**
+The student web app and Android OTA are maintained in the separate repository `anujvkarewad-cyber/student-dashboard-frontend`. Its `Tested student web and OTA release` workflow is the release path for that app. It can deploy the student web app to Cloud Run and publish compatible JS/assets through EAS OTA; it does not publish an APK.
 
-| Setting        | Value                                             |
-|----------------|---------------------------------------------------|
-| Root Directory | `backend`                                         |
-| Build Command  | `pip install -r requirements.txt && pip install mongomock-motor` |
-| Start Command  | `uvicorn server:app --host 0.0.0.0 --port $PORT`  |
+For an intentional manual OTA-only release on `main` when CI is red, the workflow inputs are:
 
-Environment variables:
+- `confirm=release-with-red-ci`
+- `skip_web_deploy=skip-web`
 
-```
-MONGO_URL=memory://
-DB_NAME=ujjwal_pathak
-DEV_AUTH_BYPASS=1
-IMPORT_GENERATED=1
-GENERATED_DIR=../content-pipeline/generated
-CORS_ORIGINS=*
-```
+The workflow also has repository-variable and release-environment gates; a dispatch alone does not guarantee a release.
 
-`server.py` runs the same bootstrap as `python -m dev_server` when
-`IMPORT_GENERATED=1` (or `SEED_DEMO`/`SEED_ALL`) is set: it restores
-`backend/data/content-store.json` if present, then imports the 94 generated
-chapters — so the plain `uvicorn server:app` start command is enough.
+## GitHub Actions dispatch permission troubleshooting
 
-Smoke test after deploy:
+If `gh workflow run` or an Actions repository-variable API request returns **HTTP 403 `Resource not accessible by integration`**, the GitHub credential used in Arena can read repository/workflow metadata but lacks the relevant Actions permission. Workflow dispatch requires Actions write access; reading Actions variables requires Actions read access. Reconnect GitHub in Arena with Actions read/write access, then retry. Do not request, paste, or store credentials in chat, and do not try to bypass the permission boundary with another credential.
 
-```
-curl https://<backend-url>/api/content/chapters   # → 94 chapters, ~sub-second
-```
+## Local development
 
-### Free-tier caveats
-
-* **Cold starts** — free instances sleep after idle; first request takes ~30-60s.
-* **Ephemeral disk + `MONGO_URL=memory://`** — mentor approvals are persisted
-  to `backend/data/content-store.json`, but a redeploy/instance recycle resets
-  the disk, so decisions can be lost. For permanent storage create a free
-  MongoDB Atlas cluster and set:
-
-  ```
-  MONGO_URL=mongodb+srv://<user>:<pass>@<cluster>.mongodb.net
-  DB_NAME=ujjwal_pathak
-  ```
-
-* **Auth** — `DEV_AUTH_BYPASS=1` opens mentor screens without login. For real
-  deployments set it to `0` and configure `MENTOR_EMAIL`,
-  `MENTOR_PASSWORD_HASH` (generate: `python -m auth hash 'password'` inside
-  `backend/`), and a strong `JWT_SECRET`.
-
-## 2. Frontend → Vercel
-
-1. Vercel → *Add New → Project* → import this GitHub repo.
-2. **Root Directory:** `frontend` — Framework preset: **Create React App**
-   (auto-detected from `frontend/vercel.json`).
-3. Deploy. The SPA rewrite in `vercel.json` keeps deep links
-   (`/ai-content/queue`, …) working; `/api/*` is deliberately excluded from
-   the rewrite so API typos surface as 404s instead of the HTML shell.
-
-At this point the dashboard loads, but AI Content pages show
-"Backend unreachable" — the API isn't on Vercel.
-
-## 3. Point the frontend at the backend
-
-Vercel → Project → *Settings → Environment Variables*:
-
-```
-REACT_APP_MENTOR_API_URL = https://<backend-url>   # no trailing slash
-```
-
-Then **Redeploy** (CRA bakes env vars in at build time). Gate / approve /
-publish now work end-to-end.
-
-Optionally tighten backend CORS: `CORS_ORIGINS=https://<your-app>.vercel.app`.
-
-## 4. Local development (unchanged)
-
-```
-./run-backend.sh    # FastAPI on :8010 (memory store + generated import)
-./run-frontend.sh   # CRA on :3000, /api proxied to :8010
+```sh
+./run-backend.sh    # FastAPI on :8010
+./run-frontend.sh   # Mentor SPA on :3000; /api proxied to :8010
 ```
