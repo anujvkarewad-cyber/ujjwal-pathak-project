@@ -419,6 +419,30 @@ def test_submitted_student_has_authenticated_answer_pdf_url(db):
     assert submitted["answerUploadedAt"] == "2026-12-10T12:00:00Z"
 
 
+def test_uploaded_answer_sheet_is_submission_not_missing_roster(db):
+    """An uploaded PDF is received, even before self-marks create an attempt."""
+    test = _test("MT-UPLOADED", "Paper upload only", "2026-12-10", "Before Result Batch 2", "Group 2")
+    _seeded(db, [test], [])
+
+    async def save_upload():
+        await get_db()["answer_sheet_files"].insert_one({
+            "fileId": "AS-UPLOADED-001", "studentId": "UMP0201", "testId": "MT-UPLOADED",
+            "filename": "answers.pdf", "mimeType": "application/pdf", "createdAt": "2026-12-10T12:00:00Z",
+        })
+
+    asyncio.run(save_upload())
+    group = _one(db, "MT-UPLOADED")
+    uploaded = next(row for row in group["submitted"] if row["studentId"] == "UMP0201")
+    assert uploaded["uploadOnly"] is True
+    assert uploaded["score"] is None
+    assert uploaded["answerSheetUrl"] == "/api/student-tests/answer-sheet/AS-UPLOADED-001"
+    assert "UMP0201" not in {row["studentId"] for row in group["notSubmitted"]}
+    assert [row["studentId"] for row in group["notSubmitted"]] == ["UMP0202"]
+    assert group["audienceSize"] == group["totalStudents"] + len(group["notSubmitted"]) == 2
+    assert group["breakdown"][0]["submittedCount"] == 1
+    assert group["breakdown"][0]["pendingCount"] == 1
+
+
 def test_legacy_answer_url_remains_available_when_file_metadata_is_missing(db):
     test = _test("MT-LEGACY-PDF", "Legacy paper", "2026-12-10", "Before Result Batch 2", "Group 2")
     entry = _entry("UMP0201", "G2 Aniya", "MT-LEGACY-PDF", "Legacy paper", "2026-12-10", 70)
