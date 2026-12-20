@@ -66,6 +66,7 @@ jobs:
           node-version: "22"
 
       - name: Install mobile test dependencies
+        if: inputs.operation != 'rollback-web'
         working-directory: student-repo/mobile
         run: npm ci --ignore-scripts --no-audit --no-fund
 
