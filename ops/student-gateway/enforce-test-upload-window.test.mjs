@@ -51,3 +51,24 @@ test("APK sends test ID to protected backend and follows backend upload permissi
   assert.match(screen, /\{uploadOpen \? \(/);
   assert.match(screen, /Uploads are closed for this test/);
 });
+
+test("tracker proof limits agree at 15 MiB and use the single-request route", async () => {
+  const web = await read("api.js");
+  const nodeUpload = await read("lib/proof-upload.js");
+  const privateProof = await read("lib/private-proof.js");
+  const server = await read("server.js");
+  const nativeClient = await read("mobile/src/api/client.ts");
+  const nativeScreen = await read("mobile/src/screens/AddStudyLogScreen.tsx");
+  const nativeViewer = await read("mobile/src/services/privateProof.ts");
+  assert.match(web, /support\?\.maxBytes!==15\*1024\*1024/);
+  assert.match(web, /binary\.length>15\*1024\*1024/);
+  assert.match(web, /fetch\('\/api\/proof-upload'/);
+  assert.match(web, /size>15\*1024\*1024/);
+  assert.doesNotMatch(web, /\/api\/upload\/init/);
+  assert.match(nodeUpload, /MAX_PROOF_BYTES = 15 \* 1024 \* 1024/);
+  assert.match(privateProof, /const MAX = 15 \* 1024 \* 1024/);
+  assert.match(server, /Proof must be 15 MB or smaller/);
+  assert.match(nativeClient, /support\.maxBytes!==15\*1024\*1024/);
+  assert.match(nativeScreen, /const MAX_PROOF_BYTES = 15 \* 1024 \* 1024/);
+  assert.match(nativeViewer, /e\.loaded>15\*1024\*1024/);
+});

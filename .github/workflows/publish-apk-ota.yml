@@ -8,6 +8,12 @@ name: Publish APK Live OTA
 on:
   workflow_dispatch:
     inputs:
+      operation:
+        description: Publish current mobile code or restore the pre-upload Android update
+        type: choice
+        options: [publish, rollback-android]
+        default: publish
+        required: true
       message:
         description: "OTA release note"
         required: false
@@ -39,6 +45,7 @@ jobs:
           fetch-depth: 1
 
       - name: Checkout student-dashboard-frontend and apply patches
+        if: inputs.operation != 'rollback-android'
         run: |
           git clone --depth 1 https://github.com/anujvkarewad-cyber/student-dashboard-frontend.git student-repo
           cd student-repo
@@ -60,11 +67,80 @@ jobs:
           node "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/apply-student-test-materials.mjs" app.js
           node "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/enforce-test-upload-window.mjs" .
 
+      - name: Checkout mobile project config for OTA rollback
+        if: inputs.operation == 'rollback-android'
+        run: git clone --depth 1 https://github.com/anujvkarewad-cyber/student-dashboard-frontend.git student-repo
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
 
+      - name: Roll back Android to the pre-upload production update
+        if: inputs.operation == 'rollback-android'
+        working-directory: student-repo/mobile
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          EAS_PROJECT_ID: "fc2cb9eb-e3f0-40b2-9a74-7c996902602c"
+          RUNTIME_VERSION: "7be1710a01174bc61c7f6e6e6243247b0b905d68"
+        run: |
+          set -euo pipefail
+          trap 'status=$?; line=$LINENO; command=$BASH_COMMAND; echo "Rollback shell failure at line ${line} (exit ${status}): ${command}" >> "$GITHUB_STEP_SUMMARY"; echo "::error title=Android rollback diagnostic::Shell command failed at line ${line} with exit ${status}; see step summary."' ERR
+          if [ -z "${EXPO_TOKEN:-}" ]; then
+            echo "::error title=Missing EXPO_TOKEN::Cannot republish the previous Android update without the configured Expo connection."
+            exit 1
+          fi
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ! channel=$(npx --yes eas-cli@25.2.0 channel:view production --json --non-interactive 2>/tmp/eas-channel-view-error.log); then
+            tail -20 /tmp/eas-channel-view-error.log >> "$GITHUB_STEP_SUMMARY" || true
+            echo "::error title=Could not inspect Android production channel::No rollback was published."
+            exit 1
+          fi
+          if ! branch=$(node -e 'let d=JSON.parse(process.argv[1]), n=new Set(); function walk(x){if(!x||typeof x!=="object")return; if(Array.isArray(x.updateBranches)) for(const b of x.updateBranches) if(b?.name)n.add(b.name); for(const v of Object.values(x)) walk(v)} walk(d); if(n.size!==1){console.error(`Expected one production branch; got ${JSON.stringify([...n])}`);process.exit(2)} console.log([...n][0])' "$channel" 2>/tmp/eas-channel-parse-error.log); then
+            echo "$(cat /tmp/eas-channel-parse-error.log)" >> "$GITHUB_STEP_SUMMARY"
+            echo "$channel" | head -c 4000 >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=Could not resolve production channel branch::No rollback was published."
+            exit 1
+          fi
+          echo "Production channel currently maps to branch: $branch" | tee -a "$GITHUB_STEP_SUMMARY"
+          if ! groups=$(npx --yes eas-cli@25.2.0 update:list --branch "$branch" --platform android --runtime-version "$RUNTIME_VERSION" --limit 10 --json 2>/tmp/eas-update-list-error.log); then
+            tail -20 /tmp/eas-update-list-error.log >> "$GITHUB_STEP_SUMMARY" || true
+            echo "$groups" | tail -20 >> "$GITHUB_STEP_SUMMARY"
+            details=$( { grep -iE 'error|failed|not logged|unauthorized|project|branch|runtime' /tmp/eas-update-list-error.log 2>/dev/null | tail -5; echo "$groups" | tail -5; } | tr '\n' ' ' | cut -c1-700)
+            echo "::error title=Could not inspect Android OTA history::No rollback was published. EAS CLI: ${details:-no CLI detail returned}"
+            exit 1
+          fi
+          group_count=$(jq -er '.currentPage | length' <<< "$groups") || {
+            echo "$groups" | tail -20 >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=Unexpected Android OTA history response::No rollback was published."
+            exit 1
+          }
+          jq -c '.currentPage[:3][] | {group, message, runtimeVersion, platforms}' <<< "$groups" | tee -a "$GITHUB_STEP_SUMMARY" || true
+          if (( group_count < 3 )); then
+            echo "::error title=Insufficient Android OTA history::Expected both upload releases and one previous update; no rollback was published."
+            exit 1
+          fi
+          latest_message=$(jq -er '.currentPage[0].message' <<< "$groups")
+          previous_message=$(jq -er '.currentPage[1].message' <<< "$groups")
+          restore_message=$(jq -er '.currentPage[2].message' <<< "$groups")
+          restore_group=$(jq -er '.currentPage[2].group' <<< "$groups")
+          expected_message='Question Paper / Answer Key + PDF Viewer Fix'
+          if [[ "$latest_message" != "$expected_message" || "$previous_message" != "$expected_message" || "$restore_message" == "$expected_message" ]]; then
+            echo "::error title=OTA rollback stopped safely::The history did not match the two known upload-release updates; no update was republished."
+            exit 1
+          fi
+          echo "Republishing the Android update immediately before the two upload-release groups."
+          if ! publish_output=$(npx --yes eas-cli@25.2.0 update:republish --group "$restore_group" --platform android --force-end-active-rollout --non-interactive --message "Restore prior Android question-paper and answer UI" 2>&1); then
+            echo "$publish_output" | tail -30 >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=Android OTA republish failed::See the step summary for the CLI error; existing updates were not deleted."
+            exit 1
+          fi
+          echo "$publish_output"
+          after=$(npx --yes eas-cli@25.2.0 update:list --branch "$branch" --platform android --runtime-version "$RUNTIME_VERSION" --limit 1 --json)
+          jq -e '.currentPage[0].message == "Restore prior Android question-paper and answer UI"' <<< "$after" >/dev/null
+          echo "::notice title=Android OTA restored::The prior Android UI update is now latest on production."
+
       - name: Verify tests, TypeScript & OTA fingerprint, then publish EAS Update
+        if: inputs.operation != 'rollback-android'
         working-directory: student-repo/mobile
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
