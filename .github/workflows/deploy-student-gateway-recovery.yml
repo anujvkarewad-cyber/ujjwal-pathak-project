@@ -79,7 +79,9 @@ jobs:
           node --check app.js
           node --check server.js
           node --check lib/answer-upload.js
-          node --test test/answer-upload.test.mjs test/answer-upload-boundary.test.mjs test/student-test-upload-status.test.mjs test/solved-sheets-separate.test.mjs test/student-auth-boundary.test.mjs test/private-proof-client.test.mjs test/mentor-test-remark.test.mjs test/gateway-partial-timeout.test.mjs mobile/test/answer-upload-boundary.test.cjs mobile/test/student-test-upload-status.test.cjs mobile/test/solved-questions-apk.test.cjs mobile/test/test-document-opening.test.cjs mobile/test/student-auth-boundary.test.cjs
+          node --check lib/proof-upload.js
+          node --check lib/private-proof.js
+          node --test test/answer-upload.test.mjs test/answer-upload-boundary.test.mjs test/student-test-upload-status.test.mjs test/solved-sheets-separate.test.mjs test/student-auth-boundary.test.mjs test/private-proof-client.test.mjs test/private-proof.test.mjs test/proof-upload.test.mjs test/mentor-test-remark.test.mjs test/gateway-partial-timeout.test.mjs mobile/test/answer-upload-boundary.test.cjs mobile/test/student-test-upload-status.test.cjs mobile/test/solved-questions-apk.test.cjs mobile/test/test-document-opening.test.cjs mobile/test/student-auth-boundary.test.cjs mobile/test/proof-auth-ack.test.cjs
           node --test "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-test-materials.test.mjs" "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/enforce-test-upload-window.test.mjs"
           node scripts/test-web.js
 

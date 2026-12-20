@@ -146,6 +146,122 @@ await edit("test/student-test-upload-status.test.mjs", [
   ],
 ]);
 
+// The web tracker already sends a single authenticated PUT. Its UI advertises
+// 15 MiB for PDF/non-compressible proofs, but several clients and the private
+// storage service were capped at 10 MiB, so valid tracker submissions were
+// rejected only after the student pressed Submit. Align every layer at 15 MiB.
+// Keep this a single request: the old in-memory chunk sessions are not safe
+// across Cloud Run instances.
+await edit("api.js", [
+  ["web tracker capability limit", "support?.maxBytes!==10*1024*1024", "support?.maxBytes!==15*1024*1024"],
+  ["web tracker upload limit", "binary.length>10*1024*1024", "binary.length>15*1024*1024"],
+  ["web tracker upload error", "Study proof must be between 1 byte and 10 MB.", "Study proof must be between 1 byte and 15 MB."],
+  ["web tracker proof viewer limit", "size>10*1024*1024", "size>15*1024*1024"],
+  ["web tracker proof viewer error", "Proof exceeds 10 MB.", "Proof exceeds 15 MB."],
+]);
+await edit("lib/private-proof.js", [[
+  "private proof storage and retrieval limit",
+  "const MAX = 10 * 1024 * 1024;",
+  "const MAX = 15 * 1024 * 1024;",
+]]);
+await edit("lib/proof-upload.js", [
+  ["private proof upload limit", "export const MAX_PROOF_BYTES = 10 * 1024 * 1024;", "export const MAX_PROOF_BYTES = 15 * 1024 * 1024;"],
+  ["private proof declared-size error", "Proof must be 10 MB or smaller", "Proof must be 15 MB or smaller"],
+  ["private proof body-size error", "Proof must be between 1 byte and 10 MB", "Proof must be between 1 byte and 15 MB"],
+]);
+await edit("server.js", [
+  ["proof upload route limit error", 'Proof must be 10 MB or smaller', 'Proof must be 15 MB or smaller'],
+  ["preview capability limit", 'maxBytes: 10 * 1024 * 1024', 'maxBytes: 15 * 1024 * 1024'],
+  ["preview upload body limit", 'readBody(req, 10 * 1024 * 1024)', 'readBody(req, 15 * 1024 * 1024)'],
+]);
+await edit("mobile/src/api/client.ts", [[
+  "native tracker negotiated limit",
+  "support.maxBytes!==10*1024*1024",
+  "support.maxBytes!==15*1024*1024",
+]]);
+await edit("mobile/src/screens/AddStudyLogScreen.tsx", [
+  ["native tracker selected-file limit", "const MAX_PROOF_BYTES = 10 * 1024 * 1024;", "const MAX_PROOF_BYTES = 15 * 1024 * 1024;"],
+  ["native tracker file-size error", "Study proof must be 10 MB or smaller.", "Study proof must be 15 MB or smaller."],
+  ["native tracker picker size label", "Maximum file size: 10 MB", "Maximum file size: 15 MB"],
+]);
+await edit("mobile/src/screens/SolvedQuestionsScreen.tsx", [
+  ["native solved-proof selected-file limit", "const MAX_PROOF_BYTES = 10 * 1024 * 1024;", "const MAX_PROOF_BYTES = 15 * 1024 * 1024;"],
+  ["native solved-proof file-size error", "Practice sheet proof must be 10 MB or smaller.", "Practice sheet proof must be 15 MB or smaller."],
+  ["native solved-proof picker size label", "Attach solved sheet photo or PDF (max 10 MB)", "Attach solved sheet photo or PDF (max 15 MB)"],
+]);
+await edit("mobile/src/services/privateProof.ts", [
+  ["native proof viewer progress limit", "e.loaded>10*1024*1024", "e.loaded>15*1024*1024"],
+  ["native proof viewer response limit", "bytes.byteLength>10*1024*1024", "bytes.byteLength>15*1024*1024"],
+]);
+await edit("mobile/test/proof-auth-ack.test.cjs", [[
+  "native proof capability fixture limit",
+  "maxBytes:10485760",
+  "maxBytes:15728640",
+]]);
+await edit("test/private-proof-client.test.mjs", [[
+  "web proof capability fixture limit",
+  "maxBytes:10485760",
+  "maxBytes:15728640",
+]]);
+await edit("test/private-proof.test.mjs", [[
+  "private proof retrieval over-limit fixture",
+  "11*1024*1024",
+  "16*1024*1024",
+]]);
+await edit("test/private-proof.test.mjs", [[
+  "owner-script fallback strips public grants",
+  "  if(init.method==='PATCH'&&url.includes(`/files/${FILE}?`))return Response.json({id:FILE,appProperties:{umpOwner:OWNER,umpPurpose:'study-proof',umpSchema:'private-v1'}});",
+  "  if(init.method==='PATCH'&&url.includes(`/files/${FILE}?`))return Response.json({id:FILE,appProperties:{umpOwner:OWNER,umpPurpose:'study-proof',umpSchema:'private-v1'}});\n  if(url.includes(`/files/${FILE}/permissions?`))return Response.json({permissions:[{id:'public-grant',type:'anyone'}]});\n  if(init.method==='DELETE'&&url.includes(`/permissions/public-grant?`))return new Response(null,{status:204});",
+]]);
+await edit("test/private-proof.test.mjs", [
+  [
+    "Node capability advertises the matching 15 MB limit",
+    "assert.equal(result.body.private,true);assert.equal(calls.some(x=>x.url.includes('/upload/')),false);",
+    "assert.equal(result.body.private,true);assert.equal(result.body.maxBytes,15*1024*1024);assert.equal(calls.some(x=>x.url.includes('/upload/')),false);",
+  ],
+  [
+    "Worker capability advertises the matching 15 MB limit",
+    "assert.equal((await response.json()).private,true);assert.equal(calls.some(x=>x.url.includes('/upload/')),false);",
+    "const body=await response.json();assert.equal(body.private,true);assert.equal(body.maxBytes,15*1024*1024);assert.equal(calls.some(x=>x.url.includes('/upload/')),false);",
+  ],
+]);
+await edit("mobile/test/proof-auth-ack.test.cjs", [[
+  "native client rejects stale 10 MB capability",
+  "test('actual native proof client requires confirmed successful upload',async()=>{const h=harness();assert.equal((await h.api.uploadProof(input)).proofUrl,'/api/proof-file?fileId=synthetic_file');assert.equal(h.calls(),1);});",
+  "test('actual native proof client requires confirmed successful upload',async()=>{const h=harness();assert.equal((await h.api.uploadProof(input)).proofUrl,'/api/proof-file?fileId=synthetic_file');assert.equal(h.calls(),1);});\ntest('native proof client refuses stale 10 MB capability before file bytes',async()=>{const h=harness();h.capability({protocol:'private-v1',private:true,maxBytes:10485760});await assert.rejects(h.api.uploadProof(input),/unavailable/i);assert.equal(h.calls(),0);});",
+]]);
+await edit("test/private-proof-client.test.mjs", [[
+  "web client rejects stale 10 MB capability",
+  "if(String(url).includes('proof-capabilities'))return Response.json(mode==='old-server'?{}:{protocol:'private-v1',private:true,maxBytes:15728640});",
+  "if(String(url).includes('proof-capabilities'))return Response.json(mode==='old-server'?{}:mode==='stale-limit'?{protocol:'private-v1',private:true,maxBytes:10485760}:{protocol:'private-v1',private:true,maxBytes:15728640});",
+]]);
+await edit("test/private-proof-client.test.mjs", [[
+  "web tracker rejects stale 10 MB capability",
+  "test('web never sends file bytes to an old gateway without the private capability',async()=>{const h=harness();h.setMode('old-server');await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,1);assert.equal(h.calls[0].url,'/api/proof-capabilities');});",
+  "test('web never sends file bytes to an old gateway without the private capability',async()=>{const h=harness();h.setMode('old-server');await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,1);assert.equal(h.calls[0].url,'/api/proof-capabilities');});\ntest('web tracker refuses stale 10 MB capability before file bytes',async()=>{const h=harness();h.setMode('stale-limit');await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,1);assert.equal(h.calls[0].url,'/api/proof-capabilities');});",
+]]);
+await edit("test/proof-upload.test.mjs", [
+  [
+    "private proof max exported for boundary test",
+    "import { handleProofUpload, proofConfig } from '../lib/proof-upload.js';",
+    "import { handleProofUpload, proofConfig, MAX_PROOF_BYTES } from '../lib/proof-upload.js';",
+  ],
+  [
+    "private proof max boundary regression",
+    "test('unverified Apps Script config is recognized but never enables proof upload',()=>{",
+    "test('rejects proof above the advertised 15 MB limit before reading bytes',async()=>{\n const result=await handleProofUpload({method:'PUT',headers:{'x-proof-protocol':'private-v1','content-length':String(MAX_PROOF_BYTES+1)},readBody:async()=>{throw Error('body must not be read');},mentorApiUrl:'https://mentor.invalid',env:{GOOGLE_SERVICE_ACCOUNT_EMAIL:'storage@example.invalid',GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY:'synthetic',DRIVE_PROOF_FOLDER_ID:'private_folder'}});\n assert.equal(result.status,413);assert.match(result.body.error,/15 MB/);\n});\ntest('unverified Apps Script config is recognized but never enables proof upload',()=>{",
+  ],
+]);
+
+const mobileApiSource = await readFile(file("mobile/src/api/client.ts"), "utf8");
+if (!mobileApiSource.includes('createUploadTask(config.proofUploadUrl')) {
+  throw new Error("mobile/src/api/client.ts: tracker proof upload is not recognizable");
+}
+const privateProofClientTest = await readFile(file("test/private-proof-client.test.mjs"), "utf8");
+if (!privateProofClientTest.includes("maxBytes:15728640")) {
+  throw new Error("test/private-proof-client.test.mjs: proof capability fixture was not updated");
+}
+
 await writeFile(file("test/answer-upload.test.mjs"), `import assert from 'node:assert/strict';
 import test from 'node:test';
 import { handleAnswerUpload, MAX_ANSWER_BYTES } from '../lib/answer-upload.js';
