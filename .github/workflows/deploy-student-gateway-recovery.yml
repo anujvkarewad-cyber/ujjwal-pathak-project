@@ -1,7 +1,14 @@
 name: deploy-student-gateway-recovery
 
 on:
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Deploy the current release or restore the web revision active before the answer-upload rollout
+        type: choice
+        options: [deploy, rollback-web]
+        default: deploy
+        required: true
   push:
     branches: [main]
     paths:
@@ -28,6 +35,7 @@ jobs:
           fetch-depth: 1
 
       - name: Checkout student-dashboard-frontend and apply patches
+        if: inputs.operation != 'rollback-web'
         run: |
           git clone --depth 5 https://github.com/anujvkarewad-cyber/student-dashboard-frontend.git student-repo
           cd student-repo
@@ -53,6 +61,7 @@ jobs:
           node ../mentor-repo/ops/student-gateway/enforce-test-upload-window.mjs .
 
       - uses: actions/setup-node@v4
+        if: inputs.operation != 'rollback-web'
         with:
           node-version: "22"
 
@@ -61,6 +70,7 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Verify student gateway upload and current web tests
+        if: inputs.operation != 'rollback-web'
         working-directory: student-repo
         run: |
           node --check api/proxy.js
@@ -89,7 +99,33 @@ jobs:
         with:
           project_id: ${{ vars.GCP_PROJECT || 'ump-dashboard' }}
 
+      - name: Restore student-dashboard revision from before the answer-upload rollout
+        if: inputs.operation == 'rollback-web'
+        env:
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT || 'ump-dashboard' }}
+          GCP_REGION: ${{ vars.GCP_REGION || 'asia-south1' }}
+          GCP_WEB_SERVICE: student-dashboard
+          ROLLBACK_CUTOFF_UTC: "2026-12-20T16:58:55Z"
+        shell: bash
+        run: |
+          set -euo pipefail
+          revisions=$(gcloud run revisions list --service "$GCP_WEB_SERVICE" --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --format=json)
+          target=$(jq -er --arg cutoff "$ROLLBACK_CUTOFF_UTC" '[.[] | select(.metadata.creationTimestamp < $cutoff)] | sort_by(.metadata.creationTimestamp) | last | .metadata.name' <<< "$revisions")
+          current=$(gcloud run services describe "$GCP_WEB_SERVICE" --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --format='json(status.traffic)' | jq -er '[.status.traffic[] | select((.percent // 0) > 0) | .revisionName][0]')
+          if [[ "$target" == "$current" ]]; then
+            echo "Refusing rollback: pre-rollout revision is already receiving traffic ($target)."
+            exit 1
+          fi
+          echo "Restoring pre-rollout student-dashboard revision: $target"
+          gcloud run services update-traffic "$GCP_WEB_SERVICE" --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --to-revisions "$target=100" --quiet
+          service=$(gcloud run services describe "$GCP_WEB_SERVICE" --project "$GCP_PROJECT_ID" --region "$GCP_REGION" --format='json(status.traffic,status.url)')
+          jq -e --arg target "$target" '[.status.traffic[] | select(.revisionName == $target and (.percent // 0) == 100)] | length == 1' <<< "$service" >/dev/null
+          url=$(jq -er '.status.url | select(startswith("https://"))' <<< "$service")
+          curl --fail --silent --show-error --max-time 60 "$url/api/health" | jq -e '.ok == true and .backendConfigured == true' >/dev/null
+          echo "Pre-rollout revision restored and health check passed: $target"
+
       - name: Deploy student-dashboard candidate, verify 4-tier recovery, and promote
+        if: inputs.operation != 'rollback-web'
         working-directory: student-repo
         env:
           GCP_PROJECT_ID: ${{ vars.GCP_PROJECT || 'ump-dashboard' }}
@@ -165,6 +201,7 @@ jobs:
           } 2>&1 | tee "$RUNNER_TEMP/student-deploy.log"
 
       - name: Verify mobile APK OTA fingerprint compatibility & publish OTA if EXPO_TOKEN configured
+        if: inputs.operation != 'rollback-web'
         continue-on-error: true
         working-directory: student-repo/mobile
         env:
