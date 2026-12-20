@@ -8,6 +8,12 @@ name: Publish APK Live OTA
 on:
   workflow_dispatch:
     inputs:
+      operation:
+        description: Publish current mobile code or restore the pre-upload Android update
+        type: choice
+        options: [publish, rollback-android]
+        default: publish
+        required: true
       message:
         description: "OTA release note"
         required: false
@@ -39,6 +45,7 @@ jobs:
           fetch-depth: 1
 
       - name: Checkout student-dashboard-frontend and apply patches
+        if: inputs.operation != 'rollback-android'
         run: |
           git clone --depth 1 https://github.com/anujvkarewad-cyber/student-dashboard-frontend.git student-repo
           cd student-repo
@@ -60,11 +67,48 @@ jobs:
           node "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/apply-student-test-materials.mjs" app.js
           node "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/enforce-test-upload-window.mjs" .
 
+      - name: Checkout mobile project config for OTA rollback
+        if: inputs.operation == 'rollback-android'
+        run: git clone --depth 1 https://github.com/anujvkarewad-cyber/student-dashboard-frontend.git student-repo
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
 
+      - name: Roll back Android to the pre-upload production update
+        if: inputs.operation == 'rollback-android'
+        working-directory: student-repo/mobile
+        env:
+          EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
+          EAS_PROJECT_ID: "fc2cb9eb-e3f0-40b2-9a74-7c996902602c"
+          RUNTIME_VERSION: "7be1710a01174bc61c7f6e6e6243247b0b905d68"
+        run: |
+          set -euo pipefail
+          if [ -z "${EXPO_TOKEN:-}" ]; then
+            echo "::error title=Missing EXPO_TOKEN::Cannot republish the previous Android update without the configured Expo connection."
+            exit 1
+          fi
+          groups=$(npx --yes eas-cli@25.2.0 update:list --branch production --platform android --runtime-version "$RUNTIME_VERSION" --limit 10 --json)
+          latest_message=$(jq -er '.currentPage[0].message' <<< "$groups")
+          previous_message=$(jq -er '.currentPage[1].message' <<< "$groups")
+          restore_group=$(jq -er '.currentPage[2].group' <<< "$groups")
+          expected_message='Question Paper / Answer Key + PDF Viewer Fix'
+          if [[ "$latest_message" != "$expected_message" || "$previous_message" != "$expected_message" ]]; then
+            echo "::error title=OTA rollback stopped safely::The two latest Android groups are not the upload rollout; no update was republished."
+            exit 1
+          fi
+          if [[ "$(jq -er '.currentPage[2].message' <<< "$groups")" == "$expected_message" ]]; then
+            echo "::error title=OTA rollback stopped safely::The proposed previous update also has the upload-release message; manual group review is required."
+            exit 1
+          fi
+          echo "Republishing the Android update immediately before the two upload-release groups."
+          npx --yes eas-cli@25.2.0 update:republish --group "$restore_group" --platform android --force-end-active-rollout --non-interactive --message "Restore prior Android question-paper and answer UI"
+          after=$(npx --yes eas-cli@25.2.0 update:list --branch production --platform android --runtime-version "$RUNTIME_VERSION" --limit 1 --json)
+          jq -e '.currentPage[0].message == "Restore prior Android question-paper and answer UI"' <<< "$after" >/dev/null
+          echo "::notice title=Android OTA restored::The prior Android UI update is now latest on production."
+
       - name: Verify tests, TypeScript & OTA fingerprint, then publish EAS Update
+        if: inputs.operation != 'rollback-android'
         working-directory: student-repo/mobile
         env:
           EXPO_TOKEN: ${{ secrets.EXPO_TOKEN }}
