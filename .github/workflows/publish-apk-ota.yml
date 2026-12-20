@@ -91,7 +91,8 @@ jobs:
           if ! groups=$(npx --yes eas-cli@25.2.0 update:list --branch production --platform android --runtime-version "$RUNTIME_VERSION" --limit 10 --json 2>/tmp/eas-update-list-error.log); then
             tail -20 /tmp/eas-update-list-error.log >> "$GITHUB_STEP_SUMMARY" || true
             echo "$groups" | tail -20 >> "$GITHUB_STEP_SUMMARY"
-            echo "::error title=Could not inspect Android OTA history::No rollback was published. See the step summary for the CLI error."
+            details=$(tail -8 /tmp/eas-update-list-error.log 2>/dev/null | tr '\n' ' ' | cut -c1-700)
+            echo "::error title=Could not inspect Android OTA history::No rollback was published. EAS CLI: ${details:-no CLI detail returned}"
             exit 1
           fi
           group_count=$(jq -er '.currentPage | length' <<< "$groups") || {
