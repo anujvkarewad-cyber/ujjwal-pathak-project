@@ -88,21 +88,38 @@ jobs:
             echo "::error title=Missing EXPO_TOKEN::Cannot republish the previous Android update without the configured Expo connection."
             exit 1
           fi
-          groups=$(npx --yes eas-cli@25.2.0 update:list --branch production --platform android --runtime-version "$RUNTIME_VERSION" --limit 10 --json)
-          latest_message=$(jq -er '.currentPage[0].message' <<< "$groups")
-          previous_message=$(jq -er '.currentPage[1].message' <<< "$groups")
-          restore_group=$(jq -er '.currentPage[2].group' <<< "$groups")
-          expected_message='Question Paper / Answer Key + PDF Viewer Fix'
-          if [[ "$latest_message" != "$expected_message" || "$previous_message" != "$expected_message" ]]; then
-            echo "::error title=OTA rollback stopped safely::The two latest Android groups are not the upload rollout; no update was republished."
+          if ! groups=$(npx --yes eas-cli@25.2.0 update:list --branch production --platform android --runtime-version "$RUNTIME_VERSION" --limit 10 --json 2>/tmp/eas-update-list-error.log); then
+            tail -20 /tmp/eas-update-list-error.log >> "$GITHUB_STEP_SUMMARY" || true
+            echo "$groups" | tail -20 >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=Could not inspect Android OTA history::No rollback was published. See the step summary for the CLI error."
             exit 1
           fi
-          if [[ "$(jq -er '.currentPage[2].message' <<< "$groups")" == "$expected_message" ]]; then
-            echo "::error title=OTA rollback stopped safely::The proposed previous update also has the upload-release message; manual group review is required."
+          group_count=$(jq -er '.currentPage | length' <<< "$groups") || {
+            echo "$groups" | tail -20 >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=Unexpected Android OTA history response::No rollback was published."
+            exit 1
+          }
+          jq -r '.currentPage[:3][] | "group=\(.group) message=\(.message) runtime=\(.runtimeVersion) platforms=\(.platforms|join(","))"' <<< "$groups" | tee -a "$GITHUB_STEP_SUMMARY"
+          if (( group_count < 3 )); then
+            echo "::error title=Insufficient Android OTA history::Expected both upload releases and one previous update; no rollback was published."
+            exit 1
+          fi
+          latest_message=$(jq -er '.currentPage[0].message' <<< "$groups")
+          previous_message=$(jq -er '.currentPage[1].message' <<< "$groups")
+          restore_message=$(jq -er '.currentPage[2].message' <<< "$groups")
+          restore_group=$(jq -er '.currentPage[2].group' <<< "$groups")
+          expected_message='Question Paper / Answer Key + PDF Viewer Fix'
+          if [[ "$latest_message" != "$expected_message" || "$previous_message" != "$expected_message" || "$restore_message" == "$expected_message" ]]; then
+            echo "::error title=OTA rollback stopped safely::The history did not match the two known upload-release updates; no update was republished."
             exit 1
           fi
           echo "Republishing the Android update immediately before the two upload-release groups."
-          npx --yes eas-cli@25.2.0 update:republish --group "$restore_group" --platform android --force-end-active-rollout --non-interactive --message "Restore prior Android question-paper and answer UI"
+          if ! publish_output=$(npx --yes eas-cli@25.2.0 update:republish --group "$restore_group" --platform android --force-end-active-rollout --non-interactive --message "Restore prior Android question-paper and answer UI" 2>&1); then
+            echo "$publish_output" | tail -30 >> "$GITHUB_STEP_SUMMARY"
+            echo "::error title=Android OTA republish failed::See the step summary for the CLI error; existing updates were not deleted."
+            exit 1
+          fi
+          echo "$publish_output"
           after=$(npx --yes eas-cli@25.2.0 update:list --branch production --platform android --runtime-version "$RUNTIME_VERSION" --limit 1 --json)
           jq -e '.currentPage[0].message == "Restore prior Android question-paper and answer UI"' <<< "$after" >/dev/null
           echo "::notice title=Android OTA restored::The prior Android UI update is now latest on production."
