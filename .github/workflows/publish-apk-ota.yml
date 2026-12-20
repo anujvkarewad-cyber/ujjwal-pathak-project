@@ -84,6 +84,7 @@ jobs:
           RUNTIME_VERSION: "7be1710a01174bc61c7f6e6e6243247b0b905d68"
         run: |
           set -euo pipefail
+          trap 'status=$?; line=$LINENO; command=$BASH_COMMAND; echo "Rollback shell failure at line ${line} (exit ${status}): ${command}" >> "$GITHUB_STEP_SUMMARY"; echo "::error title=Android rollback diagnostic::Shell command failed at line ${line} with exit ${status}; see step summary."' ERR
           if [ -z "${EXPO_TOKEN:-}" ]; then
             echo "::error title=Missing EXPO_TOKEN::Cannot republish the previous Android update without the configured Expo connection."
             exit 1
