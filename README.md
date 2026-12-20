@@ -25,9 +25,10 @@ Full setup, URLs, mentor access and import details: **[CODESPACES.md](CODESPACES
 
 ## Deployment
 
-Production runs on **Koyeb** from the repo-root `Dockerfile` (API + mentor SPA
-in one container) — Vercel is disabled (HTTP 402 `DEPLOYMENT_DISABLED`).
-See **[docs/KOYEB_MIGRATION.md](docs/KOYEB_MIGRATION.md)**.
+The mentor dashboard and backend deploy to **Google Cloud Run** through the
+`deploy-cloud-run` GitHub Actions workflow on pushes to `main`. See
+**[docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)** for the current deployment policy
+and the separate student-app OTA release path.
 
 ## Tests
 

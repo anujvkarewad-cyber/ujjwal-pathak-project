@@ -62,7 +62,7 @@ student-dashboard-frontend/
 │                               #   (window.UMP_LEARNING_DATA ← mobile data)
 ├── api.js                      # existing mentor backend integration:
 │                               #   callAPI(action, payload) → POST /api/proxy
-│                               #   (Vercel proxy → Apps Script; login, tracker,
+│                               #   (legacy proxy → Apps Script; login, tracker,
 │                               #    leaderboard, notes, notifications, …)
 ├── service-worker.js / firebase-*.js   # PWA + FCM push
 ├── scripts/build-web-learning-data.js  # builds web bank FROM mobile data
