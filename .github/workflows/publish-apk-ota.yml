@@ -94,18 +94,12 @@ jobs:
             echo "::error title=Could not inspect Android production channel::No rollback was published."
             exit 1
           fi
-          branch_names=$(jq -cer '[.. | objects | .updateBranches? // empty | .[]? | .name? // empty] | unique' <<< "$channel") || {
+          if ! branch=$(node -e 'let d=JSON.parse(process.argv[1]), n=new Set(); function walk(x){if(!x||typeof x!=="object")return; if(Array.isArray(x.updateBranches)) for(const b of x.updateBranches) if(b?.name)n.add(b.name); for(const v of Object.values(x)) walk(v)} walk(d); if(n.size!==1){console.error(`Expected one production branch; got ${JSON.stringify([...n])}`);process.exit(2)} console.log([...n][0])' "$channel" 2>/tmp/eas-channel-parse-error.log); then
+            echo "$(cat /tmp/eas-channel-parse-error.log)" >> "$GITHUB_STEP_SUMMARY"
             echo "$channel" | head -c 4000 >> "$GITHUB_STEP_SUMMARY"
-            echo "::error title=Could not parse production channel mapping::No rollback was published."
-            exit 1
-          }
-          branch_count=$(jq -er 'length' <<< "$branch_names")
-          if (( branch_count != 1 )); then
-            echo "Production channel branch names: $branch_names" >> "$GITHUB_STEP_SUMMARY"
-            echo "::error title=Production channel mapping is ambiguous::Expected exactly one branch; no rollback was published."
+            echo "::error title=Could not resolve production channel branch::No rollback was published."
             exit 1
           fi
-          branch=$(jq -er '.[0]' <<< "$branch_names")
           echo "Production channel currently maps to branch: $branch" | tee -a "$GITHUB_STEP_SUMMARY"
           if ! groups=$(npx --yes eas-cli@25.2.0 update:list --branch "$branch" --platform android --runtime-version "$RUNTIME_VERSION" --limit 10 --json 2>/tmp/eas-update-list-error.log); then
             tail -20 /tmp/eas-update-list-error.log >> "$GITHUB_STEP_SUMMARY" || true
