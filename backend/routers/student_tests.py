@@ -379,7 +379,7 @@ async def list_tests(body: StudentLogin):
         is_paper_test = (test.get("kind") or "mcq-test") == "paper-test"
         late_upload_allowed = bool(is_paper_test and unlock and unlock.get("status") == "open" and not upload)
         late_submission_allowed = bool(
-            is_paper_test and state == "closed" and unlock and unlock.get("status") == "submitted" and upload
+            is_paper_test and state == "closed" and unlock and unlock.get("status") in {"open", "submitted"} and upload
         )
         answer_upload_allowed = bool(
             is_paper_test and not upload and (state == "open" or late_upload_allowed)
@@ -524,7 +524,7 @@ async def paper(body: PaperRequest):
         is_paper_test and state == "closed" and late_unlock and late_unlock.get("status") == "open" and not answer_upload
     )
     late_submission_allowed = bool(
-        is_paper_test and state == "closed" and late_unlock and late_unlock.get("status") == "submitted" and answer_upload
+        is_paper_test and state == "closed" and late_unlock and late_unlock.get("status") in {"open", "submitted"} and answer_upload
     )
     late_access_allowed = late_upload_allowed or late_submission_allowed
     marks_submission_allowed = bool(
@@ -573,6 +573,7 @@ async def paper(body: PaperRequest):
             "answerSheetUploaded": bool(answer_upload),
             "selfMarksSubmitted": bool(prior_paper_submission and prior_paper_submission.get("selfMarks")),
             "selfMarks": prior_paper_submission.get("score") if prior_paper_submission else None,
+            "selfRemarks": prior_paper_submission.get("remarks") if prior_paper_submission else "",
             "uploadedAnswerUrl": (
                 f"/api/student-tests/answer-sheet/{answer_upload['fileId']}"
                 if answer_upload and answer_upload.get("fileId") else ""
@@ -641,7 +642,7 @@ async def submit(body: SubmitRequest):
         late_unlock = await _late_upload_unlock(db, sid, body.testId, include_submitted=True)
         uploaded_sheet = await _latest_answer_upload(db, sid, body.testId)
         late_paper_submission_allowed = bool(
-            late_unlock and late_unlock.get("status") == "submitted" and uploaded_sheet
+            late_unlock and late_unlock.get("status") in {"open", "submitted"} and uploaded_sheet
         )
     if state != "open" and not late_paper_submission_allowed:
         detail = "Is test ki window abhi shuru nahi hui" if state == "upcoming" else "Is test ki window band ho gayi; ab submission nahi ho sakta"
@@ -847,7 +848,7 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
         )
         marks_allowed = bool(
             state == "open"
-            or (state == "closed" and unlock and unlock.get("status") == "submitted")
+            or (state == "closed" and unlock and unlock.get("status") in {"open", "submitted"})
         )
         return {
             "ok": True,

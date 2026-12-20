@@ -126,6 +126,7 @@ def test_upload_and_retrieve_answer_sheet(client, mentor_headers):
     assert paper_after_marks.status_code == 200, paper_after_marks.text
     assert paper_after_marks.json()["test"]["selfMarksSubmitted"] is True
     assert paper_after_marks.json()["test"]["selfMarks"] == 72
+    assert paper_after_marks.json()["test"]["selfRemarks"] == "checked"
 
     # Retrieve as student (own file)
     file_id = data["fileId"]
@@ -198,6 +199,15 @@ def test_closed_window_rejects_upload_until_mentor_reopens(client, mentor_header
         assert unlock["status"] == "submitted"
     asyncio.run(assert_consumed())
 
+    # Reopening again after the one-time upload should unlock marks too, even
+    # while the unlock document is open rather than submitted.
+    async def reopen_marks_after_upload():
+        await get_db()[LATE_TEST_UPLOAD_UNLOCKS].update_one(
+            {"studentId": "UMP0010", "testId": "PAPER-LATE"},
+            {"$set": {"status": "open"}},
+        )
+    asyncio.run(reopen_marks_after_upload())
+
     # A reopened, already-uploaded paper remains visible and writable for marks;
     # the upload was one-time, but self-evaluation is still allowed.
     listed = client.post("/api/student-tests/list", json={
@@ -206,6 +216,7 @@ def test_closed_window_rejects_upload_until_mentor_reopens(client, mentor_header
     late_item = next(item for item in listed.json()["tests"] if item["testId"] == "PAPER-LATE")
     assert late_item["status"] == "open"
     assert late_item["lateSubmissionAllowed"] is True
+    assert late_item["marksSubmissionAllowed"] is True
     assert late_item["answerUploadAllowed"] is False
 
     paper = client.post("/api/student-tests/paper", json={
@@ -214,6 +225,7 @@ def test_closed_window_rejects_upload_until_mentor_reopens(client, mentor_header
     assert paper.status_code == 200, paper.text
     assert paper.json()["test"]["readOnly"] is False
     assert paper.json()["test"]["lateSubmissionAllowed"] is True
+    assert paper.json()["test"]["marksSubmissionAllowed"] is True
 
     marks = client.post("/api/student-tests/submit", json={
         "studentId": "UMP0010", "password": "test-pass-123", "testId": "PAPER-LATE",
