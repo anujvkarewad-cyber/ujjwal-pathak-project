@@ -16,8 +16,8 @@ test("web uploads carry test ID and display closed-window state", async () => {
     /testId: String\(meta\.testId \|\| test\.testId \|\| test\.id/,
   );
   assert.match(app, /X-Test-Id/);
-  assert.match(app, /meta\.readOnly === true \|\| meta\.status === 'closed'/);
-  assert.match(app, /meta\.lateUploadAllowed !== true/);
+  assert.match(app, /meta\.readOnly !== true && meta\.status !== 'closed'/);
+  assert.match(app, /meta\.lateUploadAllowed === true/);
   assert.doesNotMatch(app, /data-test-upload/);
   assert.match(app, /data-test=/);
   assert.match(app, /Step 2: Upload Answer Sheet/);
@@ -34,18 +34,20 @@ test("web uploads carry test ID and display closed-window state", async () => {
   assert.doesNotMatch(relay, /student\.test\.uploadSubmission/);
 });
 
-test("APK upload uses backend deadline enforcement and hides closed-window picker", async () => {
+test("APK sends test ID to protected backend and follows backend upload permission", async () => {
   const service = await read("mobile/src/services/mentorTests.ts");
   const screen = await read("mobile/src/screens/MentorTestScreen.tsx");
   assert.match(service, /PYTHON_BACKEND \+ '\/api\/student-tests\/upload'/);
-  assert.match(service, /X-Test-Id/);
-  assert.match(
-    service,
-    /readOnly: \(meta\.readOnly === true \|\| meta\.status === 'closed'\) && meta\.lateUploadAllowed !== true/,
-  );
-  assert.match(screen, /testId: meta\?\.testId \|\| testId/);
-  assert.match(screen, /uploading \|\| evaluated \|\| meta\?\.readOnly/);
-  assert.match(screen, /!meta\?\.readOnly \? \(/);
-  assert.match(screen, /meta\?\.readOnly \? \(/);
-  assert.match(screen, /answer-sheet upload is disabled/i);
+  assert.match(service, /testId: opts\.testId/);
+  const uploader = service.match(/export async function uploadAnswerSheet\([\s\S]*?(?=\nexport async function submitSelfMarks)/)?.[0] || "";
+  assert.match(uploader, /byExtension: Record<string, string>/);
+  assert.match(uploader, /Unsupported answer sheet\. Use PDF, JPEG, PNG, or WebP/);
+  assert.match(uploader, /fetch\(PYTHON_BACKEND \+ '\/api\/student-tests\/upload'/);
+  assert.doesNotMatch(uploader, /fetch\(APPS_SCRIPT_URL,\s*\{/);
+  assert.match(service, /answerUploadAllowed: flag\(src\?\.answerUploadAllowed\)/);
+  assert.match(service, /uploadedAnswerUrl\?\.startsWith\('\/'\) \? `\$\{PYTHON_BACKEND\}\$\{uploadedAnswerUrl\}`/);
+  assert.match(screen, /uploadAnswerSheet\(\{ testId, base64, mimeType: mime, filename: name \}\)/);
+  assert.match(screen, /const uploadOpen = answerUploaded \? meta\?\.answerUploadAllowed === true : meta\?\.answerUploadAllowed !== false/);
+  assert.match(screen, /\{uploadOpen \? \(/);
+  assert.match(screen, /Uploads are closed for this test/);
 });

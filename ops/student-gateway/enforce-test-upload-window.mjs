@@ -32,8 +32,8 @@ async function editOneOf(path, label, pairs) {
 await edit("app.js", [
   [
     "web upload passes test ID",
-    "startAnswerUpload({ file, btn, progDiv, errDiv, uploadCurrent, onDone:",
-    "startAnswerUpload({ file, btn, progDiv, errDiv, uploadCurrent, testId: String(meta.testId || test.testId || test.id || ''), onDone:",
+    "          file, btn, progDiv, errDiv, uploadCurrent,\n          onDone: (url) => {",
+    "          file, btn, progDiv, errDiv, uploadCurrent, testId: String(meta.testId || test.testId || test.id || ''),\n          onDone: (url) => {",
   ],
   [
     "web upload signature accepts test ID",
@@ -42,8 +42,13 @@ await edit("app.js", [
   ],
   [
     "chunk session carries test ID",
-    "        'X-Session-Password': actor?.password || '',\n        'X-File-Name':",
-    "        'X-Session-Password': actor?.password || '',\n        'X-Test-Id': String(testId || ''),\n        'X-File-Name':",
+    "    xhr.setRequestHeader('X-Session-Password', actor?.password || '');\n    xhr.setRequestHeader('X-File-Name',",
+    "    xhr.setRequestHeader('X-Session-Password', actor?.password || '');\n    xhr.setRequestHeader('X-Test-Id', String(testId || ''));\n    xhr.setRequestHeader('X-File-Name',",
+  ],
+  [
+    "web upload status respects the backend window and late reopen",
+    `    const uploadAllowed = () =>\n      answerUploadedNow() ? meta.answerUploadAllowed === true : meta.answerUploadAllowed !== false;`,
+    `    const uploadAllowed = () =>\n      answerUploadedNow() ? meta.answerUploadAllowed === true :\n        meta.answerUploadAllowed !== false &&\n        ((meta.readOnly !== true && meta.status !== 'closed') || meta.lateUploadAllowed === true);`,
   ],
   [
     "web renders backend error",
@@ -54,16 +59,6 @@ await edit("app.js", [
     "web accepts backend URL response",
     "const result = data?.result;",
     "const result = data?.url || data?.result;",
-  ],
-  [
-    "web preserves reopened upload UI and explains ordinary closed tests",
-    "      // Setup Viewer Button\n      player.querySelectorAll('.test-viewer-btn').forEach(btn => {",
-    `      if ((meta.readOnly === true || meta.status === 'closed') && meta.lateUploadAllowed !== true) {\n        const upload = player.querySelector('#upload-btn')?.parentElement;\n        if (upload) upload.remove();\n        const notice = document.createElement('p');\n        notice.className = 'muted';\n        notice.textContent = 'The test window is closed. The question paper remains available in read-only mode.';\n        player.querySelector('.card')?.appendChild(notice);\n      }\n\n      // Setup Viewer Button\n      player.querySelectorAll('.test-viewer-btn').forEach(btn => {`,
-  ],
-  [
-    "closed UI does not bind missing button",
-    '      player.querySelector("#upload-btn").onclick = () => {',
-    '      const uploadButton = player.querySelector("#upload-btn");\n      if (uploadButton) uploadButton.onclick = () => {',
   ],
 ]);
 
@@ -77,7 +72,7 @@ const ALLOWED = new Set(['application/pdf', 'image/jpeg', 'image/png', 'image/we
 export async function handleAnswerUpload({ method, headers, readBody, mentorApiUrl }) {
   if (method !== 'PUT') return { status: 405, body: { error: 'PUT required' } };
   const length = Number(headers['content-length'] || 0);
-  if (length > MAX_ANSWER_BYTES) return { status: 413, body: { error: 'Answer sheet exceeds the 20 MB limit.' } };
+  if (length > MAX_ANSWER_BYTES) return { status: 413, body: { error: 'Answer sheet exceeds the 34 MB relay limit.' } };
   const bytes = await readBody(MAX_ANSWER_BYTES + 1);
   return processAnswerUpload({ headers, bytes, mentorApiUrl });
 }
@@ -86,12 +81,19 @@ export async function processAnswerUpload({ headers, bytes, mentorApiUrl }) {
   const studentId = String(headers['x-student-id'] || '').trim().toUpperCase();
   const password = String(headers['x-session-password'] || '');
   const testId = String(headers['x-test-id'] || '').trim();
-  const mimeType = String(headers['content-type'] || '').split(';')[0].toLowerCase();
-  if (!/^[A-Z0-9_-]{3,40}$/.test(studentId)) return { status: 400, body: { error: 'Invalid student ID' } };
-  if (!testId) return { status: 400, body: { error: 'Test ID is required.' } };
+  const requestedMime = String(headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const rawName = String(headers['x-file-name'] || 'answer');
+  let decodedName;
+  try { decodedName = decodeURIComponent(rawName); } catch { decodedName = rawName; }
+  const extension = decodedName.split('.').pop().toLowerCase();
+  const extensionMime = { pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' }[extension];
+  const mimeType = requestedMime === 'application/octet-stream' || !requestedMime ? (extensionMime || requestedMime) : requestedMime;
+  if (!/^[A-Z0-9_-]{3,32}$/.test(studentId)) return { status: 400, body: { error: 'Invalid student ID' } };
+  if (!password) return { status: 400, body: { error: 'Login required.' } };
+  if (testId.length < 2 || testId.length > 96) return { status: 400, body: { error: 'Invalid test ID.' } };
   if (!ALLOWED.has(mimeType)) return { status: 415, body: { error: 'Only PDF, JPEG, PNG or WebP answers are accepted' } };
   if (!bytes?.length || bytes.length > MAX_ANSWER_BYTES) return { status: 413, body: { error: 'Answer sheet must be between 1 byte and 34 MB.' } };
-  const filename = decodeURIComponent(String(headers['x-file-name'] || 'answer')).split(/[\\\\/]/).pop().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 180);
+  const filename = decodedName.split(/[\\\\/]/).pop().replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 180);
   // Use the same canonical backend origin as the student test client. The
   // gateway's legacy MENTOR_API_URL can be unset or point at the Apps Script
   // relay host; that caused the browser to receive a generic 503.
@@ -128,103 +130,271 @@ export async function processAnswerUpload({ headers, bytes, mentorApiUrl }) {
 }
 `;
 await writeFile(file("lib/answer-upload.js"), answerLib);
+await edit("server.js", [
+  [
+    "answer upload limit error matches relay cap",
+    'sendJson(res, 413, { error: "Answer sheet must be 10 MB or smaller" });',
+    'sendJson(res, 413, { error: "Answer sheet must be 34 MB or smaller" });',
+  ],
+]);
+
+await edit("test/student-test-upload-status.test.mjs", [
+  [
+    "web upload status test matches late-reopen gate",
+    "assert.match(app, /answerUploadedNow\\(\\) \\? meta\\.answerUploadAllowed === true : meta\\.answerUploadAllowed !== false/);",
+    "assert.match(app, /answerUploadedNow\\(\\) \\? meta\\.answerUploadAllowed === true :/);\n  assert.match(app, /meta\\.lateUploadAllowed === true/);",
+  ],
+]);
+
+await writeFile(file("test/answer-upload.test.mjs"), `import assert from 'node:assert/strict';
+import test from 'node:test';
+import { handleAnswerUpload, MAX_ANSWER_BYTES } from '../lib/answer-upload.js';
+
+const FILE = Buffer.from('synthetic-answer-sheet-bytes');
+const BACKEND = 'https://ujjwal-pathak-app-566076646952.asia-south1.run.app';
+
+async function exercise({ method = 'PUT', mime = 'application/pdf', studentId = 'UMP0001', password = 'synthetic-password', testId = 'paper-test', bytes = FILE, contentLength = bytes.length, plan = null, upstream = { ok: true, url: '/api/student-tests/answer-sheet/AS-test' } } = {}) {
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (String(url).endsWith('/api/uploads/init')) return { ok: true, json: async () => plan || { uploadId: 'stage-test', chunkSize: bytes.length, chunks: 1 } };
+    if (String(url).includes('/api/uploads/stage-test/chunks/')) return { ok: true, json: async () => ({ ok: true }) };
+    if (String(url).endsWith('/api/uploads/stage-test')) return { ok: true, json: async () => ({ ok: true }) };
+    return { ok: upstream.ok, status: upstream.ok ? 200 : 409, json: async () => upstream };
+  };
+  let read = false;
+  try {
+    const response = await handleAnswerUpload({
+      method,
+      headers: {
+        'content-length': String(contentLength),
+        'content-type': mime,
+        'x-student-id': studentId,
+        'x-session-password': password,
+        'x-test-id': testId,
+        'x-file-name': encodeURIComponent('answer.pdf'),
+      },
+      readBody: async () => { read = true; return bytes; },
+      mentorApiUrl: 'ignored-old-config.invalid',
+    });
+    return { response, calls, wasRead: read };
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+}
+
+test('rejects non-PUT requests before reading or contacting the backend', async () => {
+  const h = await exercise({ method: 'POST' });
+  assert.equal(h.response.status, 405);
+  assert.equal(h.wasRead, false);
+  assert.equal(h.calls.length, 0);
+});
+
+test('enforces relay size before reading the request body', async () => {
+  const h = await exercise({ contentLength: MAX_ANSWER_BYTES + 1 });
+  assert.equal(h.response.status, 413);
+  assert.equal(h.wasRead, false);
+  assert.equal(h.calls.length, 0);
+});
+
+test('rejects missing student credentials before relay', async () => {
+  const badId = await exercise({ studentId: 'x' });
+  assert.equal(badId.response.status, 400);
+  assert.equal(badId.calls.length, 0);
+  const noPassword = await exercise({ password: '' });
+  assert.equal(noPassword.response.status, 400);
+  assert.equal(noPassword.calls.length, 0);
+});
+
+test('rejects missing test ID and unsupported MIME before relay', async () => {
+  const missing = await exercise({ testId: '' });
+  assert.equal(missing.response.status, 400);
+  assert.equal(missing.calls.length, 0);
+  const unsupported = await exercise({ mime: 'image/heic' });
+  assert.equal(unsupported.response.status, 415);
+  assert.equal(unsupported.calls.length, 0);
+});
+
+test('forwards PDF, JPEG, PNG and WebP to the protected upload API', async () => {
+  for (const mime of ['application/pdf', 'image/jpeg', 'image/png', 'image/webp']) {
+    const h = await exercise({ mime });
+    assert.equal(h.response.status, 200, mime);
+    assert.equal(h.response.body.ok, true, mime);
+    assert.equal(h.response.body.url, '/api/student-tests/answer-sheet/AS-test', mime);
+    assert.equal(h.calls.length, 1, mime);
+    assert.equal(h.calls[0].url, BACKEND + '/api/student-tests/upload', mime);
+    const payload = JSON.parse(h.calls[0].init.body);
+    assert.equal(payload.testId, 'paper-test', mime);
+    assert.equal(payload.studentId, 'UMP0001', mime);
+    assert.equal(payload.mimeType, mime, mime);
+    assert.equal(Buffer.from(payload.base64, 'base64').equals(FILE), true, mime);
+  }
+});
+
+test('infers PDF MIME when a browser provides only a generic content type', async () => {
+  const h = await exercise({ mime: 'application/octet-stream' });
+  assert.equal(h.response.status, 200);
+  assert.equal(JSON.parse(h.calls[0].init.body).mimeType, 'application/pdf');
+});
+
+test('stages files above the inline threshold, then finalizes with test-scoped credentials', async () => {
+  const large = Buffer.alloc(20 * 1024 * 1024 + 1, 7);
+  const h = await exercise({ bytes: large, contentLength: large.length });
+  assert.equal(h.response.status, 200);
+  assert.equal(h.calls[0].url, BACKEND + '/api/uploads/init');
+  assert.equal(h.calls[1].url, BACKEND + '/api/uploads/stage-test/chunks/0');
+  const finalCall = h.calls.find((call) => call.url.endsWith('/api/student-tests/upload'));
+  assert.ok(finalCall);
+  const payload = JSON.parse(finalCall.init.body);
+  assert.equal(payload.stagedId, 'stage-test');
+  assert.equal(payload.testId, 'paper-test');
+  assert.equal(payload.base64, undefined);
+});
+
+test('does not claim success if the protected backend rejects the upload', async () => {
+  const h = await exercise({ upstream: { ok: false, detail: 'test window closed' } });
+  assert.equal(h.response.status, 409);
+  assert.match(h.response.body.error, /test window closed/);
+});
+`);
 
 await edit("mobile/src/services/mentorTests.ts", [
   [
-    "mobile meta exposes closed state",
-    "  previousEvaluationUnavailable?: boolean;\n  title?: string;",
-    "  previousEvaluationUnavailable?: boolean;\n  lateUploadAllowed?: boolean;\n  readOnly?: boolean;\n  testId?: string;\n  title?: string;",
+    "mobile documents the protected answer-upload path",
+    `/**
+ * Native Mentor Tests flow (v1.15.0).
+ * Mirrors the web contracts exactly:
+ *  - Python backend: POST /api/student-tests/list|paper|submit with {studentId, password}
+ *  - Apps Script:    {action:'student.test.uploadSubmission', payload:{base64,mimeType,filename}}
+ *                    {action:'student.test.record', payload:{...}} (fire-and-forget sheet row)
+ * React Native has no CORS, so both are called directly (no /api/proxy hop).
+ */`,
+    `/**
+ * Native Mentor Tests flow (v1.15.0).
+ * Student-test reads, marks, and answer-sheet writes use the authenticated
+ * Python backend; only the non-blocking mentor sheet-row record still uses
+ * Apps Script. Student uploads carry a test ID and honor backend upload rules.
+ */`,
   ],
   [
-    "mobile maps readOnly with late-upload exception",
-    "    previousEvaluationUnavailable,\n    title: meta.title",
-    "    previousEvaluationUnavailable,\n    readOnly: (meta.readOnly === true || meta.status === 'closed') && meta.lateUploadAllowed !== true,\n    testId: String(meta.testId || ''),\n    title: meta.title",
+    "mobile uploader documents backend route",
+    "/** Direct Apps Script base64 upload (same payload shape as the web app). Returns the Drive share URL. */",
+    "/** Authenticated paper-test answer upload; returns the server-confirmed file URL. */",
+  ],
+  [
+    "mobile resolves relative uploaded-sheet URLs for native viewing",
+    "  const uploadedAnswerUrl = str(src?.uploadedAnswerUrl);\n  return {",
+    "  const uploadedAnswerUrl = str(src?.uploadedAnswerUrl);\n  const resolvedUploadedAnswerUrl = uploadedAnswerUrl?.startsWith('/') ? `${PYTHON_BACKEND}${uploadedAnswerUrl}` : uploadedAnswerUrl;\n  return {",
+  ],
+  [
+    "mobile maps the resolved uploaded-sheet URL",
+    "    uploadedAnswerUrl,\n    uploadedAnswerFilename:",
+    "    uploadedAnswerUrl: resolvedUploadedAnswerUrl,\n    uploadedAnswerFilename:",
   ],
   [
     "mobile uploader accepts test ID",
-    "export async function uploadAnswerSheet(opts: {\n  base64?: string;",
-    "export async function uploadAnswerSheet(opts: {\n  testId: string;\n  base64?: string;",
+    "export async function uploadAnswerSheet(opts: {\n  base64: string;",
+    "export async function uploadAnswerSheet(opts: {\n  testId: string;\n  base64: string;",
   ],
   [
-    "mobile chunk session carries test ID",
-    "      'X-Session-Password': actor.password,\n      'X-File-Name':",
-    "      'X-Session-Password': actor.password,\n      'X-Test-Id': opts.testId,\n      'X-File-Name':",
+    "mobile validates and normalizes supported answer MIME types",
+    "  if (!await stillOwner()) throw new Error('Session changed. Keep the original file.');\n  // This preserves the existing Script wire contract, NOT proof of Script-side\n  // authentication/private ACLs. Those require the authoritative source.",
+    "  if (!await stillOwner()) throw new Error('Session changed. Keep the original file.');\n  const declaredMime = String(opts.mimeType || '').split(';')[0].trim().toLowerCase();\n  const extension = String(opts.filename || '').split('.').pop()?.toLowerCase() || '';\n  const byExtension: Record<string, string> = { pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp' };\n  const mimeType = declaredMime && declaredMime !== 'application/octet-stream' ? declaredMime : (byExtension[extension] || declaredMime);\n  if (!['application/pdf', 'image/jpeg', 'image/png', 'image/webp'].includes(mimeType)) {\n    throw new Error('Unsupported answer sheet. Use PDF, JPEG, PNG, or WebP.');\n  }\n  // The old Apps Script contract is intentionally replaced by the authenticated backend endpoint below.",
   ],
   [
-    "mobile chunk result accepts backend URL",
-    "    const data = final.body;\n    const result = data?.result;",
-    "    const data = final.body;\n    const result = data?.url || data?.result;",
+    "mobile uses the authoritative backend upload endpoint",
+    "    res = await fetch(APPS_SCRIPT_URL, {\n      method: 'POST', body: JSON.stringify({ action: 'student.test.uploadSubmission', payload: opts }),\n      signal: controller.signal,\n    });",
+    "    res = await fetch(PYTHON_BACKEND + '/api/student-tests/upload', {\n      method: 'POST', headers: { 'Content-Type': 'application/json' },\n      body: JSON.stringify({ ...actor, testId: opts.testId, base64: opts.base64, mimeType, filename: opts.filename }),\n      signal: controller.signal,\n    });",
   ],
   [
-    "mobile uses deadline-protected backend",
-    "    res = await fetch(APPS_SCRIPT_URL, {\n      method: 'POST', body: JSON.stringify({ action: 'student.test.uploadSubmission', payload: { base64, mimeType: opts.mimeType, filename: opts.filename } }),\n      signal: controller.signal,\n    });",
-    "    res = await fetch(PYTHON_BACKEND + '/api/student-tests/upload', {\n      method: 'POST', headers: { 'Content-Type': 'application/json' },\n      body: JSON.stringify({ ...actor, testId: opts.testId, base64, mimeType: opts.mimeType, filename: opts.filename }),\n      signal: controller.signal,\n    });",
+    "mobile removes obsolete direct Apps Script upload commentary",
+    "  // Apps Script converts the base64 payload server-side and can be slow on\n  // mobile networks; bound the wait so a stalled connection surfaces as an\n  // actionable error instead of an endless spinner (previously: forever).",
+    "  // Keep the same bounded wait for the protected backend round-trip so a stalled\n  // connection surfaces as an actionable error instead of an endless spinner.",
   ],
   [
-    "mobile single upload accepts backend URL",
+    "mobile exposes backend upload errors",
+    "    throw new Error('Upload could not be confirmed. Keep the original file and check before retrying.');",
+    "    throw new Error(String(data?.detail || data?.error || 'Upload could not be confirmed. Keep the original file and check before retrying.'));",
+  ],
+  [
+    "mobile response accepts backend URL",
     "  const result = data?.result;\n  const url = typeof result === 'string' ? result : result?.url;",
     "  const result = data?.url || data?.result;\n  const url = typeof result === 'string' ? result : result?.url;",
   ],
-]);
-
-await edit("mobile/test/answer-chunked-upload.test.cjs", [
   [
-    "mobile regression mock accepts protected upload endpoint",
-    `    if(u.includes('script.google.com')){\n      return{ok:true,json:async()=>({result:'https://synthetic.invalid/direct'})};\n    }`,
-    `    if(u.endsWith('/api/student-tests/upload')){\n      return{ok:true,json:async()=>({ok:true,url:'https://synthetic.invalid/direct'})};\n    }`,
-  ],
-  [
-    "mobile regression asserts protected legacy upload",
-    `test('legacy base64 single-shot contract is unchanged for callers without a URI',async()=>{\n  const h=harness();\n  const url=await h.raw().uploadAnswerSheet({base64:'c3ludGhldGlj',mimeType:'application/pdf',filename:'synthetic.pdf'});\n  assert.equal(url,'https://synthetic.invalid/direct');\n  assert.equal(h.fetches.filter(f=>f.u.includes('script.google.com')).length,1);\n  assert.equal(h.fetches.some(f=>f.u.includes('/api/upload/')),false);\n  const payload=JSON.parse(h.fetches.find(f=>f.u.includes('script.google.com')).init.body).payload;\n  assert.equal(payload.base64,'c3ludGhldGlj');\n  assert.equal(payload.filename,'synthetic.pdf');\n});`,
-    `test('single-shot answer upload also uses the deadline-protected endpoint',async()=>{\n  const h=harness();\n  const url=await h.raw().uploadAnswerSheet({testId:'test-closed',base64:'c3ludGhldGlj',mimeType:'application/pdf',filename:'synthetic.pdf'});\n  assert.equal(url,'https://synthetic.invalid/direct');\n  assert.equal(h.fetches.some(f=>f.u.includes('script.google.com')),false);\n  const request=h.fetches.find(f=>f.u.endsWith('/api/student-tests/upload'));\n  assert.ok(request);\n  const payload=JSON.parse(request.init.body);\n  assert.equal(payload.testId,'test-closed');\n  assert.equal(payload.base64,'c3ludGhldGlj');\n  assert.equal(payload.filename,'synthetic.pdf');\n});`,
+    "mobile makes backend-relative upload URL absolute for native use",
+    "  return url;\n\n}\n\nexport async function submitSelfMarks",
+    "  return url.startsWith('/') ? `${PYTHON_BACKEND}${url}` : url;\n\n}\n\nexport async function submitSelfMarks",
   ],
 ]);
 
+await edit("test/answer-upload-boundary.test.mjs", [
+  [
+    "web regression passes test ID through upload",
+    "context.startAnswerUpload({file:context.file,btn:context.btn,progDiv:context.progDiv,errDiv:context.errDiv,uploadCurrent:context.uploadCurrent,onDone:context.onDone});",
+    "context.startAnswerUpload({file:context.file,btn:context.btn,progDiv:context.progDiv,errDiv:context.errDiv,uploadCurrent:context.uploadCurrent,testId:'paper-test',onDone:context.onDone});",
+  ],
+  [
+    "web regression captures request headers",
+    "let calls=0,renders=0;const sent=[];",
+    "let calls=0,renders=0;const sent=[],requests=[];",
+  ],
+  [
+    "web regression records XHR request",
+    "calls++;sent.push(body);",
+    "calls++;sent.push(body);requests.push(this);",
+  ],
+  [
+    "web regression exposes request for assertions",
+    "return{...context,calls,renders,fill,textEl,sent,state};",
+    "return{...context,calls,renders,fill,textEl,sent,requests,state};",
+  ],
+]);
+await edit("test/answer-upload-boundary.test.mjs", [
+  [
+    "web regression asserts test ID header",
+    "test('sends the raw file to the same-origin relay, never base64',async()=>{",
+    "test('sends the raw file to the same-origin relay with test ID, never base64',async()=>{const h=await run({result:{url:'https://synthetic.invalid/file'}});assert.equal(h.requests[0].headers['X-Test-Id'],'paper-test');assert.equal(h.requests[0].url,'/api/answer-upload');assert.equal(h.sent[0],h.file);});\ntest('sends the raw file to the same-origin relay, never base64',async()=>{",
+  ],
+]);
+
+await edit("mobile/test/answer-upload-boundary.test.cjs", [
+  [
+    "mobile regression captures request",
+    "function harness(packet,status=200,change=false,missing=false){let epoch=0,calls=0,actor=",
+    "function harness(packet,status=200,change=false,missing=false){let epoch=0,calls=0,last=null,actor=",
+  ],
+  [
+    "mobile regression captures URL and body",
+    "fetch:async()=>{calls++;if(change){",
+    "fetch:async(url,init)=>{calls++;last={url,init};if(change){",
+  ],
+  [
+    "mobile regression exposes captured request",
+    "return{run:()=>e.uploadAnswerSheet({base64:'c3ludGhldGlj',filename:'synthetic.pdf',mimeType:'application/pdf'}),calls:()=>calls};}",
+    "return{run:()=>e.uploadAnswerSheet({testId:'test-closed',base64:'c3ludGhldGlj',filename:'synthetic.pdf',mimeType:'application/pdf'}),calls:()=>calls,last:()=>last};}",
+  ],
+  [
+    "mobile regression asserts backend rejection detail is actionable",
+    "test('answer upload non200 never confirms a returned URL',async()=>{const h=harness({result:{url:'https://synthetic.invalid/file'}},403);await assert.rejects(h.run());assert.equal(h.calls(),1);});",
+    "test('answer upload surfaces backend window rejection without confirming a URL',async()=>{const h=harness({detail:'The test window is closed.'},409);await assert.rejects(h.run(),/test window is closed/i);assert.equal(h.calls(),1);});\ntest('answer upload non200 never confirms a returned URL',async()=>{const h=harness({result:{url:'https://synthetic.invalid/file'}},403);await assert.rejects(h.run());assert.equal(h.calls(),1);});",
+  ],
+  [
+    "mobile regression asserts protected upload payload",
+    "for(const packet of [{result:{url:'https://synthetic.invalid/file'}},{result:'https://synthetic.invalid/file'}])test('existing confirmed answer upload formats preserved',async()=>{const h=harness(packet);assert.equal(await h.run(),'https://synthetic.invalid/file');assert.equal(h.calls(),1);});",
+    "test('mobile upload posts test-scoped payload to protected backend',async()=>{const h=harness({ok:true,url:'https://synthetic.invalid/file'});assert.equal(await h.run(),'https://synthetic.invalid/file');const r=h.last();assert.ok(r.url.endsWith('/api/student-tests/upload'));assert.equal(r.init.method,'POST');const body=JSON.parse(r.init.body);assert.equal(body.testId,'test-closed');assert.equal(body.base64,'c3ludGhldGlj');assert.equal(body.filename,'synthetic.pdf');assert.equal(body.mimeType,'application/pdf');assert.equal(r.url.includes('script.google.com'),false);});\ntest('mobile resolves backend-relative uploaded-sheet URL',async()=>{const h=harness({ok:true,url:'/api/student-tests/answer-sheet/AS-test'});assert.equal(await h.run(),'https://ujjwal-pathak-app-566076646952.asia-south1.run.app/api/student-tests/answer-sheet/AS-test');});\nfor(const packet of [{result:{url:'https://synthetic.invalid/file'}},{result:'https://synthetic.invalid/file'}])test('existing confirmed answer upload formats preserved',async()=>{const h=harness(packet);assert.equal(await h.run(),'https://synthetic.invalid/file');assert.equal(h.calls(),1);});",
+  ],
+]);
+
+// The current mobile screen already derives uploadOpen from authoritative
+// backend permissions and renders either the picker or the closed-window state.
+// Keep that UI intact; only ensure its upload request includes the active test ID.
 await editOneOf(
   "mobile/src/screens/MentorTestScreen.tsx",
-  "mobile passes resolved test ID",
-  [
-    [
-      "const url = await uploadAnswerSheet({\n          uri,",
-      "const url = await uploadAnswerSheet({\n          testId: meta?.testId || testId,\n          uri,",
-    ],
-    [
-      "const url = await uploadAnswerSheet({ uri, size, mimeType: mime, filename: name });",
-      "const url = await uploadAnswerSheet({ testId: meta?.testId || testId, uri, size, mimeType: mime, filename: name });",
-    ],
-    [
-      "uploadAnswerSheet({ base64, mimeType: mime, filename: name })",
-      "uploadAnswerSheet({ testId: meta?.testId || testId, base64, mimeType: mime, filename: name })",
-    ],
-  ],
+  "mobile passes test ID",
+  [[
+    "const url = await uploadAnswerSheet({ base64, mimeType: mime, filename: name });",
+    "const url = await uploadAnswerSheet({ testId, base64, mimeType: mime, filename: name });",
+  ]],
 );
-
-await edit("mobile/src/screens/MentorTestScreen.tsx", [
-  [
-    "mobile prevents closed-window pick",
-    "    if (uploading || evaluated) return;",
-    "    if (uploading || evaluated || meta?.readOnly) return;",
-  ],
-  [
-    "mobile hides upload button when closed",
-    `                    <PrimaryButton
-                      label="⬆️ Upload Answer Sheet"
-                      icon="cloud-upload-outline"
-                      loading={uploading}
-                      onPress={() => (Platform.OS === 'web' ? setUploadError('Uploads are available in the phone app (preview mode here).') : setPickerOpen((o) => !o))}
-                    />`,
-    `                    {!meta?.readOnly ? (
-                      <PrimaryButton
-                        label="⬆️ Upload Answer Sheet"
-                        icon="cloud-upload-outline"
-                        loading={uploading}
-                        onPress={() => (Platform.OS === 'web' ? setUploadError('Uploads are available in the phone app (preview mode here).') : setPickerOpen((o) => !o))}
-                      />
-                    ) : null}`,
-  ],
-  [
-    "mobile shows closed-window message",
-    "                    {pickerOpen ? (",
-    `                    {meta?.readOnly ? (\n                      <View style={styles.lockedBox}><Ionicons name="lock-closed" size={18} color={colors.muted} /><Text style={styles.muted}>The test window is closed. This question paper is read-only; answer-sheet upload is disabled.</Text></View>\n                    ) : pickerOpen ? (`,
-  ],
-]);
