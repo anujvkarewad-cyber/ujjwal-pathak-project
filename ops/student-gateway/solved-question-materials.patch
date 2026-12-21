@@ -1,0 +1,147 @@
+diff --git a/api.js b/api.js
+index 30cae9d..d860982 100644
+--- a/api.js
++++ b/api.js
+@@ -292,6 +292,19 @@ window.UMP_API = {
+     return callAPI("deleteSolvedQuestions", { studentId, ...entry });
+   },
+ 
++  async getSolvedChapterMaterial(chapterId, role) {
++    if (!/^[A-Za-z0-9_-]{3,64}$/.test(String(chapterId || '')) || !['question','answer'].includes(role)) throw new Error('Invalid chapter material request.');
++    const actor=savedActor(), epoch=privateGeneration;
++    if (!actor?.studentId || !actor.password) throw privateChanged();
++    const response=await fetch(`/api/mentor/api/student-dashboard/solved-chapter-files/${encodeURIComponent(chapterId)}/${role}`,{headers:{'X-Student-Id':actor.studentId,'X-Session-Password':actor.password},cache:'no-store',redirect:'error'});
++    if(!response.ok){let msg=role==='answer'?'Submit solved questions for this chapter to unlock the answer key.':'Question paper is unavailable.';try{const e=await response.json();if(typeof e?.detail==='string')msg=e.detail;}catch{}throw new Error(msg);}
++    const mimeType=(response.headers.get('Content-Type')||'').split(';')[0].toLowerCase();
++    if(!['application/pdf','image/jpeg','image/png','image/webp'].includes(mimeType))throw new Error('Unsupported chapter material format.');
++    const blob=await response.blob();
++    const current=savedActor();if(epoch!==privateGeneration||current?.studentId!==actor.studentId||current?.password!==actor.password)throw privateChanged();
++    if(!blob.size||blob.size>64*1024*1024)throw new Error('Chapter material is empty or exceeds 64 MB.');
++    return blob;
++  },
+   getPrivateProof(value) { return readPrivateStudyProof(value); },
+ 
+   deleteStudyLog(studentId, entry) {
+diff --git a/app.js b/app.js
+index c72089e..750a5b6 100644
+--- a/app.js
++++ b/app.js
+@@ -3697,6 +3697,11 @@ const LIVE_QUIZ_ENABLED = false;
+             if (ch.targetQuestions > 0) metaParts.push(`Target: ${ch.targetQuestions} Qs`);
+             if (ch.dueDate) metaParts.push(`Due: ${dayShort(ch.dueDate)}`);
+             if (ch.submitted && ch.submittedDate) metaParts.push(`Submitted: ${dayShort(ch.submittedDate)}`);
++            const materialChips = [];
++            if (ch.hasQuestionPaper) materialChips.push(`<button type="button" class="btn-secondary sm" data-sq-material="question" data-sq-cid="${escapeHtml(ch.chapterId)}">📄 Question Paper</button>`);
++            if (ch.hasAnswerKey) materialChips.push(ch.answerUnlocked
++              ? `<button type="button" class="btn-primary sm" data-sq-material="answer" data-sq-cid="${escapeHtml(ch.chapterId)}">🔓 Answer Key</button>`
++              : `<span class="muted">🔒 Answer Key · Submit to unlock</span>`);
+             return `
+               <div class="sq-chapter-card ${ch.submitted ? "is-done" : "is-pending"}" data-testid="student-chapter-${escapeHtml(ch.chapterId)}">
+                 <div>
+@@ -3708,6 +3713,8 @@ const LIVE_QUIZ_ENABLED = false;
+                   </div>
+                   <div class="sq-chapter-name">${escapeHtml(ch.chapterName)}</div>
+                   <div class="sq-chapter-meta">${escapeHtml(metaParts.join(" · ") || "Assigned by Mentor")}</div>
++                  ${materialChips.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">${materialChips.join("")}</div>` : ""}
++                  ${ch.answerUnlocked && ch.answerKeyText ? `<div class="sq-chapter-meta"><b>Answer Key:</b> ${escapeHtml(ch.answerKeyText)}</div>` : ""}
+                 </div>
+                 <div class="sq-chapter-actions">
+                   ${
+@@ -3725,6 +3732,22 @@ const LIVE_QUIZ_ENABLED = false;
+           })
+           .join("");
+ 
++        $$("[data-sq-material]", chapGrid).forEach((btn) => btn.addEventListener("click", async () => {
++          try {
++            const blob = await api.getSolvedChapterMaterial(btn.dataset.sqCid, btn.dataset.sqMaterial);
++            if (!privateFence() || !blob) return;
++            const objectUrl = URL.createObjectURL(blob);
++            const overlay = document.createElement("div");
++            overlay.setAttribute("role", "dialog"); overlay.setAttribute("aria-label", "Chapter material");
++            Object.assign(overlay.style, { position:"fixed", inset:"0", background:"white", zIndex:"100000", display:"flex", flexDirection:"column", padding:"12px" });
++            const close = document.createElement("button"); close.textContent="Close"; close.className="btn btn-secondary";
++            close.onclick=()=>{ overlay.remove(); URL.revokeObjectURL(objectUrl); };
++            const view=document.createElement(blob.type === "application/pdf" ? "iframe" : "img"); view.src=objectUrl;
++            if(blob.type === "application/pdf") view.setAttribute("sandbox", "");
++            Object.assign(view.style, { flex:"1", minHeight:"0", objectFit:"contain", border:"0", width:"100%" });
++            overlay.append(close, view); document.body.append(overlay);
++          } catch (err) { alert(err?.message || "Chapter material could not be opened."); }
++        }));
+         $$("[data-sq-submit-cid]", chapGrid).forEach((btn) => {
+           btn.addEventListener("click", () => {
+             openSolvedChapterModal(btn.dataset.sqSubmitCid, "");
+diff --git a/mobile/src/screens/SolvedQuestionsScreen.tsx b/mobile/src/screens/SolvedQuestionsScreen.tsx
+index b4cbf99..0c5a642 100644
+--- a/mobile/src/screens/SolvedQuestionsScreen.tsx
++++ b/mobile/src/screens/SolvedQuestionsScreen.tsx
+@@ -24,7 +24,7 @@ import { PrivateProofViewer } from '../components/PrivateProofViewer';
+ import { Card, Chip, EmptyState, ErrorBanner, FormInput, PrimaryButton } from '../components/ui';
+ import { useAuth } from '../context/AuthContext';
+ import type { RootStackParamList } from '../navigation/types';
+-import { isPrivateProofLink, loadPrivateProof, type PrivateProof } from '../services/privateProof';
++import { isPrivateProofLink, loadPrivateProof, loadSolvedChapterMaterial, type PrivateProof } from '../services/privateProof';
+ import { getSavedSession, getSessionGeneration } from '../storage/session';
+ import { colors, radius, shadow, spacing } from '../theme';
+ import type { SolvedAssignedChapter, SolvedQuestionsSummary } from '../types';
+@@ -321,6 +321,11 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+     }
+   };
+ 
++  const viewChapterMaterial = async (chapterId: string, role: 'question' | 'answer') => {
++    try { setProofViewer(await loadSolvedChapterMaterial(chapterId, role)); }
++    catch (err) { Alert.alert(role === 'answer' ? 'Answer Key Locked' : 'Document unavailable', err instanceof Error ? err.message : 'Chapter document could not be opened.'); }
++  };
++
+   const confirmDelete = (row: { date: string; subject: string; chapterId: string; title: string }) => {
+     if (!student?.studentId) return;
+     Alert.alert('Remove submission?', `${row.subject} · ${row.title}`, [
+@@ -461,6 +466,14 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
+                     .join(' · ') || 'Assigned by Mentor'}
+                 </Text>
+ 
++                {(ch.hasQuestionPaper || ch.hasAnswerKey) ? (
++                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
++                    {ch.hasQuestionPaper ? <Pressable accessibilityRole="button" onPress={() => void viewChapterMaterial(ch.chapterId, 'question')} style={{ padding: 8, borderRadius: 8, backgroundColor: '#EFF6FF' }}><Text style={{ color: colors.primary, fontWeight: '700' }}>📄 Question Paper</Text></Pressable> : null}
++                    {ch.hasAnswerKey ? ch.answerUnlocked ? <Pressable accessibilityRole="button" onPress={() => void viewChapterMaterial(ch.chapterId, 'answer')} style={{ padding: 8, borderRadius: 8, backgroundColor: '#ECFDF5' }}><Text style={{ color: colors.success, fontWeight: '700' }}>🔓 Answer Key</Text></Pressable> : <Text style={{ padding: 8, color: colors.amber }}>🔒 Answer Key · Submit to unlock</Text> : null}
++                  </View>
++                ) : null}
++                {ch.answerUnlocked && ch.answerKeyText ? <Text style={[styles.chapterMeta, { marginTop: 8 }]}><Text style={{ fontWeight: '700' }}>Answer Key: </Text>{ch.answerKeyText}</Text> : null}
++
+                 <View style={styles.chapterActions}>
+                   {ch.proofUrl ? (
+                     <Pressable style={styles.proofLink} onPress={() => void viewProof(ch.proofUrl!)}>
+diff --git a/mobile/src/services/privateProof.ts b/mobile/src/services/privateProof.ts
+index 5c2ae77..5eeb6cf 100644
+--- a/mobile/src/services/privateProof.ts
++++ b/mobile/src/services/privateProof.ts
+@@ -34,3 +34,30 @@ export async function loadPrivateProof(value: string): Promise<PrivateProof> {
+   for(let i=0;i<bytes.length;i+=32768) binary+=String.fromCharCode(...bytes.subarray(i,i+32768));
+   return {base64:btoa(binary),mimeType:response.mimeType,generation};
+ }
++
++export async function loadSolvedChapterMaterial(chapterId: string, role: 'question' | 'answer'): Promise<PrivateProof> {
++  const cleanCid=String(chapterId||'').trim();
++  if(!/^[A-Za-z0-9_-]{3,64}$/.test(cleanCid)) throw new Error('Invalid chapter material request.');
++  const origin=new URL(config.gatewayOrigin);
++  if(origin.protocol!=='https:') throw new Error('Invalid gateway origin.');
++  const generation=getSessionGeneration();
++  const actor=await getSavedSession();
++  if(!actor?.studentId||!actor.password||generation!==getSessionGeneration()) throw new Error('Sign in again to view this document.');
++  const url=`${origin.origin}/api/mentor/api/student-dashboard/solved-chapter-files/${encodeURIComponent(cleanCid)}/${role}`;
++  const result=await new Promise<{mimeType:string;bytes:ArrayBuffer}>((resolve,reject)=>{
++    const xhr=new XMLHttpRequest();xhr.open('GET',url);xhr.responseType='arraybuffer';xhr.timeout=60000;
++    xhr.setRequestHeader('X-Student-Id',actor.studentId);xhr.setRequestHeader('X-Session-Password',actor.password);
++    xhr.onerror=xhr.ontimeout=()=>reject(new Error('Chapter document could not be loaded.'));
++    xhr.onload=()=>{
++      const mimeType=String(xhr.getResponseHeader('Content-Type')||'').split(';')[0].trim().toLowerCase();
++      const bytes=xhr.response as ArrayBuffer;
++      if(xhr.status!==200){let message=role==='answer'?'Submit your solved questions for this chapter first to unlock the answer key.':'Question paper is unavailable.';try{const parsed=JSON.parse(new TextDecoder().decode(bytes));if(typeof parsed?.detail==='string')message=parsed.detail;}catch{}return reject(new Error(message));}
++      if(!['application/pdf','image/jpeg','image/png','image/webp'].includes(mimeType)||!(bytes instanceof ArrayBuffer)||!bytes.byteLength||bytes.byteLength>64*1024*1024)return reject(new Error('Chapter document is empty, unsupported, or too large.'));
++      resolve({mimeType,bytes});
++    };xhr.send();
++  });
++  const current=await getSavedSession();
++  if(generation!==getSessionGeneration()||current?.studentId!==actor.studentId||current?.password!==actor.password)throw new Error('Student session changed.');
++  const bytes=new Uint8Array(result.bytes);let binary='';for(let i=0;i<bytes.length;i+=32768)binary+=String.fromCharCode(...bytes.subarray(i,i+32768));
++  return {base64:btoa(binary),mimeType:result.mimeType,generation};
++}
