@@ -72,6 +72,7 @@ jobs:
           grep -q 'loadSolvedChapterMaterial' mobile/src/services/privateProof.ts
           grep -q 'Answer Key' mobile/src/screens/SolvedQuestionsScreen.tsx
           grep -Fq "canvasContext:c.getContext('2d')" mobile/src/services/pdfViewerBundle.ts
+          ! grep -Fq 'view.setAttribute("sandbox", "")' app.js
           node --check app.js
 
       - uses: actions/setup-node@v4
