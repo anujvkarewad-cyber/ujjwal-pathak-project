@@ -57,6 +57,14 @@ jobs:
               fi
             fi
           done
+          CHUNK_PATCH="../mentor-repo/ops/student-gateway/chunked-upload-route.patch"
+          if git apply --check "$CHUNK_PATCH" 2>/dev/null; then
+            git apply "$CHUNK_PATCH"
+            echo "Applied targeted chunked-upload route compatibility patch"
+          elif ! git apply --reverse --check "$CHUNK_PATCH" 2>/dev/null; then
+            echo "::error::Chunked upload route patch conflicts; refusing to deploy without a verified upload endpoint."
+            exit 1
+          fi
           # The current student repo may have moved beyond the legacy timer patch;
           # gate this recovery deploy on the paper-test surfaces we actually patch.
           grep -q "function startPaperTest" app.js
@@ -82,6 +90,7 @@ jobs:
           node --check lib/answer-upload.js
           grep -q 'data-sq-material' app.js
           grep -q 'loadSolvedChapterMaterial' mobile/src/services/privateProof.ts
+          grep -Fq 'pathname === "/api/upload/init"' server.js
           grep -q 'Question Paper' mobile/src/screens/SolvedQuestionsScreen.tsx
           grep -Fq "canvasContext:c.getContext('2d')" mobile/src/services/pdfViewerBundle.ts
           ! grep -Fq 'view.setAttribute("sandbox", "")' app.js

@@ -1,0 +1,463 @@
+diff --git a/lib/answer-upload.js b/lib/answer-upload.js
+index 34b4943..a0e8b82 100644
+--- a/lib/answer-upload.js
++++ b/lib/answer-upload.js
+@@ -11,7 +11,13 @@
+  * Apps Script action the native app uses. The Drive URL returned is the
+  * canonical one mentors see in submission review — no storage/contract change.
+  */
+-const MAX_ANSWER_BYTES = 10 * 1024 * 1024; // Same client cap the app enforces.
++// Legacy single-shot PUT — bounded by Cloud Run's 32 MB request cap. Bigger
++// answer sheets ride the chunked /api/upload path.
++const MAX_ANSWER_BYTES = 30 * 1024 * 1024;
++// The relay POSTs base64 JSON to the owner Apps Script — its incoming payload
++// wall is 50 MB, so 34 MB of file leaves headroom for the wrapper. This is a
++// Google-side ceiling, not an app policy; compress beyond it.
++export const ANSWER_RELAY_MAX_BYTES = 34 * 1024 * 1024;
+ const ALLOWED_ANSWER_TYPES = new Set([
+   "application/pdf",
+   "image/jpeg",
+@@ -61,9 +67,21 @@ export async function handleAnswerUpload({ method, headers, readBody, mentorApiU
+ 
+   const declared = Number(headers["content-length"] || 0);
+   if (declared > MAX_ANSWER_BYTES) {
+-    return { status: 413, body: { error: "Answer sheet must be 10 MB or smaller" } };
++    return { status: 413, body: { error: `Answer sheet must be ${MAX_ANSWER_BYTES / (1024 * 1024)} MB or smaller in a single request` } };
+   }
+ 
++  return processAnswerUpload({ headers, mentorApiUrl, env, getBody: () => readBody(MAX_ANSWER_BYTES + 1) });
++}
++
++/**
++ * Core answer-sheet upload — shared by the legacy single-shot PUT and the
++ * chunked /api/upload dispatch (any size up to the Google relay ceiling).
++ * `getBody` is lazy so media-type, student-id and auth checks run BEFORE the
++ * body is consumed, exactly like the original handler; the chunked path
++ * passes pre-read bytes.
++ * @returns {Promise<{status: number, body: object}>}
++ */
++export async function processAnswerUpload({ headers, mentorApiUrl, env, getBody, bytes: preReadBytes = null }) {
+   const mimeType = String(headers["content-type"] || "").split(";")[0].toLowerCase();
+   if (!ALLOWED_ANSWER_TYPES.has(mimeType)) {
+     return { status: 415, body: { error: "Only PDF, JPEG, PNG or WebP answers are accepted" } };
+@@ -84,9 +102,15 @@ export async function handleAnswerUpload({ method, headers, readBody, mentorApiU
+   }
+   if (!authorised) return { status: 401, body: { error: "Session expired. Sign in again." } };
+ 
+-  const bytes = await readBody(MAX_ANSWER_BYTES + 1);
+-  if (!bytes.length || bytes.length > MAX_ANSWER_BYTES) {
+-    return { status: 413, body: { error: "Answer sheet must be between 1 byte and 10 MB" } };
++  const bytes = preReadBytes !== null ? preReadBytes : await getBody();
++  if (!bytes || !bytes.length) {
++    return { status: 413, body: { error: "Answer sheet must be between 1 byte and the upload ceiling" } };
++  }
++  if (bytes.length > ANSWER_RELAY_MAX_BYTES) {
++    return {
++      status: 413,
++      body: { error: `Answer sheets up to ${ANSWER_RELAY_MAX_BYTES / (1024 * 1024)} MB are supported (Google Drive relay limit) — compress the PDF and retry.` },
++    };
+   }
+ 
+   const fileName = safeAnswerFileName(studentId, headers["x-file-name"]);
+diff --git a/lib/chunked-upload.js b/lib/chunked-upload.js
+new file mode 100644
+index 0000000..b4af5d6
+--- /dev/null
++++ b/lib/chunked-upload.js
+@@ -0,0 +1,184 @@
++/**
++ * Chunked upload sessions — lifts the 10/15 MB single-request ceilings on
++ * study proofs and live-quiz answer sheets (any size, bounded only by the
++ * 4 GB protocol ceiling and server disk).
++ *
++ * Protocol (same-origin, raw bytes — never base64 on the wire):
++ *
++ *   POST /api/upload/init    {flow, size, name, mime, headers}
++ *                          -> {uploadId, chunkSize, chunks}
++ *   PUT  /api/upload/chunk   headers: X-Upload-Id, X-Upload-Index
++ *                          non-final -> {done:false, received, chunks}
++ *                          final     -> the flow handler's own {status, body}
++ *                                       (server.js dispatches; this module
++ *                                       only assembles and hands over)
++ *   DELETE /api/upload?id=   abort / cleanup (idempotent)
++ *
++ * Assembly uses positional writes into one pre-sized temp file — no concat
++ * step, no part files. Sessions expire after UPLOAD_TTL_MS; the lazy sweep
++ * runs on every init so abandoned uploads never pin disk. UPLOAD_MAX_SESSIONS
++ * bounds concurrent sessions (oldest dropped first) so an unauthenticated
++ * caller cannot fill the disk.
++ */
++import fs from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++import crypto from 'node:crypto';
++
++// ~4 MB on the wire: keeps the JSON {data:base64} chunk request near 5.6 MB
++// so front-end request-body limits (which rejected the old ~11 MB JSON chunk
++// for some students) never sit in the path. Init still returns the size
++// dynamically — clients never hardcode it.
++export const UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024;
++export const UPLOAD_MAX_BYTES = 4 * 1024 * 1024 * 1024; // protocol ceiling
++export const UPLOAD_TTL_MS = 10 * 60 * 1000; // 10 min
++export const UPLOAD_MAX_SESSIONS = 64;
++
++const ROOT = path.join(os.tmpdir(), 'ump-gw-uploads');
++const sessions = new Map();
++
++function drop(uploadId) {
++  const session = sessions.get(uploadId);
++  sessions.delete(uploadId);
++  if (!session) return;
++  try {
++    if (session.fd !== undefined) fs.closeSync(session.fd);
++  } catch { /* best effort */ }
++  try {
++    fs.rmSync(session.dir, { recursive: true, force: true });
++  } catch { /* best effort */ }
++}
++
++function sweep(now = Date.now()) {
++  for (const [id, s] of sessions) {
++    if (now - s.created > UPLOAD_TTL_MS) drop(id);
++  }
++}
++
++function isUploadId(value) {
++  return typeof value === 'string' && /^[A-Za-z0-9]{16,64}$/.test(value);
++}
++
++/** @returns {{uploadId: string, chunkSize: number, chunks: number}} */
++export function initUpload({ flow, size, name, mime, headers }) {
++  if (flow !== 'proof' && flow !== 'answer') {
++    throw Object.assign(new Error('Unknown upload flow.'), { status: 400 });
++  }
++  if (!Number.isSafeInteger(size) || size < 1) {
++    throw Object.assign(new Error('size must be a positive integer (bytes).'), { status: 400 });
++  }
++  if (size > UPLOAD_MAX_BYTES) {
++    throw Object.assign(
++      new Error(`File exceeds the ${UPLOAD_MAX_BYTES / (1024 ** 3)} GB upload ceiling.`),
++      { status: 413 },
++    );
++  }
++  sweep();
++  if (sessions.size >= UPLOAD_MAX_SESSIONS) {
++    const oldest = [...sessions.entries()].sort((a, b) => a[1].created - b[1].created);
++    for (let i = 0; i < oldest.length - UPLOAD_MAX_SESSIONS + 1; i += 1) drop(oldest[i][0]);
++  }
++
++  const uploadId = crypto.randomBytes(24).toString('hex'); // 48 hex chars
++  const dir = path.join(ROOT, uploadId);
++  fs.mkdirSync(dir, { recursive: true });
++  fs.writeFileSync(path.join(dir, 'meta.json'), JSON.stringify({
++    flow,
++    size,
++    name: String(name || 'file').slice(0, 200),
++    mime: String(mime || 'application/octet-stream').slice(0, 120),
++    // Normalise to lowercase keys: Node's raw req.headers are lowercase and the
++    // flow handlers read `headers['x-student-id']` etc. Clients (web + React
++    // Native) send PascalCase (`X-Student-Id`) — without this the final chunk
++    // dispatch saw an empty content-type and rejected every upload with 415.
++    headers: headers && typeof headers === 'object'
++      ? Object.fromEntries(Object.entries(headers).map(([k, v]) => [String(k).toLowerCase(), v]))
++      : {},
++  }));
++  const filePath = path.join(dir, 'file');
++  fs.writeFileSync(filePath, Buffer.alloc(size)); // pre-sized: positional writes
++  sessions.set(uploadId, {
++    flow,
++    size,
++    dir,
++    fd: fs.openSync(filePath, 'r+'),
++    received: new Set(),
++    created: Date.now(),
++    finalized: false,
++  });
++  return {
++    uploadId,
++    chunkSize: UPLOAD_CHUNK_SIZE,
++    chunks: Math.ceil(size / UPLOAD_CHUNK_SIZE),
++  };
++}
++
++/**
++ * Append one chunk. Returns {done:false,...} until every chunk arrived, then
++ * {done:true, flow, bytes, name, mime, headers} for the caller to dispatch.
++ * Idempotent for a re-sent index (same bytes overwrite at the same offset).
++ */
++export function writeChunk(uploadId, index, data) {
++  if (!isUploadId(uploadId)) {
++    throw Object.assign(new Error('Upload session not found.'), { status: 404 });
++  }
++  const session = sessions.get(uploadId);
++  if (!session) {
++    throw Object.assign(new Error('Upload session expired. Upload again.'), { status: 404 });
++  }
++  const chunks = Math.ceil(session.size / UPLOAD_CHUNK_SIZE);
++  if (!Number.isSafeInteger(index) || index < 0 || index >= chunks) {
++    throw Object.assign(new Error('Chunk index out of range.'), { status: 400 });
++  }
++  const offset = index * UPLOAD_CHUNK_SIZE;
++  const expected = Math.min(UPLOAD_CHUNK_SIZE, session.size - offset);
++  if (!Buffer.isBuffer(data)) data = Buffer.from(data);
++  if (data.length !== expected) {
++    throw Object.assign(
++      new Error(`Chunk must be exactly ${expected} bytes for index ${index}.`),
++      { status: 400 },
++    );
++  }
++  // Positional write: order-independent and idempotent (a re-sent index
++  // overwrites the same offset instead of double-appending).
++  fs.writeSync(session.fd, data, 0, data.length, offset);
++  session.received.add(index);
++  if (session.received.size < chunks) {
++    return { done: false, received: session.received.size, chunks };
++  }
++  session.finalized = true;
++  const meta = JSON.parse(fs.readFileSync(path.join(session.dir, 'meta.json'), 'utf8'));
++  const bytes = fs.readFileSync(path.join(session.dir, 'file'));
++  drop(uploadId); // single-use: the dispatch owns the bytes now
++  return { done: true, flow: session.flow, bytes, ...meta };
++}
++
++/**
++ * Chunk bodies arrive as raw bytes (web fetch) or as JSON {data: base64}
++ * (React Native, which slices files into base64 strings). Both wire shapes
++ * assemble to the same bytes; writeChunk's exact-size check catches any
++ * base64 corruption.
++ */
++export function decodeChunkBody(contentType, raw) {
++  if (String(contentType || '').includes('application/json')) {
++    let parsed = null;
++    try {
++      parsed = JSON.parse(raw.toString('utf8'));
++    } catch { parsed = null; }
++    if (!parsed || typeof parsed.data !== 'string') {
++      throw Object.assign(new Error('JSON chunks must be {data: base64}.'), { status: 400 });
++    }
++    return Buffer.from(parsed.data, 'base64');
++  }
++  return raw;
++}
++
++export function abortUpload(uploadId) {
++  if (isUploadId(uploadId)) drop(uploadId);
++  return { ok: true };
++}
++
++/** Test hook: wipe all sessions. */
++export function _resetForTests() {
++  for (const id of [...sessions.keys()]) drop(id);
++}
+diff --git a/lib/proof-upload.js b/lib/proof-upload.js
+index 34da2f5..f8576de 100644
+--- a/lib/proof-upload.js
++++ b/lib/proof-upload.js
+@@ -14,7 +14,16 @@ import { uploadPrivateProof, retrievePrivateProof, checkPrivateProofDestination,
+  * Legacy Script configuration remains recognizable but never authorizes uploads.
+  */
+ 
+-export const MAX_PROOF_BYTES = 10 * 1024 * 1024;
++// Legacy single-shot PUT — bounded by Cloud Run's 32 MB request cap (raw
++// body on the wire). Bigger proofs ride the chunked /api/upload path.
++export const MAX_PROOF_BYTES = 30 * 1024 * 1024;
++// Protocol ceiling reported through /api/proof-capabilities; the chunked
++// path accepts anything below this (bounded by server disk only).
++export const ABSOLUTE_PROOF_MAX = 4 * 1024 * 1024 * 1024;
++// The Apps Script owner fallback receives a single base64 JSON request; keep
++// its advertised ceiling aligned with uploadStudyProof_ rather than promising
++// chunked Drive capacity it cannot accept.
++export const APPS_SCRIPT_PROOF_MAX = 30 * 1024 * 1024;
+ 
+ export const ALLOWED_PROOF_TYPES = new Set([
+   "application/pdf",
+@@ -161,7 +170,18 @@ async function uploadViaAppsScript(cfg, { studentId, fileName, mimeType, bytes }
+   try { data = JSON.parse(raw); } catch {}
+   const result = (data && data.result) || data || {};
+   if (!response.ok || result.success !== true || typeof result.fileId !== 'string' || !/^[A-Za-z0-9_-]{5,200}$/.test(result.fileId)) {
+-    throw new Error(`Apps Script proof upload failed (${response.status})`);
++    // Apps Script commonly responds with HTTP 200 even when its action returns
++    // {success:false} or {error:"Unknown action"}. Preserve that safe, short
++    // diagnostic instead of making all configuration failures look alike.
++    const rawReason = [result.message, result.error, data?.message, data?.error]
++      .find(value => typeof value === 'string' && value.trim()) ||
++      (typeof result.error === 'object' ? result.error.message : '') ||
++      (typeof data?.error === 'object' ? data.error.message : '');
++    const reason = String(rawReason || 'invalid or unrecognized response')
++      .replace(/[\u0000-\u001f\u007f]/g, ' ')
++      .replace(/\s+/g, ' ')
++      .slice(0, 240);
++    throw new Error(`Apps Script proof upload failed (${response.status}): ${reason}`);
+   }
+   // The upstream link is only echoed to legacy clients that already expect it;
+   // modern clients always receive the canonical /api/proof-file URL instead.
+@@ -184,7 +204,25 @@ export async function handleProofUpload({ method, headers, readBody, mentorApiUr
+ 
+   const declared = Number(headers["content-length"] || 0);
+   if (declared > MAX_PROOF_BYTES) {
+-    return { status: 413, body: { error: "Proof must be 10 MB or smaller" } };
++    return { status: 413, body: { error: `Proof must be ${MAX_PROOF_BYTES / (1024 * 1024)} MB or smaller in a single request` } };
++  }
++
++  return processProofUpload({ headers, mentorApiUrl, env, cfg, getBody: () => readBody(MAX_PROOF_BYTES) });
++}
++
++/**
++ * Core proof upload — shared by the legacy single-shot PUT and the chunked
++ * /api/upload dispatch (any size). `getBody` is lazy so config, media-type,
++ * student-id and auth checks run BEFORE the body is consumed, exactly like
++ * the original single-shot handler; the chunked path passes pre-read bytes.
++ * @returns {Promise<{status: number, body: object}>}
++ */
++export async function processProofUpload({ headers, mentorApiUrl, env, cfg = proofConfig(env), getBody, bytes: preReadBytes = null }) {
++  const legacyClient = headers["x-proof-protocol"] !== "private-v1";
++  if (legacyClient ? !cfg.appsScriptConfigured : !cfg.directDriveConfigured) {
++    return legacyClient
++      ? {status:409, body:{error:"This upload requires a compatible private-proof client."}}
++      : {status:503, body:{error:"Private proof storage is unavailable; no legacy upload was attempted."}};
+   }
+ 
+   const mimeType = String(headers["content-type"] || "").split(";")[0].toLowerCase();
+@@ -207,9 +245,9 @@ export async function handleProofUpload({ method, headers, readBody, mentorApiUr
+   }
+   if (!authorised) return { status: 401, body: { error: "Session expired. Sign in again." } };
+ 
+-  const bytes = await readBody(MAX_PROOF_BYTES);
+-  if (!bytes.length) {
+-    return { status: 413, body: { error: "Proof must be between 1 byte and 10 MB" } };
++  const bytes = preReadBytes !== null ? preReadBytes : await getBody();
++  if (!bytes || !bytes.length) {
++    return { status: 413, body: { error: "Proof must be between 1 byte and the upload ceiling" } };
+   }
+ 
+   const uploadInput = { studentId, fileName:safeFileName(studentId, headers["x-file-name"]), mimeType, bytes };
+@@ -225,13 +263,19 @@ export async function handleProofUpload({ method, headers, readBody, mentorApiUr
+     return {status:200,body};
+   } catch (directErr) {
+     if (!cfg.appsScriptConfigured) throw directErr;
+-    const uploaded = await uploadViaAppsScript(cfg, uploadInput);
+-    await bindPrivateProof(uploaded.fileId, studentId, token);
+-    // The script shares every upload "anyone with the link" for old APKs; modern
+-    // clients get only /api/proof-file, and requirePrivateAcl must not see a
+-    // public grant on a bound proof (29-Oct-2026 read-outage fix).
+-    await stripPublicProofGrants(uploaded.fileId, token);
+-    return {status:200, body:{ success:true, fileId:uploaded.fileId, proofUrl:`/api/proof-file?fileId=${encodeURIComponent(uploaded.fileId)}` }};
++    try {
++      const uploaded = await uploadViaAppsScript(cfg, uploadInput);
++      await bindPrivateProof(uploaded.fileId, studentId, token);
++      // The script shares every upload "anyone with the link" for old APKs; modern
++      // clients get only /api/proof-file, and requirePrivateAcl must not see a
++      // public grant on a bound proof (29-Oct-2026 read-outage fix).
++      await stripPublicProofGrants(uploaded.fileId, token);
++      return {status:200, body:{ success:true, fileId:uploaded.fileId, proofUrl:`/api/proof-file?fileId=${encodeURIComponent(uploaded.fileId)}` }};
++    } catch (scriptErr) {
++      // The script's bare status hid why the direct Drive write (the real
++      // path) gave up — surface both legs so the next failure is diagnosable.
++      throw new Error(`${scriptErr.message} \u00b7 direct Drive: ${directErr.message}`);
++    }
+   }
+ }
+ 
+@@ -260,6 +304,6 @@ export async function handlePrivateProofCapabilities({method,headers,mentorApiUr
+     // Direct Drive writes can lack consumer-quota support; the hardened owner
+     // script endpoint keeps the private path available without downgrading.
+     if(!cfg.appsScriptConfigured)throw err;
+-    return{status:200,body:{protocol:PRIVATE_PROOF_PROTOCOL,private:true,maxBytes:MAX_PROOF_BYTES}};
++    return{status:200,body:{protocol:PRIVATE_PROOF_PROTOCOL,private:true,maxBytes:APPS_SCRIPT_PROOF_MAX}};
+   }
+ }
+diff --git a/server.js b/server.js
+index dc4f6e9..a399d37 100644
+--- a/server.js
++++ b/server.js
+@@ -27,8 +27,9 @@ import fsp from "node:fs/promises";
+ import path from "node:path";
+ import { fileURLToPath } from "node:url";
+ import { handleAndroidDownload, streamAndroidApk } from "./lib/android-download.js";
+-import { handleProofUpload, handlePrivateProofRead, handlePrivateProofCapabilities } from "./lib/proof-upload.js";
+-import { handleAnswerUpload } from "./lib/answer-upload.js";
++import { handleProofUpload, handlePrivateProofRead, handlePrivateProofCapabilities, processProofUpload, ABSOLUTE_PROOF_MAX } from "./lib/proof-upload.js";
++import { handleAnswerUpload, processAnswerUpload } from "./lib/answer-upload.js";
++import { initUpload, writeChunk, abortUpload, decodeChunkBody, UPLOAD_CHUNK_SIZE } from "./lib/chunked-upload.js";
+ 
+ const __dirname = path.dirname(fileURLToPath(import.meta.url));
+ 
+@@ -585,7 +586,7 @@ const server = http.createServer(async (req, res) => {
+ 
+     if(pathname === '/api/proof-capabilities') {
+       if (process.env.UMP_PREVIEW_DEMO === "1" && !process.env.DRIVE_PROOF_FOLDER_ID) {
+-        sendJson(res, 200, { ok: true, protocol: "ump-private-proof-v2", maxBytes: 10 * 1024 * 1024 });
++        sendJson(res, 200, { ok: true, protocol: "ump-private-proof-v2", maxBytes: ABSOLUTE_PROOF_MAX });
+         return;
+       }
+       try { const result=await handlePrivateProofCapabilities({method:req.method,headers:req.headers,mentorApiUrl:MENTOR_API_URL,env:process.env});sendJson(res,result.status,result.body); }
+@@ -613,7 +614,7 @@ const server = http.createServer(async (req, res) => {
+     }
+     if (pathname === "/api/proof-upload") {
+       if (process.env.UMP_PREVIEW_DEMO === "1" && !process.env.DRIVE_PROOF_FOLDER_ID) {
+-        const rawBytes = await readBody(req, 10 * 1024 * 1024);
++        const rawBytes = await readBody(req, 30 * 1024 * 1024);
+         const fid = `preview_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+         PREVIEW_FILES.set(fid, {
+           bytes: rawBytes,
+@@ -631,6 +632,60 @@ const server = http.createServer(async (req, res) => {
+       return;
+     }
+ 
++    // ---- Chunked uploads: any-size proofs & answer sheets (/api/upload) ----
++    // Sessions assemble positional chunks on disk; the FINAL chunk dispatches
++    // the flow handler and answers with its own status/body (legacy shape).
++    if (pathname === "/api/upload/init" && req.method === "POST") {
++      try {
++        const raw = await readBody(req, 2 * 1024 * 1024);
++        const meta = JSON.parse(raw.toString("utf8") || "{}");
++        sendJson(res, 200, initUpload(meta));
++      } catch (err) {
++        sendJson(res, err.status || 400, { error: err.message || "Invalid upload request." });
++      }
++      return;
++    }
++    if (pathname === "/api/upload/chunk" && req.method === "PUT") {
++      try {
++        const uploadId = String(req.headers["x-upload-id"] || "");
++        const index = Number(req.headers["x-upload-index"]);
++        const jsonChunks = String(req.headers["content-type"] || "").includes("application/json");
++        // JSON {data:base64} is 4/3 the raw size; raw octet-stream stays tight.
++        const bytes = decodeChunkBody(
++          req.headers["content-type"],
++          await readBody(req, jsonChunks ? Math.ceil(UPLOAD_CHUNK_SIZE / 3) * 4 + 1024 * 1024 : UPLOAD_CHUNK_SIZE + 1024),
++        );
++        const result = writeChunk(uploadId, index, bytes);
++        if (!result.done) {
++          sendJson(res, 200, { done: false, received: result.received, chunks: result.chunks });
++          return;
++        }
++        let outcome;
++        if (result.flow === "proof") {
++          if (process.env.UMP_PREVIEW_DEMO === "1") {
++            const fid = `preview_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
++            PREVIEW_FILES.set(fid, { bytes: result.bytes, contentType: result.mime });
++            const fileUrl = `/api/preview-file/${fid}`;
++            outcome = { status: 200, body: { ok: true, fileId: fid, url: fileUrl, proofUrl: fileUrl, result: { success: true, proofUrl: fileUrl, url: fileUrl, fileId: fid } } };
++          } else {
++            outcome = await processProofUpload({ headers: result.headers, bytes: result.bytes, mentorApiUrl: MENTOR_API_URL, env: process.env, getBody: async () => result.bytes });
++          }
++        } else {
++          outcome = await processAnswerUpload({ headers: result.headers, bytes: result.bytes, mentorApiUrl: MENTOR_API_URL, env: process.env, getBody: async () => result.bytes });
++        }
++        res.writeHead(outcome.status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", "Connection": "keep-alive" });
++        res.end(JSON.stringify(outcome.body));
++      } catch (err) {
++        sendJson(res, err.status || 400, { error: err.message || "Upload failed." });
++      }
++      return;
++    }
++    if (pathname === "/api/upload" && req.method === "DELETE") {
++      const id = String(new URL(req.url, "http://localhost").searchParams.get("id") || "");
++      sendJson(res, 200, abortUpload(id));
++      return;
++    }
++
+     // Anything else under /api must still answer JSON — never the HTML shell.
+     if (pathname.startsWith("/api/")) {
+       sendJson(res, 404, { error: `Unknown API route: ${pathname}` });
