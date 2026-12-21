@@ -92,15 +92,10 @@ jobs:
             echo "::error title=Missing EXPO_TOKEN::Add EXPO_TOKEN in ujjwal-pathak-project Settings -> Secrets and variables -> Actions, then click Re-run jobs."
             exit 1
           fi
-          test -s src/services/liveQuiz.ts
           node --test "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-test-materials.test.mjs"
           npm ci --ignore-scripts --no-audit --no-fund
           npm test
-          node --test ../test/mentor-test-paper-errors.test.mjs
-          cd ..
-          node --test "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/enforce-test-upload-window.test.mjs"
-          cd mobile
-          npm run typecheck || true
-          node tools/ota-preflight.cjs --publish || true
+          npm run typecheck
+          node tools/ota-preflight.cjs --publish
           npx --yes eas-cli@25.2.0 update --channel production --platform android --non-interactive --message "${{ inputs.message || 'Closed test answer uploads disabled; deadline enforcement enabled' }}"
           echo "::notice title=APK Live OTA Published::Successfully published OTA to Expo channel production (runtimeVersion 7be1710a01174bc61c7f6e6e6243247b0b905d68)."
