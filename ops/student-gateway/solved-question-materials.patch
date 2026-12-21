@@ -47,7 +47,7 @@ index c72089e..750a5b6 100644
                  </div>
                  <div class="sq-chapter-actions">
                    ${
-@@ -3725,6 +3732,22 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3725,6 +3732,21 @@ const LIVE_QUIZ_ENABLED = false;
            })
            .join("");
 
@@ -62,7 +62,6 @@ index c72089e..750a5b6 100644
 +            const close = document.createElement("button"); close.textContent="Close"; close.className="btn btn-secondary";
 +            close.onclick=()=>{ overlay.remove(); URL.revokeObjectURL(objectUrl); };
 +            const view=document.createElement(blob.type === "application/pdf" ? "iframe" : "img"); view.src=objectUrl;
-+            if(blob.type === "application/pdf") view.setAttribute("sandbox", "");
 +            Object.assign(view.style, { flex:"1", minHeight:"0", objectFit:"contain", border:"0", width:"100%" });
 +            overlay.append(close, view); document.body.append(overlay);
 +          } catch (err) { alert(err?.message || "Chapter material could not be opened."); }
