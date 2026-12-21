@@ -146,6 +146,11 @@ test('solved section shows chapter states, totals, proof history and load more',
         submitted: true,
         submittedDate: '2026-12-09',
         mentorProofUrl: 'https://drive.google.com/file/d/solvedFile123/view',
+        hasQuestionPaper: true,
+        questionPaperUrl: '/api/mentor/api/student-dashboard/solved-chapter-files/SQCH-DONE/question',
+        hasAnswerKey: true,
+        answerUnlocked: true,
+        answerKeyUrl: '/api/mentor/api/student-dashboard/solved-chapter-files/SQCH-DONE/answer',
       },
       {
         chapterId: 'SQCH-PENDING',
@@ -163,6 +168,8 @@ test('solved section shows chapter states, totals, proof history and load more',
   expect(useStudentSolvedHistory).toHaveBeenCalledWith('UMP9001');
   expect(host.textContent).toContain('26');
   expect(host.querySelector('[data-testid="solved-chapter-SQCH-DONE"]').textContent).toContain('Submitted');
+  expect(host.querySelector('[data-testid="solved-question-paper-SQCH-DONE"]')).not.toBeNull();
+  expect(host.querySelector('[data-testid="solved-answer-key-SQCH-DONE"]')).not.toBeNull();
   expect(host.querySelector('[data-testid="solved-chapter-SQCH-PENDING"]').textContent).toContain('Overdue');
   expect(host.querySelector('[data-testid="solved-entry-2026-12-09"]').textContent).toContain('PGBP Sheet');
   expect(host.querySelector('[data-testid="solved-entry-2026-12-09"] a').getAttribute('href')).toBe('https://drive.google.com/file/d/solvedFile123/view');

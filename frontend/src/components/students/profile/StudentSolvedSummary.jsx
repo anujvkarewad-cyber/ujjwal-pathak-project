@@ -6,12 +6,13 @@ import {
   ExternalLink,
   FileText,
   Files,
+  LockKeyhole,
   Flame,
   ListChecks,
   RefreshCw,
 } from 'lucide-react';
 import { useStudentSolvedHistory } from '@/api/hooks';
-import { resolveMentorProofUrl } from '@/api/tracker';
+import { openSolvedChapterMaterial, resolveMentorProofUrl } from '@/api/tracker';
 import { Skeleton } from '@/components/common/Skeleton';
 import { cn } from '@/utils/format';
 
@@ -157,6 +158,40 @@ export default function StudentSolvedSummary({
                             {chapter.dueDate ? ` · Due ${formatDate(chapter.dueDate)}` : ''}
                             {chapter.submittedDate ? ` · Submitted ${formatDate(chapter.submittedDate)}` : ''}
                           </p>
+                          {(chapter.hasQuestionPaper || chapter.hasAnswerKey) && (
+                            <div className="mt-2 flex flex-wrap items-center gap-2">
+                              {chapter.hasQuestionPaper && chapter.questionPaperUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => openSolvedChapterMaterial(chapter.chapterId, 'question')}
+                                  className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 dark:border-blue-500/30 dark:bg-blue-500/10 dark:text-blue-300"
+                                  data-testid={`solved-question-paper-${chapter.chapterId}`}
+                                >
+                                  <FileText className="h-3.5 w-3.5" /> Question Paper <ExternalLink className="h-3 w-3" />
+                                </button>
+                              )}
+                              {chapter.hasAnswerKey && chapter.answerUnlocked && chapter.answerKeyUrl && (
+                                <button
+                                  type="button"
+                                  onClick={() => openSolvedChapterMaterial(chapter.chapterId, 'answer')}
+                                  className="inline-flex items-center gap-1.5 rounded-md border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+                                  data-testid={`solved-answer-key-${chapter.chapterId}`}
+                                >
+                                  <FileText className="h-3.5 w-3.5" /> Answer Key <ExternalLink className="h-3 w-3" />
+                                </button>
+                              )}
+                              {chapter.hasAnswerKey && !chapter.answerUnlocked && (
+                                <span className="inline-flex items-center gap-1.5 rounded-md bg-slate-100 px-2.5 py-1.5 text-xs text-slate-500 dark:bg-slate-800 dark:text-slate-400" data-testid={`solved-answer-key-locked-${chapter.chapterId}`}>
+                                  <LockKeyhole className="h-3.5 w-3.5" /> Answer key unlocks after submission
+                                </span>
+                              )}
+                              {chapter.answerKeyText && chapter.answerUnlocked && (
+                                <div className="w-full rounded-md bg-emerald-50 p-2 text-xs text-emerald-800 dark:bg-emerald-500/10 dark:text-emerald-200" data-testid={`solved-answer-text-${chapter.chapterId}`}>
+                                  <b>Answer key:</b> {chapter.answerKeyText}
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
                         <ProofLink url={chapter.mentorProofUrl || chapter.proofUrl} />
                       </div>

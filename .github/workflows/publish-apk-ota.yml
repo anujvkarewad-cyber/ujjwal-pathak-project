@@ -42,6 +42,18 @@ jobs:
         run: |
           git clone --depth 1 https://github.com/anujvkarewad-cyber/student-dashboard-frontend.git student-repo
           cd student-repo
+          SOLVED_PATCH="$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/solved-question-materials.patch"
+          if [ -s "$SOLVED_PATCH" ]; then
+            if git apply --check "$SOLVED_PATCH"; then
+              git apply "$SOLVED_PATCH"
+              echo "Applied solved-question-materials.patch to student web and Android sources"
+            elif git apply --reverse --check "$SOLVED_PATCH"; then
+              echo "Student web and Android sources already contain solved-question-materials.patch"
+            else
+              echo "::error::Solved-question material patch conflicts with student-dashboard-frontend; refusing to publish incomplete OTA."
+              exit 1
+            fi
+          fi
           if [ -s "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-dashboard-recovery.patch" ] && \
              git apply --check "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-dashboard-recovery.patch" 2>/dev/null; then
             git apply "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-dashboard-recovery.patch"
