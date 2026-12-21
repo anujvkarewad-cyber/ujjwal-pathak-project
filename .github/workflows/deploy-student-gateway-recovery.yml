@@ -32,6 +32,18 @@ jobs:
           git clone --depth 5 https://github.com/anujvkarewad-cyber/student-dashboard-frontend.git student-repo
           cd student-repo
           echo "student-dashboard-frontend base HEAD: $(git rev-parse HEAD)"
+          SOLVED_PATCH="../mentor-repo/ops/student-gateway/solved-question-materials.patch"
+          if [ -s "$SOLVED_PATCH" ]; then
+            if git apply --check "$SOLVED_PATCH"; then
+              git apply "$SOLVED_PATCH"
+              echo "Applied solved-question-materials.patch to student web + Android sources"
+            elif git apply --reverse --check "$SOLVED_PATCH"; then
+              echo "Student source already contains solved-question-materials.patch"
+            else
+              echo "::error::Solved-question material patch conflicts; refusing to deploy a webapp without QP/AK UI."
+              exit 1
+            fi
+          fi
           for p in ../mentor-repo/ops/student-gateway/student-dashboard-recovery.patch \
                    ../mentor-repo/ops/student-gateway/student-live-quiz.patch \
                    ../mentor-repo/ops/student-gateway/gst-test-paper-errors.patch \
@@ -68,6 +80,9 @@ jobs:
           node --check app.js
           node --check server.js
           node --check lib/answer-upload.js
+          grep -q 'data-sq-material' app.js
+          grep -q 'loadSolvedChapterMaterial' mobile/src/services/privateProof.ts
+          grep -q 'Question Paper' mobile/src/screens/SolvedQuestionsScreen.tsx
           node --test test/answer-upload.test.mjs test/answer-upload-boundary.test.mjs test/student-test-upload-status.test.mjs test/solved-sheets-separate.test.mjs test/student-auth-boundary.test.mjs test/private-proof-client.test.mjs test/mentor-test-remark.test.mjs test/gateway-partial-timeout.test.mjs mobile/test/answer-upload-boundary.test.cjs mobile/test/student-test-upload-status.test.cjs mobile/test/solved-questions-apk.test.cjs mobile/test/test-document-opening.test.cjs mobile/test/student-auth-boundary.test.cjs
           node --test "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-test-materials.test.mjs" "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/enforce-test-upload-window.test.mjs"
           node scripts/test-web.js
