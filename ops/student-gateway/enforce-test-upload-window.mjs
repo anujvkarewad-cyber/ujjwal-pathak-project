@@ -235,11 +235,18 @@ await edit("test/private-proof-client.test.mjs", [[
   "if(String(url).includes('proof-capabilities'))return Response.json(mode==='old-server'?{}:{protocol:'private-v1',private:true,maxBytes:15728640});",
   "if(String(url).includes('proof-capabilities'))return Response.json(mode==='old-server'?{}:mode==='stale-limit'?{protocol:'private-v1',private:true,maxBytes:10485760}:{protocol:'private-v1',private:true,maxBytes:15728640});",
 ]]);
-await edit("test/private-proof-client.test.mjs", [[
-  "web tracker rejects stale 10 MB capability",
-  "test('web never sends file bytes to an old gateway without the private capability',async()=>{const h=harness();h.setMode('old-server');await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,1);assert.equal(h.calls[0].url,'/api/proof-capabilities');});",
-  "test('web never sends file bytes to an old gateway without the private capability',async()=>{const h=harness();h.setMode('old-server');await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,1);assert.equal(h.calls[0].url,'/api/proof-capabilities');});\ntest('web tracker refuses stale 10 MB capability before file bytes',async()=>{const h=harness();h.setMode('stale-limit');await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,1);assert.equal(h.calls[0].url,'/api/proof-capabilities');});",
-]]);
+await edit("test/private-proof-client.test.mjs", [
+  [
+    "web tracker rejects stale 10 MB capability",
+    "test('web never sends file bytes to an old gateway without the private capability',async()=>{const h=harness();h.setMode('old-server');await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,1);assert.equal(h.calls[0].url,'/api/proof-capabilities');});",
+    "test('web never sends file bytes to an old gateway without the private capability',async()=>{const h=harness();h.setMode('old-server');await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,1);assert.equal(h.calls[0].url,'/api/proof-capabilities');});\ntest('web tracker refuses stale 10 MB capability before file bytes',async()=>{const h=harness();h.setMode('stale-limit');await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,1);assert.equal(h.calls[0].url,'/api/proof-capabilities');});",
+  ],
+  [
+    "web solved questions proves receipt before submit",
+    "test('web tracker refuses stale 10 MB capability before file bytes',async()=>{const h=harness();h.setMode('stale-limit');await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,1);assert.equal(h.calls[0].url,'/api/proof-capabilities');});",
+    "test('web tracker refuses stale 10 MB capability before file bytes',async()=>{const h=harness();h.setMode('stale-limit');await assert.rejects(h.api.addStudyLog('UMP0001',entry));assert.equal(h.calls.length,1);assert.equal(h.calls[0].url,'/api/proof-capabilities');});\ntest('web solved-question proof is uploaded privately before the record is saved',async()=>{const h=harness();const payload={date:entry.date,solvedQuestions:[{subject:'DT',count:5,sheetName:'Practice',sheetFile:entry.proofFile}]};const result=await h.api.addSolvedQuestions('UMP0001',payload);assert.equal(result.success,true);assert.equal(h.calls.length,3);assert.equal(h.calls[0].url,'/api/proof-capabilities');assert.equal(h.calls[1].url,'/api/proof-upload');assert.equal(h.calls[1].init.headers['X-Proof-Protocol'],'private-v1');const sent=JSON.parse(h.calls[2].init.body);assert.equal(sent.action,'addSolvedQuestions');assert.equal(sent.payload.date,entry.date);assert.equal(sent.payload.solvedQuestions[0].count,5);assert.equal(sent.payload.solvedQuestions[0].proofUrl,'/api/proof-file?fileId=synthetic_file');assert.equal(sent.payload.solvedQuestions[0].sheetFile,undefined);assert.equal(JSON.stringify(sent).includes(entry.proofFile.base64),false);});",
+  ],
+]);
 await edit("test/proof-upload.test.mjs", [
   [
     "private proof max exported for boundary test",
