@@ -83,6 +83,7 @@ jobs:
           grep -q 'data-sq-material' app.js
           grep -q 'loadSolvedChapterMaterial' mobile/src/services/privateProof.ts
           grep -q 'Question Paper' mobile/src/screens/SolvedQuestionsScreen.tsx
+          grep -Fq "canvasContext:c.getContext('2d')" mobile/src/services/pdfViewerBundle.ts
           node --test test/answer-upload.test.mjs test/answer-upload-boundary.test.mjs test/student-test-upload-status.test.mjs test/solved-sheets-separate.test.mjs test/student-auth-boundary.test.mjs test/private-proof-client.test.mjs test/mentor-test-remark.test.mjs test/gateway-partial-timeout.test.mjs mobile/test/answer-upload-boundary.test.cjs mobile/test/student-test-upload-status.test.cjs mobile/test/solved-questions-apk.test.cjs mobile/test/test-document-opening.test.cjs mobile/test/student-auth-boundary.test.cjs
           node --test "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-test-materials.test.mjs" "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/enforce-test-upload-window.test.mjs"
           node scripts/test-web.js

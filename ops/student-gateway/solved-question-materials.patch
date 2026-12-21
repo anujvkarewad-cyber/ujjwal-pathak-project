@@ -110,6 +110,19 @@ index b4cbf99..0c5a642 100644
                  <View style={styles.chapterActions}>
                    {ch.proofUrl ? (
                      <Pressable style={styles.proofLink} onPress={() => void viewProof(ch.proofUrl!)}>
+diff --git a/mobile/src/services/pdfViewerBundle.ts b/mobile/src/services/pdfViewerBundle.ts
+index 4a9fcfc..f00c5a5 100644
+--- a/mobile/src/services/pdfViewerBundle.ts
++++ b/mobile/src/services/pdfViewerBundle.ts
+@@ -42,7 +42,7 @@ window.__render=function(){
+   pdfjsLib.GlobalWorkerOptions.workerSrc=URL.createObjectURL(new Blob([window.__WORKER_SRC__],{type:'text/javascript'}));
+   pdfjsLib.getDocument({data:arr}).promise.then(function(doc){
+     var chain=Promise.resolve();
+-    for(var p=1;p<=doc.numPages;p++){(function(p){chain=chain.then(function(){return doc.getPage(p).then(function(page){var vp=page.getViewport({scale:1.7});var c=document.createElement('canvas');c.width=vp.width;c.height=vp.height;document.getElementById('pages').appendChild(c);return page.render({canvasContext:c,viewport:vp}).promise;});});})(p);}
++    for(var p=1;p<=doc.numPages;p++){(function(p){chain=chain.then(function(){return doc.getPage(p).then(function(page){var vp=page.getViewport({scale:1.7});var c=document.createElement('canvas');c.width=vp.width;c.height=vp.height;document.getElementById('pages').appendChild(c);return page.render({canvasContext:c.getContext('2d'),viewport:vp}).promise;});});})(p);}
+     return chain;
+   }).then(function(){if(window.ReactNativeWebView){window.ReactNativeWebView.postMessage('rendered');}})
+   .catch(function(e){document.getElementById('err').textContent='Render failed: '+e;if(window.ReactNativeWebView){window.ReactNativeWebView.postMessage('error:'+e);}});
 diff --git a/mobile/src/services/privateProof.ts b/mobile/src/services/privateProof.ts
 index 5c2ae77..5eeb6cf 100644
 --- a/mobile/src/services/privateProof.ts
@@ -162,3 +175,13 @@ index abe269c..0b1a043 100644
  };
 
  export type SolvedDayItem = {
+diff --git a/mobile/test/private-proof.test.cjs b/mobile/test/private-proof.test.cjs
+index 6b04a7d..de449f7 100644
+--- a/mobile/test/private-proof.test.cjs
++++ b/mobile/test/private-proof.test.cjs
+@@ -13,3 +13,5 @@ for(const mode of ['switch','denied','unsafe'])test(`${mode}: native cannot disp
+ for(const bad of ['https://evil.invalid'+url,'/api/proof-file?fileId=a&fileId=b','/api/proof-file?fileId=a&token=synthetic','javascript:alert(1)'])test('native refuses malformed/cross-origin proof without forwarding credentials',async()=>{const h=harness();await assert.rejects(h.api.loadPrivateProof(bad));assert.equal(h.calls.length,0);});
+ test('native missing actor cannot start private retrieval',async()=>{const h=harness();h.actor(null);await assert.rejects(h.api.loadPrivateProof(url));assert.equal(h.calls.length,0);});
+ test('private PDF/image viewer reuses bundled PDF renderer and never opens an external document URL',()=>{const text=fs.readFileSync(path.join(__dirname,'../src/components/PrivateProofViewer.tsx'),'utf8');assert.match(text,/PDF_VIEWER_HTML/);assert.match(text,/getSessionGeneration/);assert.match(text,/about:blank/);assert.doesNotMatch(text,/Linking|downloadAsync|writeAsStringAsync|Sharing/);});
++
++test('bundled PDF renderer passes a 2D context to pdf.js rather than the canvas element',()=>{const bundle=fs.readFileSync(path.join(__dirname,'../src/services/pdfViewerBundle.ts'),'utf8');assert.match(bundle,/canvasContext:c\.getContext\('2d'\)/);});
