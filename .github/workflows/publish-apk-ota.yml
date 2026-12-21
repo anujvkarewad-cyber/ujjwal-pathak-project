@@ -71,6 +71,7 @@ jobs:
           grep -q 'Question Paper' app.js
           grep -q 'loadSolvedChapterMaterial' mobile/src/services/privateProof.ts
           grep -q 'Answer Key' mobile/src/screens/SolvedQuestionsScreen.tsx
+          grep -Fq "canvasContext:c.getContext('2d')" mobile/src/services/pdfViewerBundle.ts
           node --check app.js
 
       - uses: actions/setup-node@v4
