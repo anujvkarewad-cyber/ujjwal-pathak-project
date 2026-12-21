@@ -5,7 +5,7 @@ index 30cae9d..d860982 100644
 @@ -292,6 +292,19 @@ window.UMP_API = {
      return callAPI("deleteSolvedQuestions", { studentId, ...entry });
    },
- 
+
 +  async getSolvedChapterMaterial(chapterId, role) {
 +    if (!/^[A-Za-z0-9_-]{3,64}$/.test(String(chapterId || '')) || !['question','answer'].includes(role)) throw new Error('Invalid chapter material request.');
 +    const actor=savedActor(), epoch=privateGeneration;
@@ -20,7 +20,7 @@ index 30cae9d..d860982 100644
 +    return blob;
 +  },
    getPrivateProof(value) { return readPrivateStudyProof(value); },
- 
+
    deleteStudyLog(studentId, entry) {
 diff --git a/app.js b/app.js
 index c72089e..750a5b6 100644
@@ -50,7 +50,7 @@ index c72089e..750a5b6 100644
 @@ -3725,6 +3732,22 @@ const LIVE_QUIZ_ENABLED = false;
            })
            .join("");
- 
+
 +        $$("[data-sq-material]", chapGrid).forEach((btn) => btn.addEventListener("click", async () => {
 +          try {
 +            const blob = await api.getSolvedChapterMaterial(btn.dataset.sqCid, btn.dataset.sqMaterial);
@@ -86,7 +86,7 @@ index b4cbf99..0c5a642 100644
 @@ -321,6 +321,11 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
      }
    };
- 
+
 +  const viewChapterMaterial = async (chapterId: string, role: 'question' | 'answer') => {
 +    try { setProofViewer(await loadSolvedChapterMaterial(chapterId, role)); }
 +    catch (err) { Alert.alert(role === 'answer' ? 'Answer Key Locked' : 'Document unavailable', err instanceof Error ? err.message : 'Chapter document could not be opened.'); }
@@ -98,7 +98,7 @@ index b4cbf99..0c5a642 100644
 @@ -461,6 +466,14 @@ export const SolvedQuestionsScreen = ({ route }: Props) => {
                      .join(' · ') || 'Assigned by Mentor'}
                  </Text>
- 
+
 +                {(ch.hasQuestionPaper || ch.hasAnswerKey) ? (
 +                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
 +                    {ch.hasQuestionPaper ? <Pressable accessibilityRole="button" onPress={() => void viewChapterMaterial(ch.chapterId, 'question')} style={{ padding: 8, borderRadius: 8, backgroundColor: '#EFF6FF' }}><Text style={{ color: colors.primary, fontWeight: '700' }}>📄 Question Paper</Text></Pressable> : null}
@@ -145,3 +145,20 @@ index 5c2ae77..5eeb6cf 100644
 +  const bytes=new Uint8Array(result.bytes);let binary='';for(let i=0;i<bytes.length;i+=32768)binary+=String.fromCharCode(...bytes.subarray(i,i+32768));
 +  return {base64:btoa(binary),mimeType:result.mimeType,generation};
 +}
+diff --git a/mobile/src/types.ts b/mobile/src/types.ts
+index abe269c..0b1a043 100644
+--- a/mobile/src/types.ts
++++ b/mobile/src/types.ts
+@@ -174,6 +174,12 @@ export type SolvedAssignedChapter = {
+   questionsSolved?: number;
+   submittedDate?: string;
+   proofUrl?: string;
++  hasQuestionPaper?: boolean;
++  questionPaperUrl?: string;
++  hasAnswerKey?: boolean;
++  answerUnlocked?: boolean;
++  answerKeyUrl?: string;
++  answerKeyText?: string;
+ };
+
+ export type SolvedDayItem = {
