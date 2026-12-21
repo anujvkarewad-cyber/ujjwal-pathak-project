@@ -923,6 +923,28 @@ def test_multi_cohort_publish_and_submission_gated_answer_key(client, mentor_hea
     assert post_ch["answerKeyUrl"].endswith(f"/solved-chapter-files/{cid}/answer")
     assert post_ch["answerKeyText"] == "Check Rule 42/43 reversal working note on page 3."
 
+    # Backward compatibility: older chapter docs can lose the direct fileId
+    # references while attachment records remain keyed by chapterId + role.
+    async def _remove_legacy_file_refs():
+        await get_db()[SOLVED_QUESTION_CHAPTERS].update_one(
+            {"chapterId": cid},
+            {"$unset": {"questionPaperFileId": "", "answerKeyFileId": ""}},
+        )
+
+    asyncio.run(_remove_legacy_file_refs())
+    legacy_summary = client.post(
+        "/api/student-dashboard/get",
+        headers=s1_headers,
+        json={"action": "getSolvedQuestions", "payload": {"studentId": "UMP3001"}},
+    ).json()["result"]["assignedChapters"][0]
+    assert legacy_summary["hasQuestionPaper"] is True
+    assert legacy_summary["answerUnlocked"] is True
+    assert legacy_summary["questionPaperFileName"] == "gst-itc-questions.pdf"
+    assert legacy_summary["answerKeyFileName"] == "gst-itc-solutions.pdf"
+    legacy_qp = client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/question", headers=s1_headers)
+    assert legacy_qp.status_code == 200
+    assert legacy_qp.content == qp_bytes
+
     s1_ak_unlocked = client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/answer", headers=s1_headers)
     assert s1_ak_unlocked.status_code == 200
     assert s1_ak_unlocked.content == ak_bytes

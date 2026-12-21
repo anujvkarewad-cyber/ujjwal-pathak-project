@@ -3351,9 +3351,19 @@ async def get_solved_chapter_file(
                 )
 
     file_id = chapter.get("questionPaperFileId" if role == "question" else "answerKeyFileId") or ""
-    if not file_id:
+    if file_id:
+        file_doc = await db[SOLVED_CHAPTER_FILES].find_one({"fileId": file_id, "chapterId": cid})
+    else:
+        # Older chapter records may have retained the attachment metadata row
+        # without the fileId reference on the chapter document. Resolve that
+        # row by chapter + role so existing papers/keys remain visible.
+        file_doc = await db[SOLVED_CHAPTER_FILES].find_one(
+            {"chapterId": cid, "role": role},
+            sort=[("createdAt", -1)],
+        )
+        file_id = str((file_doc or {}).get("fileId") or "")
+    if not file_id or not file_doc:
         raise HTTPException(status_code=404, detail=f"No {role} file attached for this chapter.")
-    file_doc = await db[SOLVED_CHAPTER_FILES].find_one({"fileId": file_id, "chapterId": cid})
     if not file_doc:
         raise HTTPException(status_code=404, detail="Attached file not found.")
 
@@ -3668,14 +3678,35 @@ async def _student_solved_sheets_summary(db, student_id: str) -> dict:
         .limit(500)
         .to_list(length=500)
     )
+    assigned_candidates = [
+        chap for chap in all_chapters
+        if _chapter_applies_to_student(chap, student_batch, student_group)
+    ]
+    chapter_ids = [str(chap.get("chapterId") or "") for chap in assigned_candidates]
+    material_by_chapter_role: dict[tuple[str, str], dict] = {}
+    if chapter_ids:
+        material_cursor = (
+            db[SOLVED_CHAPTER_FILES]
+            .find(
+                {"chapterId": {"$in": chapter_ids}, "role": {"$in": ["question", "answer"]}},
+                {"_id": 0, "chapterId": 1, "role": 1, "fileId": 1, "fileName": 1, "mimeType": 1, "createdAt": 1},
+            )
+            .sort("createdAt", -1)
+        )
+        async for material in material_cursor:
+            key = (str(material.get("chapterId") or ""), str(material.get("role") or ""))
+            material_by_chapter_role.setdefault(key, material)
+
     assigned_chapters: list[dict] = []
-    for chap in all_chapters:
-        if not _chapter_applies_to_student(chap, student_batch, student_group):
-            continue
+    for chap in assigned_candidates:
         matched = _match_chapter_submission(chap, all_chapter_subs)
-        cid_val = chap.get("chapterId") or ""
-        has_qp = bool(chap.get("questionPaperFileId"))
-        has_ak = bool(chap.get("answerKeyFileId") or str(chap.get("answerKeyText") or "").strip())
+        cid_val = str(chap.get("chapterId") or "")
+        qp_material = material_by_chapter_role.get((cid_val, "question"), {})
+        answer_material = material_by_chapter_role.get((cid_val, "answer"), {})
+        qp_file_id = chap.get("questionPaperFileId") or qp_material.get("fileId") or ""
+        answer_file_id = chap.get("answerKeyFileId") or answer_material.get("fileId") or ""
+        has_qp = bool(qp_file_id)
+        has_ak = bool(answer_file_id or str(chap.get("answerKeyText") or "").strip())
         req_proof = bool(chap.get("requireProofForAnswer", True)) if has_ak else False
         is_submitted = matched is not None and (not req_proof or bool(matched.get("proofUrl")))
         answer_unlocked = bool(has_ak and is_submitted)
@@ -3696,15 +3727,15 @@ async def _student_solved_sheets_summary(db, student_id: str) -> dict:
             "proofUrl": (matched or {}).get("proofUrl") or "",
             "notes": (matched or {}).get("notes") or "",
             "hasQuestionPaper": has_qp,
-            "questionPaperFileName": (chap.get("questionPaperFileName") or "") if has_qp else "",
+            "questionPaperFileName": (chap.get("questionPaperFileName") or qp_material.get("fileName") or "") if has_qp else "",
             "questionPaperUrl": f"/api/mentor/api/student-dashboard/solved-chapter-files/{cid_val}/question" if has_qp else "",
             "hasAnswerKey": has_ak,
             "requireProofForAnswer": req_proof,
             "answerUnlocked": answer_unlocked,
-            "answerKeyFileName": (chap.get("answerKeyFileName") or "") if answer_unlocked else "",
+            "answerKeyFileName": (chap.get("answerKeyFileName") or answer_material.get("fileName") or "") if answer_unlocked else "",
             "answerKeyUrl": (
                 f"/api/mentor/api/student-dashboard/solved-chapter-files/{cid_val}/answer"
-                if (answer_unlocked and chap.get("answerKeyFileId"))
+                if (answer_unlocked and answer_file_id)
                 else ""
             ),
             "answerKeyText": (str(chap.get("answerKeyText") or "").strip()) if answer_unlocked else "",
