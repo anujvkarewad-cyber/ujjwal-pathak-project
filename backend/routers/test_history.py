@@ -563,12 +563,17 @@ async def build_test_groups(db) -> list[dict]:
             if not previous or str(file_doc.get("createdAt") or "") > str(previous.get("createdAt") or ""):
                 upload_meta[key] = file_doc
     open_unlocks: set[tuple[str, str]] = set()
+    submitted_unlocks: set[tuple[str, str]] = set()
     if tests:
         async for unlock in db[LATE_TEST_UPLOAD_UNLOCKS].find(
-            {"status": "open", "testId": {"$in": list(tests)}},
-            {"_id": 0, "testId": 1, "studentId": 1},
+            {"status": {"$in": ["open", "submitted"]}, "testId": {"$in": list(tests)}},
+            {"_id": 0, "testId": 1, "studentId": 1, "status": 1},
         ):
-            open_unlocks.add((_clean_sid(unlock.get("testId")), _clean_sid(unlock.get("studentId"))))
+            identity = (_clean_sid(unlock.get("testId")), _clean_sid(unlock.get("studentId")))
+            if unlock.get("status") == "submitted":
+                submitted_unlocks.add(identity)
+            elif unlock.get("status") == "open":
+                open_unlocks.add(identity)
 
     accounts: dict[str, dict] = {}
     async for acc in db[STUDENT_ACCOUNTS].find(
@@ -725,6 +730,7 @@ async def build_test_groups(db) -> list[dict]:
                     "selfMarks": False,
                     "kind": "paper-test",
                     "uploadOnly": True,
+                    "lateSubmission": (_clean_sid(g.get("testId")), row["studentId"]) in submitted_unlocks,
                 })
             else:
                 still_missing.append(row)
@@ -759,6 +765,7 @@ async def build_test_groups(db) -> list[dict]:
                 "scorePct": best.get("scorePct"),
                 "selfMarks": bool(best.get("selfMarks")),
                 "kind": best.get("kind") or meta.get("kind") or "",
+                "lateSubmission": (_clean_sid(g.get("testId")), sid) in submitted_unlocks,
             })
         submitted.sort(key=lambda r: (-(r.get("scorePct") if r.get("scorePct") is not None else -1), str(r["studentId"])))
 
@@ -775,6 +782,7 @@ async def build_test_groups(db) -> list[dict]:
 
         outside = [r for r in submitted if _outside_this_audience(r)]
         submitted = [r for r in submitted if not _outside_this_audience(r)]
+        late_submitted = [r for r in submitted if r.get("lateSubmission")]
 
         # Batch x group breakdown — the mentor's second question after "who is missing":
         # "which batch, which group". Only the cohorts this test actually went to appear, so
@@ -866,6 +874,7 @@ async def build_test_groups(db) -> list[dict]:
             "outsideAudienceCount": len(outside),
             "audienceSize": len(audience_sids) if known_audience else 0,
             "submitted": submitted,
+            "lateSubmitted": late_submitted,
             "notSubmitted": missing,
             "uploadPending": upload_pending if (meta.get("kind") or "") == "paper-test" else [],
             "lateUploadOpen": upload_unlocked if (meta.get("kind") or "") == "paper-test" else [],
