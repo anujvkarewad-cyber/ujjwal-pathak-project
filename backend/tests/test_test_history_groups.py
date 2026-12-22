@@ -16,7 +16,7 @@ import asyncio
 
 import pytest
 
-from db import get_db, reset_db
+from db import LATE_TEST_UPLOAD_UNLOCKS, get_db, reset_db
 from routers import student_auth, test_history
 
 # Header order is not fixed in the real sheet, so the reader resolves columns by name.
@@ -113,6 +113,24 @@ def _one(db, tid):
 
 def _seeded(db, tests, entries=()):
     db.seed(accounts=_accounts_from_sheet(), tests=tests, entries=entries)
+
+
+def test_students_who_submit_after_reopen_are_separated_from_regular_submissions(db):
+    test = _test("TST_REOPEN", "Reopened Paper", "2026-10-15", "Before Result Batch 2", "Group 2")
+    regular = _entry("UMP0201", "G2 Aniya", "TST_REOPEN", "Reopened Paper", "2026-10-15", 80)
+    late = _entry("UMP0202", "G2 Bohra", "TST_REOPEN", "Reopened Paper", "2026-10-15", 70,
+                  at="2026-10-16T10:00:00Z")
+    _seeded(db, [test], [regular, late])
+    asyncio.run(get_db()[LATE_TEST_UPLOAD_UNLOCKS].insert_one({
+        "studentId": "UMP0202", "testId": "TST_REOPEN", "status": "submitted",
+        "reopenedAt": "2026-10-15T12:00:00Z", "submittedAt": "2026-10-16T10:00:00Z",
+    }))
+
+    group = _one(db, "TST_REOPEN")
+
+    assert [row["studentName"] for row in group["lateSubmitted"]] == ["G2 Bohra"]
+    assert [row["studentName"] for row in group["submitted"]] == ["G2 Aniya", "G2 Bohra"]
+    assert group["totalStudents"] == 2
 
 
 def test_submission_feeds_have_no_fixed_1000_or_2000_record_cap(db):

@@ -379,6 +379,8 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false, rosterUnavaila
   const [openCell, setOpenCell] = useState(null);
   const [reopenBusy, setReopenBusy] = useState(false);
   const pending = g.notSubmitted?.length || 0;
+  const lateSubmitted = g.lateSubmitted || g.submitted?.filter((s) => s.lateSubmission) || [];
+  const regularSubmitted = g.submitted?.filter((s) => !s.lateSubmission) || [];
   const toggleCell = (cellKey) => setOpenCell((current) => (current === cellKey ? null : cellKey));
 
   const onNotify = async () => {
@@ -467,12 +469,12 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false, rosterUnavaila
           <CohortMatrix g={g} openCell={openCell} onToggleCell={toggleCell} />
           <div>
             <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide font-semibold text-slate-500 mb-1">
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Submitted · {g.submitted.length}
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Submitted · {regularSubmitted.length}
             </div>
             <div className="border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1">
-              {g.submitted.length === 0 ? (
-                <div className="py-3 text-xs text-slate-400">Nobody has submitted this test yet.</div>
-              ) : g.submitted.map((s) => (
+              {regularSubmitted.length === 0 ? (
+                <div className="py-3 text-xs text-slate-400">No regular submissions to show.</div>
+              ) : regularSubmitted.map((s) => (
                 <RosterRow key={s.studentId} who={s} right={(
                   <div>
                     {s.score == null
@@ -492,6 +494,26 @@ function GroupCard({ g, open, onToggle, degraded, scoped = false, rosterUnavaila
               ))}
             </div>
           </div>
+          {lateSubmitted.length ? (
+            <div>
+              <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide font-semibold text-violet-700 dark:text-violet-300 mb-1">
+                <CheckCircle2 className="w-3.5 h-3.5" /> Submitted after reopen · {lateSubmitted.length}
+              </div>
+              <div className="border border-violet-200 dark:border-violet-900/60 rounded-lg px-3 py-1 bg-violet-50/40 dark:bg-violet-950/10">
+                {lateSubmitted.map((s) => (
+                  <RosterRow key={s.studentId} who={s} right={(
+                    <div className="text-right">
+                      {s.uploadOnly ? <span className="text-emerald-600 font-semibold">Answer sheet received · marks pending</span> : (
+                        <span className="font-bold text-slate-800 dark:text-slate-100">{s.score == null ? 'Submitted' : `${s.score}${s.total ? `/${s.total}` : ''}`}</span>
+                      )}
+                      {s.answerSheetUrl ? <div><AnswerSheetLink url={s.answerSheetUrl} studentId={s.studentId} /></div> : null}
+                      <div className="text-[11px] text-slate-400 font-normal">{fmtDate(s.answerUploadedAt || s.lastAt)}</div>
+                    </div>
+                  )} />
+                ))}
+              </div>
+            </div>
+          ) : null}
           <div>
             <div className="flex items-center gap-1.5 text-[11px] uppercase tracking-wide font-semibold text-slate-500 mb-1">
               <Users className="w-3.5 h-3.5 text-amber-500" /> Still missing · {pending}
