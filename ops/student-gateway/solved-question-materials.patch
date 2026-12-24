@@ -47,7 +47,7 @@ index c72089e..750a5b6 100644
                  </div>
                  <div class="sq-chapter-actions">
                    ${
-@@ -3725,6 +3732,21 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3725,6 +3732,27 @@ const LIVE_QUIZ_ENABLED = false;
            })
            .join("");
 
@@ -55,6 +55,12 @@ index c72089e..750a5b6 100644
 +          try {
 +            const blob = await api.getSolvedChapterMaterial(btn.dataset.sqCid, btn.dataset.sqMaterial);
 +            if (!privateFence() || !blob) return;
++            if (blob.type === "application/pdf") {
++              if (typeof window.openProtectedPdfAnnotator !== "function") throw new Error("The PDF viewer is unavailable. Refresh the app and try again.");
++              const data = await blob.arrayBuffer();
++              window.openProtectedPdfAnnotator({ data, title: btn.textContent.trim() || "Chapter material", studentId: (state.student && state.student.studentId) || "STUDENT", docKey: `${btn.dataset.sqCid}:${btn.dataset.sqMaterial}` });
++              return;
++            }
 +            const objectUrl = URL.createObjectURL(blob);
 +            const overlay = document.createElement("div");
 +            overlay.setAttribute("role", "dialog"); overlay.setAttribute("aria-label", "Chapter material");
