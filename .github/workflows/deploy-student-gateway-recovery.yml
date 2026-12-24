@@ -65,6 +65,14 @@ jobs:
             echo "::error::Chunked upload route patch conflicts; refusing to deploy without a verified upload endpoint."
             exit 1
           fi
+          PDF_VIEWER_PATCH="../mentor-repo/ops/student-gateway/solved-pdf-responsive-viewer.patch"
+          if git apply --check "$PDF_VIEWER_PATCH" 2>/dev/null; then
+            git apply "$PDF_VIEWER_PATCH"
+            echo "Applied responsive PDF.js viewer for phone webapp"
+          elif ! git apply --reverse --check "$PDF_VIEWER_PATCH" 2>/dev/null; then
+            echo "::error::Responsive PDF viewer patch conflicts; refusing to deploy an unusable mobile PDF preview."
+            exit 1
+          fi
           # The current student repo may have moved beyond the legacy timer patch;
           # gate this recovery deploy on the paper-test surfaces we actually patch.
           grep -q "function startPaperTest" app.js
@@ -92,6 +100,9 @@ jobs:
           grep -q 'loadSolvedChapterMaterial' mobile/src/services/privateProof.ts
           grep -Fq 'pathname === "/api/upload/init"' server.js
           grep -q 'Question Paper' mobile/src/screens/SolvedQuestionsScreen.tsx
+          grep -Fq 'window.openProtectedPdfAnnotator({ data, title:' app.js
+          grep -Fq 'pdf-annotator.js' index.html
+          grep -Fq 'scale = fitScale' pdf-annotator.js
           grep -Fq "canvasContext:c.getContext('2d')" mobile/src/services/pdfViewerBundle.ts
           ! grep -Fq 'view.setAttribute("sandbox", "")' app.js
           node --test test/answer-upload.test.mjs test/answer-upload-boundary.test.mjs test/student-test-upload-status.test.mjs test/solved-sheets-separate.test.mjs test/student-auth-boundary.test.mjs test/private-proof-client.test.mjs test/mentor-test-remark.test.mjs test/gateway-partial-timeout.test.mjs mobile/test/answer-upload-boundary.test.cjs mobile/test/student-test-upload-status.test.cjs mobile/test/solved-questions-apk.test.cjs mobile/test/test-document-opening.test.cjs mobile/test/student-auth-boundary.test.cjs
