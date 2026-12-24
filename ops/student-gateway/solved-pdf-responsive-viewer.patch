@@ -7,6 +7,19 @@ diff --git a/index.html b/index.html
      <script src="app.js?v=2.9.2"></script>
  <script>
 
+diff --git a/Dockerfile b/Dockerfile
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -19,7 +19,7 @@
+ COPY index.html manifest.json style.css midnight.css ./
+ COPY api.js app.js firebase-init.js firebase-messaging-sw.js learning-data.js \
+      learning-tools.js live-bank-loader.js mcq-cloud-sync.js mcq-progress-share.js \
+-     mentor-host.js service-worker.js web-tests.js smart-targets-web.js app-extras.js ./
++     mentor-host.js service-worker.js web-tests.js smart-targets-web.js pdf-annotator.js app-extras.js ./
+ COPY practice-vendor ./practice-vendor
+ COPY practice-client.js receipt-voice.js receipt-audio-vault.js workbook.html workbook-core.js workbook-objective.js workbook.js ./
+ COPY assets ./assets
+
 diff --git a/pdf-annotator.js b/pdf-annotator.js
 new file mode 100644
 index 0000000..cfe47cc
