@@ -75,11 +75,21 @@ jobs:
             echo "::error::Chunked upload route patch conflicts; refusing to publish without a verified upload endpoint."
             exit 1
           fi
+          AUTH_PATCH="$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/student-auth-recovery.patch"
+          if git apply --check "$AUTH_PATCH" 2>/dev/null; then
+            git apply "$AUTH_PATCH"
+            echo "Applied stale-session isolation for login and recovery requests"
+          elif ! git apply --reverse --check "$AUTH_PATCH" 2>/dev/null; then
+            echo "::error::Student auth recovery patch conflicts; refusing to publish a login flow bound to a stale session."
+            exit 1
+          fi
           grep -q 'data-sq-material' app.js
           grep -q 'Question Paper' app.js
           grep -q 'loadSolvedChapterMaterial' mobile/src/services/privateProof.ts
           grep -Fq 'pathname === "/api/upload/init"' server.js
           grep -q 'Answer Key' mobile/src/screens/SolvedQuestionsScreen.tsx
+          grep -Fq 'const saved = authFlow ? null : await getSavedSession();' mobile/src/api/client.ts
+          grep -Fq 'const actor = AUTH_FLOW_ACTIONS.has(action) ? null : savedActor();' api.js
           grep -Fq "canvasContext:c.getContext('2d')" mobile/src/services/pdfViewerBundle.ts
           ! grep -Fq 'view.setAttribute("sandbox", "")' app.js
           node --check app.js
