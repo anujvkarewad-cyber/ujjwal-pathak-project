@@ -73,6 +73,14 @@ jobs:
             echo "::error::Responsive PDF viewer patch conflicts; refusing to deploy an unusable mobile PDF preview."
             exit 1
           fi
+          AUTH_PATCH="../mentor-repo/ops/student-gateway/student-auth-recovery.patch"
+          if git apply --check "$AUTH_PATCH" 2>/dev/null; then
+            git apply "$AUTH_PATCH"
+            echo "Applied stale-session isolation for login and recovery requests"
+          elif ! git apply --reverse --check "$AUTH_PATCH" 2>/dev/null; then
+            echo "::error::Student auth recovery patch conflicts; refusing to deploy a login flow bound to a stale session."
+            exit 1
+          fi
           # The current student repo may have moved beyond the legacy timer patch;
           # gate this recovery deploy on the paper-test surfaces we actually patch.
           grep -q "function startPaperTest" app.js
@@ -93,6 +101,9 @@ jobs:
         run: |
           node --check api/proxy.js
           node --check api.js
+          grep -Fq 'const actor = AUTH_FLOW_ACTIONS.has(action) ? null : savedActor();' api.js
+          grep -Fq 'const saved = authFlow ? null : await getSavedSession();' mobile/src/api/client.ts
+          grep -Fq 'Mongo login service unavailable' api/proxy.js
           node --check app.js
           node --check server.js
           node --check lib/answer-upload.js

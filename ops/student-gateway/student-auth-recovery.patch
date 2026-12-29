@@ -1,0 +1,70 @@
+diff --git a/api.js b/api.js
+index 30cae9d..8e8c381 100644
+--- a/api.js
++++ b/api.js
+@@ -62,7 +62,9 @@ async function callAPI(action, payload = {}) {
+   // file happens to list: the server protects more actions than the list knows
+   // about, and a missing header surfaced to students as a bare "Request failed
+   // (401)" with a perfectly valid session.
+-  const actor = savedActor();
++  // Public authentication flows may switch accounts; never bind login or recovery
++  // requests to a stale private session left in local storage.
++  const actor = AUTH_FLOW_ACTIONS.has(action) ? null : savedActor();
+   if (protectedCall && (!actor?.studentId || !actor.password)) throw privateChanged();
+   if (actor && payload.studentId && String(payload.studentId).trim().toUpperCase() !== actor.studentId.trim().toUpperCase()) throw privateChanged();
+   const response = await fetch(APPS_SCRIPT_URL, {
+diff --git a/api/proxy.js b/api/proxy.js
+index 62db30b..e49f6dc 100644
+--- a/api/proxy.js
++++ b/api/proxy.js
+@@ -322,6 +322,11 @@ async function tryMongoLogin(req) {
+       headers: { "Content-Type": "application/json" },
+       body: JSON.stringify({ studentId: fields.studentId, password: fields.password })
+     });
++    if (!response.ok) {
++      // An unavailable Mongo auth service is authoritative for this attempt; do
++      // not fall through to the retired Apps Script and turn a 503 into HTML.
++      throw new Error(`Mongo login service unavailable (${response.status}).`);
++    }
+     const data = await response.json();
+     const result = data.result || data;
+     if (result && result.success === true) {
+diff --git a/mobile/src/api/client.ts b/mobile/src/api/client.ts
+index 039f95b..d933864 100644
+--- a/mobile/src/api/client.ts
++++ b/mobile/src/api/client.ts
+@@ -118,7 +118,9 @@ class ApiClient {
+     // Present the session on every call: the server protects more actions than
+     // this list knows about, and a missing header surfaced as a bare
+     // "Request failed (401)." even with a perfectly valid session.
+-    const saved = await getSavedSession();
++    // Login/recovery must be independent of a previous account left on this device.
++    const authFlow = AUTH_FLOW_ACTIONS.has(action);
++    const saved = authFlow ? null : await getSavedSession();
+     if (protectedCall && (!saved?.studentId || !saved.password)) throw new Error('Please sign in again.');
+     if (saved && payload.studentId && String(payload.studentId).trim().toUpperCase() !== saved.studentId.trim().toUpperCase()) throw new Error('Student scope denied.');
+     const actorHeaders: Record<string,string> = saved ? { 'X-Student-Id':saved.studentId, 'X-Session-Password':saved.password } : {};
+diff --git a/test/student-auth-boundary.test.mjs b/test/student-auth-boundary.test.mjs
+index d53eb12..4cf673a 100644
+--- a/test/student-auth-boundary.test.mjs
++++ b/test/student-auth-boundary.test.mjs
+@@ -15,3 +15,19 @@ test('private in-flight reads are not shared by student ID',async()=>{let calls=
+ test('feedback owner is derived at backend; gateway forwards actor even with ID-only feedback payload',async()=>{await withFetch(async(url,init)=>{assert.ok(url.endsWith('/api/student-dashboard/write'));assert.equal(init.headers['X-Student-Id'],'UMP0001');return Response.json({ok:true,result:{success:true}});},async()=>{const request=req('feedback.read');request.body.payload={id:'own-feedback'};const out=response();await handler(request,out);assert.equal(out.statusCode,200);assert.equal(out.body.result.success,true);});});
+ for (const action of ['messages.thread','messages.send','ai.ask','ai.dailyTarget','ai.evaluate','revision.plan']) test(`${action}: adjacent tool dispatch requires proof and forwards the actor`,async()=>{let calls=0;await withFetch(async(url,init)=>{calls++;assert.equal(init.headers['X-Student-Id'],'UMP0001');assert.equal(init.headers['X-Session-Password'],'synthetic-local');return Response.json({ok:true});},async()=>{const denied=response();await handler(req(action,{'x-student-id':'UMP0001'}),denied);assert.equal(denied.statusCode,401);assert.equal(calls,0);const accepted=response();await handler(req(action),accepted);assert.equal(accepted.statusCode,200);assert.equal(calls,1);});});
+ test('unknown generic action and unverified ID-only student lookup have no legacy fallback',async()=>{await withFetch(()=>assert.fail('No legacy fallback'),async()=>{for(const [action,status] of [['arbitrary.write',403],['validateStudent',503]]){const out=response();await handler(req(action),out);assert.equal(out.statusCode,status);}});});
++test('Mongo login outage is reported clearly and never falls through to legacy Sheets', async () => {
++  let calls = 0;
++  await withFetch(async () => {
++    calls++;
++    return Response.json({ detail: 'synthetic auth outage' }, { status: 503 });
++  }, async () => {
++    const request = req('validateLogin', {});
++    request.body.payload = { studentId: 'UMP0001', password: 'synthetic-local' };
++    const out = response();
++    await handler(request, out);
++    assert.equal(out.statusCode, 200);
++    assert.equal(out.body.result.code, 'server_unreachable');
++    assert.match(out.body.result.message, /Could not reach the server/);
++    assert.equal(calls, 1);
++  });
++});
