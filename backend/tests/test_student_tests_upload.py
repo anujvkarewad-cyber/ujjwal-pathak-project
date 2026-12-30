@@ -140,8 +140,8 @@ def test_upload_and_retrieve_answer_sheet(client, mentor_headers):
     assert "my-answers.pdf" in res2.headers["content-disposition"]
 
 
-def test_on_time_upload_keeps_marks_submission_open_after_window_closes(client, mentor_headers):
-    """Closing the test window must not revoke an already-received sheet."""
+def test_on_time_upload_closes_marks_at_window_end(client, mentor_headers):
+    """An on-time sheet remains readable, but cannot extend the marks deadline."""
     from datetime import datetime, timedelta, timezone
     from db import ANSWER_SHEET_FILES
 
@@ -177,13 +177,21 @@ def test_on_time_upload_keeps_marks_submission_open_after_window_closes(client, 
     }))
     assert upload_row["uploadWindowState"] == "open"
 
-    # The sheet was received before the deadline; only the marks step remains.
+    # While the effective window is open, the stored sheet unlocks marks.
+    open_paper = client.post("/api/student-tests/paper", json={
+        "studentId": student_id, "password": "test-pass-123", "testId": test_id,
+    })
+    assert open_paper.status_code == 200, open_paper.text
+    assert open_paper.json()["test"]["marksSubmissionAllowed"] is True
+
+    # Closing the window closes marks even though the sheet was received on time.
     asyncio.run(set_window(datetime.now(timezone.utc) - timedelta(minutes=1)))
     listed = client.post("/api/student-tests/list", json={
         "studentId": student_id, "password": "test-pass-123",
     })
     listed_test = next(item for item in listed.json()["tests"] if item["testId"] == test_id)
-    assert listed_test["marksSubmissionAllowed"] is True
+    assert listed_test["marksSubmissionAllowed"] is False
+    assert listed_test["status"] == "closed"
     assert listed_test["lateSubmissionAllowed"] is False
     assert listed_test["answerUploadAllowed"] is False
 
@@ -191,27 +199,44 @@ def test_on_time_upload_keeps_marks_submission_open_after_window_closes(client, 
         "studentId": student_id, "password": "test-pass-123", "testId": test_id,
     })
     assert paper.status_code == 200, paper.text
-    assert paper.json()["test"]["marksSubmissionAllowed"] is True
-    assert paper.json()["test"]["readOnly"] is False
+    assert paper.json()["test"]["marksSubmissionAllowed"] is False
+    assert paper.json()["test"]["readOnly"] is True
 
     marked = client.post("/api/student-tests/submit", json={
         "studentId": student_id, "password": "test-pass-123", "testId": test_id,
         "selfMarks": 84, "remarks": "checked after the window closed",
-        # A client URL must not replace the backend-recorded sheet.
+        # A client URL must not replace the backend-recorded sheet or reopen marks.
         "answerUrl": "https://example.invalid/not-the-recorded-sheet.pdf",
     })
-    assert marked.status_code == 200, marked.text
-    assert marked.json()["answerUrl"] == uploaded.json()["url"]
+    assert marked.status_code == 409, marked.text
 
-    # Retrying the upload remains idempotent and does not re-lock marks.
+    # Retrying the upload remains idempotent without reopening marks.
     retry = client.post("/api/student-tests/upload", json=payload)
     assert retry.status_code == 200, retry.text
     assert retry.json()["alreadyUploaded"] is True
-    assert retry.json()["marksSubmissionAllowed"] is True
+    assert retry.json()["marksSubmissionAllowed"] is False
+
+    # The explicit late-reopen path remains the only exception after closure.
+    from db import LATE_TEST_UPLOAD_UNLOCKS
+    asyncio.run(get_db()[LATE_TEST_UPLOAD_UNLOCKS].insert_one({
+        "studentId": student_id, "testId": test_id, "status": "open",
+    }))
+    reopened = client.post("/api/student-tests/list", json={
+        "studentId": student_id, "password": "test-pass-123",
+    })
+    reopened_test = next(item for item in reopened.json()["tests"] if item["testId"] == test_id)
+    assert reopened_test["marksSubmissionAllowed"] is True
+    assert reopened_test["lateSubmissionAllowed"] is True
+    marked_after_reopen = client.post("/api/student-tests/submit", json={
+        "studentId": student_id, "password": "test-pass-123", "testId": test_id,
+        "selfMarks": 84, "remarks": "entered after mentor reopen",
+    })
+    assert marked_after_reopen.status_code == 200, marked_after_reopen.text
+    assert marked_after_reopen.json()["answerUrl"] == uploaded.json()["url"]
 
 
-def test_legacy_on_time_upload_timestamp_keeps_marks_submission_open(client, mentor_headers):
-    """Rows written before uploadWindowState was added use createdAt, not client input."""
+def test_legacy_upload_does_not_extend_closed_window(client, mentor_headers):
+    """Legacy timestamps do not override the confirmed window-end rule."""
     from db import ANSWER_SHEET_FILES
 
     test_id = "PAPER-LEGACY-ON-TIME"
@@ -242,15 +267,38 @@ def test_legacy_on_time_upload_timestamp_keeps_marks_submission_open(client, men
         "studentId": student_id, "password": "test-pass-123",
     })
     listed_test = next(item for item in listed.json()["tests"] if item["testId"] == test_id)
-    assert listed_test["marksSubmissionAllowed"] is True
+    assert listed_test["marksSubmissionAllowed"] is False
     assert listed_test["lateSubmissionAllowed"] is False
 
     marked = client.post("/api/student-tests/submit", json={
         "studentId": student_id, "password": "test-pass-123", "testId": test_id,
         "selfMarks": 70, "remarks": "legacy on-time sheet",
+        "answerUrl": "https://example.invalid/client-url.pdf",
     })
-    assert marked.status_code == 200, marked.text
-    assert marked.json()["answerUrl"] == "/api/student-tests/answer-sheet/AS-legacy-on-time"
+    assert marked.status_code == 409, marked.text
+
+
+def test_open_paper_marks_require_stored_answer_sheet(client, mentor_headers):
+    """An open window never turns a caller URL into upload proof."""
+    test_id = "PAPER-OPEN-MISSING"
+    student_id = "UMP0016"
+    _seed_paper_test(test_id)
+    _seed_student(client, mentor_headers, student_id, "test-pass-123")
+
+    marked = client.post("/api/student-tests/submit", json={
+        "studentId": student_id, "password": "test-pass-123", "testId": test_id,
+        "selfMarks": 70, "remarks": "no stored sheet",
+        "answerUrl": "https://example.invalid/client-url.pdf",
+    })
+    assert marked.status_code == 409, marked.text
+    assert "answer sheet" in marked.json()["detail"].lower()
+
+    listed = client.post("/api/student-tests/list", json={
+        "studentId": student_id, "password": "test-pass-123",
+    })
+    listed_test = next(item for item in listed.json()["tests"] if item["testId"] == test_id)
+    assert listed_test["answerSheetUploaded"] is False
+    assert listed_test["marksSubmissionAllowed"] is False
 
 
 def test_closed_window_metadata_without_server_file_cannot_use_client_url(client, mentor_headers):
