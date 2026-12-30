@@ -1,5 +1,5 @@
 diff --git a/api.js b/api.js
-index 30cae9d..d860982 100644
+index 30cae9d..1c3a1ba 100644
 --- a/api.js
 +++ b/api.js
 @@ -292,6 +292,19 @@ window.UMP_API = {
@@ -11,7 +11,7 @@ index 30cae9d..d860982 100644
 +    const actor=savedActor(), epoch=privateGeneration;
 +    if (!actor?.studentId || !actor.password) throw privateChanged();
 +    const response=await fetch(`/api/mentor/api/student-dashboard/solved-chapter-files/${encodeURIComponent(chapterId)}/${role}`,{headers:{'X-Student-Id':actor.studentId,'X-Session-Password':actor.password},cache:'no-store',redirect:'error'});
-+    if(!response.ok){let msg=role==='answer'?'Submit solved questions for this chapter to unlock the answer key.':'Question paper is unavailable.';try{const e=await response.json();if(typeof e?.detail==='string')msg=e.detail;}catch{}throw new Error(msg);}
++    if(!response.ok){let msg=role==='answer'?'Answer key is unavailable.':'Question paper is unavailable.';try{const e=await response.json();if(typeof e?.detail==='string')msg=e.detail;}catch{}throw new Error(msg);}
 +    const mimeType=(response.headers.get('Content-Type')||'').split(';')[0].toLowerCase();
 +    if(!['application/pdf','image/jpeg','image/png','image/webp'].includes(mimeType))throw new Error('Unsupported chapter material format.');
 +    const blob=await response.blob();
@@ -23,31 +23,29 @@ index 30cae9d..d860982 100644
 
    deleteStudyLog(studentId, entry) {
 diff --git a/app.js b/app.js
-index c72089e..750a5b6 100644
+index c72089e..f7a80ab 100644
 --- a/app.js
 +++ b/app.js
-@@ -3697,6 +3697,11 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3697,6 +3697,9 @@ const LIVE_QUIZ_ENABLED = false;
              if (ch.targetQuestions > 0) metaParts.push(`Target: ${ch.targetQuestions} Qs`);
              if (ch.dueDate) metaParts.push(`Due: ${dayShort(ch.dueDate)}`);
              if (ch.submitted && ch.submittedDate) metaParts.push(`Submitted: ${dayShort(ch.submittedDate)}`);
 +            const materialChips = [];
 +            if (ch.hasQuestionPaper) materialChips.push(`<button type="button" class="btn-secondary sm" data-sq-material="question" data-sq-cid="${escapeHtml(ch.chapterId)}">📄 Question Paper</button>`);
-+            if (ch.hasAnswerKey) materialChips.push(ch.answerUnlocked
-+              ? `<button type="button" class="btn-primary sm" data-sq-material="answer" data-sq-cid="${escapeHtml(ch.chapterId)}">🔓 Answer Key</button>`
-+              : `<span class="muted">🔒 Answer Key · Submit to unlock</span>`);
++            if (ch.hasAnswerKey) materialChips.push(`<button type="button" class="btn-primary sm" data-sq-material="answer" data-sq-cid="${escapeHtml(ch.chapterId)}">🔑 Answer Key</button>`);
              return `
                <div class="sq-chapter-card ${ch.submitted ? "is-done" : "is-pending"}" data-testid="student-chapter-${escapeHtml(ch.chapterId)}">
                  <div>
-@@ -3708,6 +3713,8 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3708,6 +3711,8 @@ const LIVE_QUIZ_ENABLED = false;
                    </div>
                    <div class="sq-chapter-name">${escapeHtml(ch.chapterName)}</div>
                    <div class="sq-chapter-meta">${escapeHtml(metaParts.join(" · ") || "Assigned by Mentor")}</div>
 +                  ${materialChips.length ? `<div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;">${materialChips.join("")}</div>` : ""}
-+                  ${ch.answerUnlocked && ch.answerKeyText ? `<div class="sq-chapter-meta"><b>Answer Key:</b> ${escapeHtml(ch.answerKeyText)}</div>` : ""}
++                  ${ch.answerKeyText ? `<div class="sq-chapter-meta"><b>Answer Key:</b> ${escapeHtml(ch.answerKeyText)}</div>` : ""}
                  </div>
                  <div class="sq-chapter-actions">
                    ${
-@@ -3725,6 +3732,27 @@ const LIVE_QUIZ_ENABLED = false;
+@@ -3725,6 +3730,27 @@ const LIVE_QUIZ_ENABLED = false;
            })
            .join("");
 
@@ -76,7 +74,7 @@ index c72089e..750a5b6 100644
            btn.addEventListener("click", () => {
              openSolvedChapterModal(btn.dataset.sqSubmitCid, "");
 diff --git a/mobile/src/screens/SolvedQuestionsScreen.tsx b/mobile/src/screens/SolvedQuestionsScreen.tsx
-index b4cbf99..0c5a642 100644
+index b4cbf99..c7c3b2c 100644
 --- a/mobile/src/screens/SolvedQuestionsScreen.tsx
 +++ b/mobile/src/screens/SolvedQuestionsScreen.tsx
 @@ -24,7 +24,7 @@ import { PrivateProofViewer } from '../components/PrivateProofViewer';
@@ -94,7 +92,7 @@ index b4cbf99..0c5a642 100644
 
 +  const viewChapterMaterial = async (chapterId: string, role: 'question' | 'answer') => {
 +    try { setProofViewer(await loadSolvedChapterMaterial(chapterId, role)); }
-+    catch (err) { Alert.alert(role === 'answer' ? 'Answer Key Locked' : 'Document unavailable', err instanceof Error ? err.message : 'Chapter document could not be opened.'); }
++    catch (err) { Alert.alert(role === 'answer' ? 'Answer Key Unavailable' : 'Document unavailable', err instanceof Error ? err.message : 'Chapter document could not be opened.'); }
 +  };
 +
    const confirmDelete = (row: { date: string; subject: string; chapterId: string; title: string }) => {
@@ -107,10 +105,10 @@ index b4cbf99..0c5a642 100644
 +                {(ch.hasQuestionPaper || ch.hasAnswerKey) ? (
 +                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
 +                    {ch.hasQuestionPaper ? <Pressable accessibilityRole="button" onPress={() => void viewChapterMaterial(ch.chapterId, 'question')} style={{ padding: 8, borderRadius: 8, backgroundColor: '#EFF6FF' }}><Text style={{ color: colors.primary, fontWeight: '700' }}>📄 Question Paper</Text></Pressable> : null}
-+                    {ch.hasAnswerKey ? ch.answerUnlocked ? <Pressable accessibilityRole="button" onPress={() => void viewChapterMaterial(ch.chapterId, 'answer')} style={{ padding: 8, borderRadius: 8, backgroundColor: '#ECFDF5' }}><Text style={{ color: colors.success, fontWeight: '700' }}>🔓 Answer Key</Text></Pressable> : <Text style={{ padding: 8, color: colors.amber }}>🔒 Answer Key · Submit to unlock</Text> : null}
++                    {ch.hasAnswerKey ? <Pressable accessibilityRole="button" onPress={() => void viewChapterMaterial(ch.chapterId, 'answer')} style={{ padding: 8, borderRadius: 8, backgroundColor: '#ECFDF5' }}><Text style={{ color: colors.success, fontWeight: '700' }}>🔑 Answer Key</Text></Pressable> : null}
 +                  </View>
 +                ) : null}
-+                {ch.answerUnlocked && ch.answerKeyText ? <Text style={[styles.chapterMeta, { marginTop: 8 }]}><Text style={{ fontWeight: '700' }}>Answer Key: </Text>{ch.answerKeyText}</Text> : null}
++                {ch.answerKeyText ? <Text style={[styles.chapterMeta, { marginTop: 8 }]}><Text style={{ fontWeight: '700' }}>Answer Key: </Text>{ch.answerKeyText}</Text> : null}
 +
                  <View style={styles.chapterActions}>
                    {ch.proofUrl ? (
@@ -129,7 +127,7 @@ index 4a9fcfc..f00c5a5 100644
    }).then(function(){if(window.ReactNativeWebView){window.ReactNativeWebView.postMessage('rendered');}})
    .catch(function(e){document.getElementById('err').textContent='Render failed: '+e;if(window.ReactNativeWebView){window.ReactNativeWebView.postMessage('error:'+e);}});
 diff --git a/mobile/src/services/privateProof.ts b/mobile/src/services/privateProof.ts
-index 5c2ae77..5eeb6cf 100644
+index 5c2ae77..a041df4 100644
 --- a/mobile/src/services/privateProof.ts
 +++ b/mobile/src/services/privateProof.ts
 @@ -34,3 +34,30 @@ export async function loadPrivateProof(value: string): Promise<PrivateProof> {
@@ -153,7 +151,7 @@ index 5c2ae77..5eeb6cf 100644
 +    xhr.onload=()=>{
 +      const mimeType=String(xhr.getResponseHeader('Content-Type')||'').split(';')[0].trim().toLowerCase();
 +      const bytes=xhr.response as ArrayBuffer;
-+      if(xhr.status!==200){let message=role==='answer'?'Submit your solved questions for this chapter first to unlock the answer key.':'Question paper is unavailable.';try{const parsed=JSON.parse(new TextDecoder().decode(bytes));if(typeof parsed?.detail==='string')message=parsed.detail;}catch{}return reject(new Error(message));}
++      if(xhr.status!==200){let message=role==='answer'?'Answer key is unavailable.':'Question paper is unavailable.';try{const parsed=JSON.parse(new TextDecoder().decode(bytes));if(typeof parsed?.detail==='string')message=parsed.detail;}catch{}return reject(new Error(message));}
 +      if(!['application/pdf','image/jpeg','image/png','image/webp'].includes(mimeType)||!(bytes instanceof ArrayBuffer)||!bytes.byteLength||bytes.byteLength>64*1024*1024)return reject(new Error('Chapter document is empty, unsupported, or too large.'));
 +      resolve({mimeType,bytes});
 +    };xhr.send();
@@ -190,3 +188,23 @@ index 6b04a7d..de449f7 100644
  test('private PDF/image viewer reuses bundled PDF renderer and never opens an external document URL',()=>{const text=fs.readFileSync(path.join(__dirname,'../src/components/PrivateProofViewer.tsx'),'utf8');assert.match(text,/PDF_VIEWER_HTML/);assert.match(text,/getSessionGeneration/);assert.match(text,/about:blank/);assert.doesNotMatch(text,/Linking|downloadAsync|writeAsStringAsync|Sharing/);});
 +
 +test('bundled PDF renderer passes a 2D context to pdf.js rather than the canvas element',()=>{const bundle=fs.readFileSync(path.join(__dirname,'../src/services/pdfViewerBundle.ts'),'utf8');assert.match(bundle,/canvasContext:c\.getContext\('2d'\)/);});
+diff --git a/mobile/test/solved-questions-apk.test.cjs b/mobile/test/solved-questions-apk.test.cjs
+index 6ea9151..031cbdb 100644
+--- a/mobile/test/solved-questions-apk.test.cjs
++++ b/mobile/test/solved-questions-apk.test.cjs
+@@ -103,3 +103,15 @@ test('native ApiClient wires getSolvedQuestions, addSolvedQuestions, deleteSolve
+   assert.equal(cleared, 0);
+   assert.equal(session.studentId, 'UMP0101');
+ });
++
++test('chapter answer keys and solution notes are not submission-gated in web or native clients', () => {
++  const web = fs.readFileSync(path.join(mobileRoot, '..', 'app.js'), 'utf8');
++  const native = readSrc('screens/SolvedQuestionsScreen.tsx');
++  for (const source of [web, native]) {
++    assert.doesNotMatch(source, /Submit to unlock|Answer Key Locked/);
++    assert.doesNotMatch(source, /answerUnlocked\s*&&\s*answerKeyText/);
++    assert.match(source, /answerKeyText\s*\?/);
++  }
++  assert.match(web, /if \(ch\.hasAnswerKey\) materialChips\.push\(/);
++  assert.match(native, /ch\.hasAnswerKey \? <Pressable/);
++});

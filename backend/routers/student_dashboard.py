@@ -3285,12 +3285,12 @@ async def get_solved_chapter_file(
     request: Request,
     response: Response,
 ):
-    """Serve Question Paper or submission-gated Answer Key PDF/image.
+    """Serve Question Paper or Answer Key PDF/image.
 
     - Mentor JWT (`Authorization: Bearer <token>`) can always preview both.
     - Student (`X-Student-Id` + `X-Session-Password`) must belong to the target
-      batch/group, and for `role == 'answer'` MUST have already submitted their
-      solved work for this chapter (including proof sheet when required).
+      batch/group. Assigned students can open answer keys without submitting
+      solved work; submission and proof tracking remain separate.
     """
     cid = str(chapter_id or "").strip()
     db = get_db()
@@ -3326,29 +3326,8 @@ async def get_solved_chapter_file(
         ):
             raise HTTPException(status_code=403, detail="This chapter is not assigned to your batch/group.")
 
-        if role == "answer":
-            docs = (
-                await db[STUDENT_SOLVED_SHEETS]
-                .find({"studentId": sid}, {"_id": 0})
-                .sort("date", -1)
-                .limit(180)
-                .to_list(length=180)
-            )
-            subs: list[dict] = []
-            for d in docs:
-                subs.extend(_extract_doc_chapter_submissions(d))
-            matched = _match_chapter_submission(chapter, subs)
-            req_proof = bool(chapter.get("requireProofForAnswer", True))
-            if matched is None:
-                raise HTTPException(
-                    status_code=403,
-                    detail="Submit your solved questions for this chapter first to unlock the answer key.",
-                )
-            if req_proof and not matched.get("proofUrl"):
-                raise HTTPException(
-                    status_code=403,
-                    detail="Upload your solved answer sheet (PDF or photo) for this chapter to unlock the answer key.",
-                )
+        # Answer-key visibility does not depend on solved-work submission or
+        # proof. The authenticated batch/group check above still applies.
 
     file_id = chapter.get("questionPaperFileId" if role == "question" else "answerKeyFileId") or ""
     if file_id:
@@ -3709,7 +3688,9 @@ async def _student_solved_sheets_summary(db, student_id: str) -> dict:
         has_ak = bool(answer_file_id or str(chap.get("answerKeyText") or "").strip())
         req_proof = bool(chap.get("requireProofForAnswer", True)) if has_ak else False
         is_submitted = matched is not None and (not req_proof or bool(matched.get("proofUrl")))
-        answer_unlocked = bool(has_ak and is_submitted)
+        # Keep the legacy field name for client compatibility. It now means
+        # visible to an assigned student, independent of submission/proof.
+        answer_unlocked = bool(has_ak)
         assigned_chapters.append({
             "chapterId": cid_val,
             "subject": chap.get("subject") or "",
@@ -6331,7 +6312,7 @@ async def apply_dashboard_write(action: str, payload: dict, result: Any = None) 
                             return {
                                 "ok": False,
                                 "success": False,
-                                "message": "Please upload your solved answer sheet (PDF or photo) to submit this chapter and unlock the answer key.",
+                                "message": "Please upload your solved answer sheet (PDF or photo) to submit this chapter for tracking. The answer key is already visible.",
                             }
                 incoming_list.append({
                     "chapterId": entry_cid,
