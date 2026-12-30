@@ -140,6 +140,173 @@ def test_upload_and_retrieve_answer_sheet(client, mentor_headers):
     assert "my-answers.pdf" in res2.headers["content-disposition"]
 
 
+def test_on_time_upload_keeps_marks_submission_open_after_window_closes(client, mentor_headers):
+    """Closing the test window must not revoke an already-received sheet."""
+    from datetime import datetime, timedelta, timezone
+    from db import ANSWER_SHEET_FILES
+
+    test_id = "PAPER-ON-TIME"
+    student_id = "UMP0012"
+    _seed_paper_test(test_id)
+    _seed_student(client, mentor_headers, student_id, "test-pass-123")
+    now = datetime.now(timezone.utc)
+
+    async def set_window(end):
+        await get_db()[MENTOR_TESTS].update_one(
+            {"testId": test_id},
+            {"$set": {
+                "window_start": (now - timedelta(hours=2)).isoformat(),
+                "window_end": end.isoformat(),
+                "paper_url": "https://example.test/paper.pdf",
+            }},
+        )
+
+    asyncio.run(set_window(now + timedelta(hours=1)))
+    payload = {
+        "studentId": student_id,
+        "password": "test-pass-123",
+        "testId": test_id,
+        "base64": base64.b64encode(b"on-time answers").decode(),
+        "mimeType": "application/pdf",
+        "filename": "on-time.pdf",
+    }
+    uploaded = client.post("/api/student-tests/upload", json=payload)
+    assert uploaded.status_code == 200, uploaded.text
+    upload_row = asyncio.run(get_db()[ANSWER_SHEET_FILES].find_one({
+        "studentId": student_id, "testId": test_id,
+    }))
+    assert upload_row["uploadWindowState"] == "open"
+
+    # The sheet was received before the deadline; only the marks step remains.
+    asyncio.run(set_window(datetime.now(timezone.utc) - timedelta(minutes=1)))
+    listed = client.post("/api/student-tests/list", json={
+        "studentId": student_id, "password": "test-pass-123",
+    })
+    listed_test = next(item for item in listed.json()["tests"] if item["testId"] == test_id)
+    assert listed_test["marksSubmissionAllowed"] is True
+    assert listed_test["lateSubmissionAllowed"] is False
+    assert listed_test["answerUploadAllowed"] is False
+
+    paper = client.post("/api/student-tests/paper", json={
+        "studentId": student_id, "password": "test-pass-123", "testId": test_id,
+    })
+    assert paper.status_code == 200, paper.text
+    assert paper.json()["test"]["marksSubmissionAllowed"] is True
+    assert paper.json()["test"]["readOnly"] is False
+
+    marked = client.post("/api/student-tests/submit", json={
+        "studentId": student_id, "password": "test-pass-123", "testId": test_id,
+        "selfMarks": 84, "remarks": "checked after the window closed",
+    })
+    assert marked.status_code == 200, marked.text
+    assert marked.json()["answerUrl"] == uploaded.json()["url"]
+
+    # Retrying the upload remains idempotent and does not re-lock marks.
+    retry = client.post("/api/student-tests/upload", json=payload)
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["alreadyUploaded"] is True
+    assert retry.json()["marksSubmissionAllowed"] is True
+
+
+def test_legacy_on_time_upload_timestamp_keeps_marks_submission_open(client, mentor_headers):
+    """Rows written before uploadWindowState was added use createdAt, not client input."""
+    from db import ANSWER_SHEET_FILES
+
+    test_id = "PAPER-LEGACY-ON-TIME"
+    student_id = "UMP0013"
+    _seed_paper_test(test_id)
+    _seed_student(client, mentor_headers, student_id, "test-pass-123")
+
+    async def seed_legacy_upload():
+        db = get_db()
+        await db[MENTOR_TESTS].update_one(
+            {"testId": test_id},
+            {"$set": {
+                "window_start": "2026-01-01T00:00:00+00:00",
+                "window_end": "2026-01-02T00:00:00+00:00",
+                "paper_url": "https://example.test/paper.pdf",
+            }},
+        )
+        await db[ANSWER_SHEET_FILES].insert_one({
+            "fileId": "AS-legacy-on-time",
+            "studentId": student_id,
+            "testId": test_id,
+            "filename": "legacy-on-time.pdf",
+            "createdAt": "2026-01-01T12:00:00+00:00",
+        })
+
+    asyncio.run(seed_legacy_upload())
+    listed = client.post("/api/student-tests/list", json={
+        "studentId": student_id, "password": "test-pass-123",
+    })
+    listed_test = next(item for item in listed.json()["tests"] if item["testId"] == test_id)
+    assert listed_test["marksSubmissionAllowed"] is True
+    assert listed_test["lateSubmissionAllowed"] is False
+
+    marked = client.post("/api/student-tests/submit", json={
+        "studentId": student_id, "password": "test-pass-123", "testId": test_id,
+        "selfMarks": 70, "remarks": "legacy on-time sheet",
+    })
+    assert marked.status_code == 200, marked.text
+    assert marked.json()["answerUrl"] == "/api/student-tests/answer-sheet/AS-legacy-on-time"
+
+
+def test_late_upload_without_reopen_does_not_unlock_marks(client, mentor_headers):
+    """A closed-window sheet remains controlled by the mentor's one-time reopen."""
+    from datetime import datetime, timedelta, timezone
+    from db import LATE_TEST_UPLOAD_UNLOCKS
+
+    test_id = "PAPER-LATE-NO-REOPEN"
+    student_id = "UMP0014"
+    _seed_paper_test(test_id)
+    _seed_student(client, mentor_headers, student_id, "test-pass-123")
+
+    async def close_window_and_reopen_once():
+        db = get_db()
+        await db[MENTOR_TESTS].update_one(
+            {"testId": test_id},
+            {"$set": {
+                "window_start": (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat(),
+                "window_end": (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),
+                "paper_url": "https://example.test/paper.pdf",
+            }},
+        )
+        await db[LATE_TEST_UPLOAD_UNLOCKS].insert_one({
+            "studentId": student_id, "testId": test_id, "status": "open",
+        })
+
+    asyncio.run(close_window_and_reopen_once())
+    payload = {
+        "studentId": student_id,
+        "password": "test-pass-123",
+        "testId": test_id,
+        "base64": base64.b64encode(b"late answers").decode(),
+        "mimeType": "application/pdf",
+        "filename": "late.pdf",
+    }
+    uploaded = client.post("/api/student-tests/upload", json=payload)
+    assert uploaded.status_code == 200, uploaded.text
+
+    # The upload was late and its one-time reopen was consumed. Removing that
+    # permission must not turn the stored sheet into an on-time submission.
+    asyncio.run(get_db()[LATE_TEST_UPLOAD_UNLOCKS].delete_one({
+        "studentId": student_id, "testId": test_id,
+    }))
+    listed = client.post("/api/student-tests/list", json={
+        "studentId": student_id, "password": "test-pass-123",
+    })
+    listed_test = next(item for item in listed.json()["tests"] if item["testId"] == test_id)
+    assert listed_test["marksSubmissionAllowed"] is False
+    assert listed_test["lateSubmissionAllowed"] is False
+
+    marked = client.post("/api/student-tests/submit", json={
+        "studentId": student_id, "password": "test-pass-123", "testId": test_id,
+        "selfMarks": 60, "remarks": "must remain rejected",
+        "answerUrl": "https://example.invalid/client-supplied-late-sheet.pdf",
+    })
+    assert marked.status_code == 409, marked.text
+
+
 def test_open_paper_test_lists_upload_action_independent_of_session_end(client, mentor_headers):
     _seed_paper_test("PAPER-OPEN-UPLOAD")
     _seed_student(client, mentor_headers, "UMP0011", "test-pass-123")

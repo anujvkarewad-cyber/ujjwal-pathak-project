@@ -98,6 +98,17 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Apply protected answer-sheet upload flow to APK
+        working-directory: student-repo
+        run: |
+          # The native app must use the same authenticated, test-scoped upload
+          # endpoint as the web client. Otherwise Apps Script returns a Drive
+          # URL without creating the backend upload/unlock record used for marks.
+          node "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/enforce-test-upload-window.mjs" .
+          node --check app.js
+          node --check lib/answer-upload.js
+          node --test "$GITHUB_WORKSPACE/mentor-repo/ops/student-gateway/enforce-test-upload-window.test.mjs"
+
       - name: Verify tests, TypeScript & OTA fingerprint, then publish EAS Update
         working-directory: student-repo/mobile
         env:

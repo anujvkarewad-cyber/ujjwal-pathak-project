@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 
 const read = (path) => readFile(path, "utf8");
 
@@ -50,4 +51,17 @@ test("APK sends test ID to protected backend and follows backend upload permissi
   assert.match(screen, /const uploadOpen = answerUploaded \? meta\?\.answerUploadAllowed === true : meta\?\.answerUploadAllowed !== false/);
   assert.match(screen, /\{uploadOpen \? \(/);
   assert.match(screen, /Uploads are closed for this test/);
+});
+
+test("APK OTA applies and verifies the protected upload patch before publishing", async () => {
+  const workflowPath = fileURLToPath(
+    new URL("../../.github/workflows/publish-apk-ota.yml", import.meta.url),
+  );
+  const workflow = await read(workflowPath);
+  const patchStep = workflow.indexOf("enforce-test-upload-window.mjs");
+  const publishStep = workflow.indexOf("eas-cli@");
+  assert.ok(patchStep >= 0, "OTA must apply the protected upload patch");
+  assert.ok(publishStep > patchStep, "the patch must run before the EAS publish");
+  assert.match(workflow, /node --test .*enforce-test-upload-window\.test\.mjs/);
+  assert.match(workflow, /node --check lib\/answer-upload\.js/);
 });
