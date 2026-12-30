@@ -6,7 +6,6 @@ import {
   ExternalLink,
   FileText,
   Files,
-  LockKeyhole,
   Flame,
   ListChecks,
   RefreshCw,
@@ -170,7 +169,7 @@ export default function StudentSolvedSummary({
                                   <FileText className="h-3.5 w-3.5" /> Question Paper <ExternalLink className="h-3 w-3" />
                                 </button>
                               )}
-                              {chapter.hasAnswerKey && chapter.answerUnlocked && chapter.answerKeyUrl && (
+                              {chapter.hasAnswerKey && chapter.answerKeyUrl && (
                                 <button
                                   type="button"
                                   onClick={() => openSolvedChapterMaterial(chapter.chapterId, 'answer')}
@@ -180,12 +179,7 @@ export default function StudentSolvedSummary({
                                   <FileText className="h-3.5 w-3.5" /> Answer Key <ExternalLink className="h-3 w-3" />
                                 </button>
                               )}
-                              {chapter.hasAnswerKey && !chapter.answerUnlocked && (
-                                <span className="inline-flex items-center gap-1.5 rounded-md bg-slate-100 px-2.5 py-1.5 text-xs text-slate-500 dark:bg-slate-800 dark:text-slate-400" data-testid={`solved-answer-key-locked-${chapter.chapterId}`}>
-                                  <LockKeyhole className="h-3.5 w-3.5" /> Answer key unlocks after submission
-                                </span>
-                              )}
-                              {chapter.answerKeyText && chapter.answerUnlocked && (
+                              {chapter.answerKeyText && (
                                 <div className="w-full rounded-md bg-emerald-50 p-2 text-xs text-emerald-800 dark:bg-emerald-500/10 dark:text-emerald-200" data-testid={`solved-answer-text-${chapter.chapterId}`}>
                                   <b>Answer key:</b> {chapter.answerKeyText}
                                 </div>

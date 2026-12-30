@@ -115,7 +115,7 @@ test('tests section separates given and pending tests and opens a protected answ
   expect(openTestAnswerSheet).toHaveBeenCalledWith('/api/student-tests/answer-sheet/AS-123');
 });
 
-test('solved section shows chapter states, totals, proof history and load more', async () => {
+test('solved section shows chapter states, immediately visible answer keys, proof history and load more', async () => {
   const fetchNextPage = jest.fn();
   useStudentSolvedHistory.mockReturnValue(infiniteResult([
     {
@@ -160,6 +160,11 @@ test('solved section shows chapter states, totals, proof history and load more',
         questionsSolved: 0,
         dueDate: '2026-12-01',
         submitted: false,
+        hasAnswerKey: true,
+        // Even a stale/legacy false flag must not hide an assigned student's key.
+        answerUnlocked: false,
+        answerKeyUrl: '/api/mentor/api/student-dashboard/solved-chapter-files/SQCH-PENDING/answer',
+        answerKeyText: 'Suggested solution notes are visible before submission.',
       },
     ],
   };
@@ -171,6 +176,11 @@ test('solved section shows chapter states, totals, proof history and load more',
   expect(host.querySelector('[data-testid="solved-question-paper-SQCH-DONE"]')).not.toBeNull();
   expect(host.querySelector('[data-testid="solved-answer-key-SQCH-DONE"]')).not.toBeNull();
   expect(host.querySelector('[data-testid="solved-chapter-SQCH-PENDING"]').textContent).toContain('Overdue');
+  expect(host.querySelector('[data-testid="solved-answer-key-SQCH-PENDING"]')).not.toBeNull();
+  expect(host.querySelector('[data-testid="solved-answer-text-SQCH-PENDING"]').textContent).toContain(
+    'Suggested solution notes are visible before submission.',
+  );
+  expect(host.querySelector('[data-testid="solved-answer-key-locked-SQCH-PENDING"]')).toBeNull();
   expect(host.querySelector('[data-testid="solved-entry-2026-12-09"]').textContent).toContain('PGBP Sheet');
   expect(host.querySelector('[data-testid="solved-entry-2026-12-09"] a').getAttribute('href')).toBe('https://drive.google.com/file/d/solvedFile123/view');
 

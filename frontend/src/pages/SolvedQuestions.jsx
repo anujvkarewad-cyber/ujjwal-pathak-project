@@ -9,7 +9,6 @@ import {
   ExternalLink,
   FileText,
   Filter,
-  Lock,
   Paperclip,
   Pencil,
   PlaneTakeoff,
@@ -707,10 +706,10 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="font-heading font-bold text-sm text-slate-900 dark:text-white">
-              Mentor-Created Chapters — Multi-Batch Publish &amp; Submission-Locked Answer Key
+              Mentor-Created Chapters — Multi-Batch Publish &amp; Answers Visible to Assigned Students
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Create a chapter once across multiple Batches &amp; Groups, attach Question Paper + Answer Key, and unlock solutions only for students who submit.
+              Create a chapter once across multiple Batches &amp; Groups, attach Question Paper + Answer Key, and let assigned students open solutions without submitting solved work.
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -941,7 +940,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
               </div>
             </div>
 
-            {/* Question Paper & Submission-Gated Answer Key Attachments */}
+            {/* Question Paper & Answer Key Attachments */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
               <div className="rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-3 space-y-2">
                 <div className="flex items-center justify-between gap-2">
@@ -1011,15 +1010,15 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
               <div className="rounded-lg border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/40 dark:bg-emerald-950/20 p-3 space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-900 dark:text-emerald-200">
-                    <Lock className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
-                    <span>Answer Key / Solutions (Locked Until Student Submits)</span>
+                    <FileText className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
+                    <span>Answer Key / Solutions (Visible to Assigned Students)</span>
                   </div>
                   <span className="text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
-                    Server-enforced lock
+                    Available immediately
                   </span>
                 </div>
                 <p className="text-[11px] text-slate-600 dark:text-slate-300">
-                  Only students who submit their solved questions for this chapter will unlock and view/download this Answer Key.
+                  Students in the selected batches &amp; groups can view/download this Answer Key and solution notes anytime; submission is tracked separately.
                 </p>
                 <div className="flex flex-wrap items-center gap-2">
                   <input
@@ -1052,7 +1051,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                   )}
                   {!akFile && existingAkName && !clearAk && (
                     <div className="inline-flex items-center gap-2 rounded-md bg-emerald-100/80 dark:bg-emerald-950/60 px-2.5 py-1 text-[11px] font-semibold text-emerald-900 dark:text-emerald-200">
-                      <Lock className="w-3 h-3" />
+                      <FileText className="w-3 h-3" />
                       <span className="truncate max-w-[180px]">{existingAkName}</span>
                       {editingChapterId && (
                         <button
@@ -1076,7 +1075,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                 <input
                   type="text"
                   data-testid="sq-chapter-ak-text-input"
-                  placeholder="Optional solution notes / Drive link / key remarks (also hidden until submit)"
+                  placeholder="Optional solution notes / Drive link / key remarks (visible to assigned students)"
                   value={answerKeyText}
                   onChange={(e) => setAnswerKeyText(e.target.value)}
                   className="w-full h-8 rounded-lg border border-emerald-200 dark:border-emerald-800 bg-white dark:bg-slate-900 px-2.5 text-xs text-slate-900 dark:text-white"
@@ -1089,7 +1088,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                     onChange={(e) => setRequireProofForAnswer(e.target.checked)}
                     className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-600"
                   />
-                  <span>Require student to upload solved sheet photo/PDF proof to unlock Answer Key</span>
+                  <span>Require solved sheet photo/PDF proof for chapter submission tracking (answers stay visible)</span>
                 </label>
               </div>
             </div>
@@ -1185,7 +1184,7 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                       )}
                       {ch.hasAnswerKey && (
                         <span className="inline-flex items-center gap-0.5 rounded bg-emerald-100 dark:bg-emerald-900/50 px-1.5 py-0.5 text-[10px] font-bold text-emerald-800 dark:text-emerald-200">
-                          <Lock className="w-2.5 h-2.5" /> Key
+                          <FileText className="w-2.5 h-2.5" /> Key
                         </span>
                       )}
                     </div>
@@ -1270,12 +1269,12 @@ export default function SolvedQuestions({ scopedBatch, scopedGroup } = {}) {
                         onClick={() => handleOpenMaterial(selectedChapter.chapterId, 'answer')}
                         className="inline-flex items-center gap-1 rounded-md bg-emerald-600 px-2 py-0.5 text-[11px] font-bold text-white hover:bg-emerald-700"
                       >
-                        <Lock className="w-3 h-3" /> Preview Answer Key (Students unlock on submit)
+                        <FileText className="w-3 h-3" /> Preview Answer Key (Visible to assigned students)
                       </button>
                     )}
                     {!selectedChapter.answerKeyFileId && selectedChapter.answerKeyText && (
                       <span className="inline-flex items-center gap-1 rounded-md bg-emerald-100 text-emerald-900 px-2 py-0.5 text-[11px] font-bold">
-                        <Lock className="w-3 h-3" /> Answer Key Notes Attached (Locked until submit)
+                        <FileText className="w-3 h-3" /> Answer Key Notes Attached (Visible to assigned students)
                       </span>
                     )}
                   </span>

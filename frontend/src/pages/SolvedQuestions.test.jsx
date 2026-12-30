@@ -296,7 +296,7 @@ test('scoped BatchWorkspace Create Chapter locks target batch & group, marks exc
   }
 });
 
-test('multi-select checkboxes publish one chapter across multiple batches & groups with Question Paper and locked Answer Key', async () => {
+test('multi-select checkboxes publish one chapter across multiple batches & groups with immediately visible Answer Key', async () => {
   mockCreateChapterAsync.mockClear();
   useSolvedQuestionsReport.mockReturnValue({
     isLoading: false,
@@ -356,6 +356,8 @@ test('multi-select checkboxes publish one chapter across multiple batches & grou
     expect(pill).not.toBeNull();
     expect(pill.textContent).toContain('QP');
     expect(pill.textContent).toContain('Key');
+    expect(host.textContent).toContain('Answers Visible to Assigned Students');
+    expect(host.textContent).not.toContain('Submission-Locked Answer Key');
 
     // Open Create Chapter form and also tick After Result Batch + Group 2
     await act(async () => {
@@ -369,6 +371,9 @@ test('multi-select checkboxes publish one chapter across multiple batches & grou
 
     expect(host.querySelector('[data-testid="sq-chapter-locked-cohort"]').textContent).toContain(
       '2 Batches (Before Result Batch 1, After Result Batch) · Group 1 + Group 2',
+    );
+    expect(host.querySelector('[data-testid="sq-chapter-require-proof-checkbox"]').parentElement.textContent).toContain(
+      'answers stay visible',
     );
 
     const nameInput = host.querySelector('[data-testid="sq-chapter-name-input"]');

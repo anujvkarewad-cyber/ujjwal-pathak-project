@@ -722,7 +722,7 @@ def test_after_result_group1_report_counts_all_23_assigned_solved_chapters(
     assert report["summary"]["notSubmittedCount"] == 1
 
 
-def test_multi_cohort_publish_and_submission_gated_answer_key(client, mentor_headers, monkeypatch):
+def test_multi_cohort_publish_and_answer_key_visible_before_submission(client, mentor_headers, monkeypatch):
     import base64
 
     async def _seed_students():
@@ -774,7 +774,7 @@ def test_multi_cohort_publish_and_submission_gated_answer_key(client, mentor_hea
     qp_bytes = b"%PDF-1.4\n% Question Paper for GST ITC\n%%EOF"
     ak_bytes = b"%PDF-1.4\n% Confidential Answer Key for GST ITC\n%%EOF"
 
-    # 1. Mentor creates ONE chapter targeting 2 batches x 2 groups with Question Paper + locked Answer Key
+    # 1. Mentor creates ONE chapter targeting 2 batches x 2 groups with Question Paper + Answer Key
     create_res = client.post(
         "/api/student-dashboard/solved-question-chapters",
         headers=mentor_headers,
@@ -841,7 +841,7 @@ def test_multi_cohort_publish_and_submission_gated_answer_key(client, mentor_hea
     s3_headers = {"X-Student-Id": "UMP3003", "X-Session-Password": "Pass@3003"}
     s4_headers = {"X-Student-Id": "UMP3004", "X-Session-Password": "Pass@3004"}
 
-    # Out-of-scope students do not see the chapter and get 403 on files
+    # Out-of-scope students do not see the chapter and get 403 on both files.
     for hdrs, sid in ((s3_headers, "UMP3003"), (s4_headers, "UMP3004")):
         r = client.post(
             "/api/student-dashboard/get",
@@ -851,11 +851,11 @@ def test_multi_cohort_publish_and_submission_gated_answer_key(client, mentor_hea
         assert r.status_code == 200
         assert r.json()["result"]["assignedChapters"] == []
         assert client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/question", headers=hdrs).status_code == 403
+        assert client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/answer", headers=hdrs).status_code == 403
 
     # 2. Targeted student UMP3001 BEFORE submission:
-    #    - Can view/download Question Paper
-    #    - Answer Key metadata is locked (`answerUnlocked=False`, `answerKeyUrl=""`, `answerKeyText=""`)
-    #    - Direct GET /solved-chapter-files/{cid}/answer returns 403!
+    #    - Can view/download Question Paper and Answer Key
+    #    - Answer metadata is visible without a solved-work submission
     pre_get = client.post(
         "/api/student-dashboard/get",
         headers=s1_headers,
@@ -864,22 +864,24 @@ def test_multi_cohort_publish_and_submission_gated_answer_key(client, mentor_hea
     assert pre_get.status_code == 200
     pre_ch = pre_get.json()["result"]["assignedChapters"][0]
     assert pre_ch["chapterId"] == cid
+    assert pre_ch["submitted"] is False
     assert pre_ch["hasQuestionPaper"] is True
     assert pre_ch["questionPaperUrl"].endswith(f"/solved-chapter-files/{cid}/question")
     assert pre_ch["hasAnswerKey"] is True
-    assert pre_ch["answerUnlocked"] is False
-    assert pre_ch["answerKeyUrl"] == ""
-    assert pre_ch["answerKeyText"] == ""
+    assert pre_ch["answerUnlocked"] is True
+    assert pre_ch["answerKeyUrl"].endswith(f"/solved-chapter-files/{cid}/answer")
+    assert pre_ch["answerKeyText"] == "Check Rule 42/43 reversal working note on page 3."
 
     s1_qp = client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/question", headers=s1_headers)
     assert s1_qp.status_code == 200
     assert s1_qp.content == qp_bytes
 
-    s1_ak_locked = client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/answer", headers=s1_headers)
-    assert s1_ak_locked.status_code == 403
-    assert "unlock" in s1_ak_locked.json()["detail"].lower()
+    s1_ak_visible = client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/answer", headers=s1_headers)
+    assert s1_ak_visible.status_code == 200
+    assert s1_ak_visible.content == ak_bytes
 
-    # 3. Attempting to submit WITHOUT proofUrl when requireProofForAnswer=True is rejected and keeps Answer Key locked
+    # 3. Attempting to submit WITHOUT proofUrl when requireProofForAnswer=True is rejected for tracking;
+    #    the already-visible Answer Key remains accessible.
     no_proof = client.post(
         "/api/student-dashboard/write",
         headers=s1_headers,
@@ -899,9 +901,9 @@ def test_multi_cohort_publish_and_submission_gated_answer_key(client, mentor_hea
     assert no_proof_body["ok"] is False
     assert no_proof_body["result"]["success"] is False
     assert "upload" in no_proof_body["result"]["message"].lower()
-    assert client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/answer", headers=s1_headers).status_code == 403
+    assert client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/answer", headers=s1_headers).status_code == 200
 
-    # 4. Student UMP3001 submits solved questions WITH proofUrl -> Answer Key unlocks immediately!
+    # 4. Student UMP3001 submits solved questions WITH proofUrl -> submission tracking updates; the key stays visible!
     sub_ok = client.post(
         "/api/student-dashboard/write",
         headers=s1_headers,
@@ -949,9 +951,19 @@ def test_multi_cohort_publish_and_submission_gated_answer_key(client, mentor_hea
     assert s1_ak_unlocked.status_code == 200
     assert s1_ak_unlocked.content == ak_bytes
 
-    # Meanwhile UMP3002 (in After Result Batch · Both Groups) has NOT submitted yet -> still locked!
-    s2_ak_locked = client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/answer", headers=s2_headers)
-    assert s2_ak_locked.status_code == 403
+    # Another assigned student can open the same key before submitting too.
+    s2_pre_get = client.post(
+        "/api/student-dashboard/get",
+        headers=s2_headers,
+        json={"action": "getSolvedQuestions", "payload": {"studentId": "UMP3002"}},
+    )
+    s2_pre_ch = s2_pre_get.json()["result"]["assignedChapters"][0]
+    assert s2_pre_ch["submitted"] is False
+    assert s2_pre_ch["answerUnlocked"] is True
+    assert s2_pre_ch["answerKeyText"] == "Check Rule 42/43 reversal working note on page 3."
+    s2_ak_visible = client.get(f"/api/student-dashboard/solved-chapter-files/{cid}/answer", headers=s2_headers)
+    assert s2_ak_visible.status_code == 200
+    assert s2_ak_visible.content == ak_bytes
 
     # 5. Mentor PATCH expands chapter to include Super 30 as well
     patch_res = client.patch(
