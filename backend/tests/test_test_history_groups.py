@@ -471,6 +471,29 @@ def test_legacy_answer_url_remains_available_when_file_metadata_is_missing(db):
     assert submitted["answerSheetUrl"] == entry["answerUrl"]
 
 
+def test_incomplete_upload_metadata_is_not_submission_or_client_url(db):
+    test = _test("MT-INCOMPLETE-PDF", "Incomplete paper", "2026-12-10", "Before Result Batch 2", "Group 2")
+    entry = _entry("UMP0201", "G2 Aniya", "MT-INCOMPLETE-PDF", "Incomplete paper", "2026-12-10", 70)
+    entry["answerUrl"] = "https://example.invalid/client-supplied.pdf"
+    _seeded(db, [test], [entry])
+
+    async def save_incomplete_rows():
+        await get_db()["answer_sheet_files"].insert_many([
+            {"studentId": "UMP0201", "testId": "MT-INCOMPLETE-PDF", "filename": "broken.pdf",
+             "createdAt": "2026-12-10T12:00:00Z"},
+            {"studentId": "UMP0202", "testId": "MT-INCOMPLETE-PDF", "filename": "broken-too.pdf",
+             "createdAt": "2026-12-10T12:00:00Z"},
+        ])
+
+    asyncio.run(save_incomplete_rows())
+    group = _one(db, "MT-INCOMPLETE-PDF")
+    submitted = next(row for row in group["submitted"] if row["studentId"] == "UMP0201")
+    assert submitted["answerSheetUrl"] == ""
+    missing = next(row for row in group["notSubmitted"] if row["studentId"] == "UMP0202")
+    assert missing["answerUploadedAt"] is None
+    assert missing["answerSheetUrl"] == ""
+
+
 # --------------------------------------------------------------------------- #
 # finished tests are bucketed apart from live ones (owner, 14-Dec-2026)
 # --------------------------------------------------------------------------- #

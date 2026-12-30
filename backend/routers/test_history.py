@@ -549,16 +549,22 @@ async def build_test_groups(db) -> list[dict]:
             if title_key:
                 tests_by_title.setdefault(title_key, []).append(doc)
     upload_meta: dict[tuple[str, str], dict] = {}
+    incomplete_upload_keys: set[tuple[str, str]] = set()
     if tests:
         # Answer-sheet documents can contain legacy inline base64 data. Fetch only
         # metadata here; pulling every PDF into the roster response made the whole
-        # submissions screen slow (or time out) as uploads accumulated.
+        # submissions screen slow (or time out) as uploads accumulated. A row without
+        # fileId cannot be retrieved by the answer-sheet endpoint and is not proof of
+        # an uploaded sheet; remember it so a stale client URL is not resurrected below.
         async for file_doc in db[ANSWER_SHEET_FILES].find(
             {"testId": {"$in": list(tests)}},
             {"_id": 0, "fileId": 1, "studentId": 1, "testId": 1,
              "createdAt": 1, "filename": 1, "mimeType": 1},
         ):
             key = (_clean_sid(file_doc.get("testId")), _clean_sid(file_doc.get("studentId")))
+            if not str(file_doc.get("fileId") or "").strip():
+                incomplete_upload_keys.add(key)
+                continue
             previous = upload_meta.get(key)
             if not previous or str(file_doc.get("createdAt") or "") > str(previous.get("createdAt") or ""):
                 upload_meta[key] = file_doc
@@ -710,16 +716,18 @@ async def build_test_groups(db) -> list[dict]:
         uploaded_only: list[dict] = []
         still_missing: list[dict] = []
         for row in missing:
-            upload_record = upload_meta.get((_clean_sid(g.get("testId")), row["studentId"]))
+            upload_key = (_clean_sid(g.get("testId")), row["studentId"])
+            upload_record = upload_meta.get(upload_key)
             row["answerUploadedAt"] = upload_record.get("createdAt") if upload_record else None
             row["answerSheetUrl"] = (f"/api/student-tests/answer-sheet/{upload_record['fileId']}"
                                       if upload_record and upload_record.get("fileId") else "")
             row["answerSheetName"] = upload_record.get("filename") if upload_record else ""
-            row["lateUploadOpen"] = (_clean_sid(g.get("testId")), row["studentId"]) in open_unlocks
+            row["lateUploadOpen"] = upload_key in open_unlocks
             if upload_record:
                 # A saved answer PDF is a submission even before the student
                 # enters self-marks. Keep the row visible as marks-due, not in
-                # the audience's missing/notify/reopen list.
+                # the audience's missing/notify/reopen list. Incomplete metadata
+                # stays missing so the mentor can reopen the upload instead.
                 uploaded_only.append({
                     **row,
                     "attempts": 0,
@@ -742,11 +750,18 @@ async def build_test_groups(db) -> list[dict]:
         for sid, row in by_sid.items():
             attempts = sorted(row["entries"], key=lambda d: str(d.get("at") or ""), reverse=True)
             best = next((a for a in attempts if a.get("scorePct") is not None), attempts[0])
-            upload_record = upload_meta.get((_clean_sid(g.get("testId")), sid)) or {}
-            answer_sheet_url = (
-                f"/api/student-tests/answer-sheet/{upload_record['fileId']}"
-                if upload_record.get("fileId") else str(best.get("answerUrl") or "").strip()
-            )
+            upload_key = (_clean_sid(g.get("testId")), sid)
+            upload_record = upload_meta.get(upload_key) or {}
+            if upload_record.get("fileId"):
+                answer_sheet_url = f"/api/student-tests/answer-sheet/{upload_record['fileId']}"
+            elif upload_key in incomplete_upload_keys:
+                # Do not turn a client-supplied legacy URL into a substitute for
+                # an incomplete server upload record.
+                answer_sheet_url = ""
+            else:
+                # Preserve links from genuinely legacy history rows that predate
+                # answer_sheet_files; this does not grant submission authorization.
+                answer_sheet_url = str(best.get("answerUrl") or "").strip()
             submitted.append({
                 "studentId": sid,
                 "studentName": row["studentName"],

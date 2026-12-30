@@ -51,6 +51,16 @@ test("APK sends test ID to protected backend and follows backend upload permissi
   assert.match(screen, /const uploadOpen = answerUploaded \? meta\?\.answerUploadAllowed === true : meta\?\.answerUploadAllowed !== false/);
   assert.match(screen, /\{uploadOpen \? \(/);
   assert.match(screen, /Uploads are closed for this test/);
+  assert.match(
+    screen,
+    /const answerUploaded = meta\?\.answerSheetUploaded === true \|\| Boolean\(meta\?\.uploadedAnswerUrl\);/,
+  );
+  assert.match(screen, /const marksOpen = meta\?\.marksSubmissionAllowed === true;/);
+  assert.match(screen, /const refreshed = await refreshMeta\(\);/);
+  assert.doesNotMatch(screen, /setUploadedUrl\(url\)/);
+  assert.doesNotMatch(screen, /answerUrl: uploadedUrl/);
+  assert.match(service, /answerUrl: res\?\.answerUrl \|\| ''/);
+  assert.doesNotMatch(service, /\.\.\.\(opts\.answerUrl/);
 });
 
 test("APK OTA applies and verifies the protected upload patch before publishing", async () => {
@@ -64,4 +74,14 @@ test("APK OTA applies and verifies the protected upload patch before publishing"
   assert.ok(publishStep > patchStep, "the patch must run before the EAS publish");
   assert.match(workflow, /node --test .*enforce-test-upload-window\.test\.mjs/);
   assert.match(workflow, /node --check lib\/answer-upload\.js/);
+
+  const recoveryPath = fileURLToPath(
+    new URL("../../.github/workflows/deploy-student-gateway-recovery.yml", import.meta.url),
+  );
+  const recovery = await read(recoveryPath);
+  assert.doesNotMatch(recovery, /continue-on-error:\s*true/);
+  assert.doesNotMatch(recovery, /npm run typecheck\s*\|\|\s*true/);
+  assert.doesNotMatch(recovery, /ota-preflight\.cjs --publish\s*\|\|\s*true/);
+  assert.match(recovery, /npm run typecheck/);
+  assert.match(recovery, /node tools\/ota-preflight\.cjs --publish/);
 });
