@@ -21,6 +21,7 @@ from fastapi import HTTPException
 import push as push_service
 from db import (
     ANALYTICS_TEST_HISTORY,
+    ANSWER_SHEET_FILES,
     DEVICE_TOKENS,
     DASHBOARD_SHARED,
     MENTOR_TESTS,
@@ -100,6 +101,7 @@ async def _clear_board(db):
     await db[MENTOR_TESTS].delete_many({"testId": {"$in": TEST_IDS}})
     await db[STUDENT_ACCESS_EVENTS].delete_many({"studentId": {"$in": ids}})
     await db[ANALYTICS_TEST_HISTORY].delete_many({"studentId": {"$in": ids}})
+    await db[ANSWER_SHEET_FILES].delete_many({"studentId": {"$in": ids}})
     await db[DEVICE_TOKENS].delete_many({"studentId": {"$in": ids}})
     await db[DASHBOARD_SHARED].delete_many({"_id": "shared"})
 
@@ -234,6 +236,15 @@ def test_paper_endpoint_explains_when_a_published_paper_test_has_no_attachment(c
 
 
 def test_granted_time_is_tagged_so_late_is_not_read_as_on_time(client, board, logged_in):
+    # Paper marks require a real stored sheet even inside a makeup window.
+    _run(board[ANSWER_SHEET_FILES].insert_one({
+        "fileId": "AS-makeup-open",
+        "studentId": SID_MAKEUP,
+        "testId": TEST_ID,
+        "filename": "makeup-answers.pdf",
+        "createdAt": _iso(NOW - timedelta(hours=1)),
+        "uploadWindowState": "open",
+    }))
     submit = client.post("/api/student-tests/submit", json={
         "studentId": SID_MAKEUP, "password": "x", "testId": TEST_ID,
         "selfMarks": 1, "remarks": "checked with the scheme", "answerUrl": "",

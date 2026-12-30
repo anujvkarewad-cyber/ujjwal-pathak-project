@@ -329,54 +329,6 @@ async def _latest_answer_upload(db, student_id: str, test_id: str) -> dict | Non
     return None
 
 
-def _answer_uploaded_during_open_window(upload: dict | None, view: dict) -> bool:
-    """Whether the server recorded an answer-sheet upload while the window was open.
-
-    New uploads persist ``uploadWindowState`` because the window may close before
-    the student enters marks. Older rows predate that field, so their server-side
-    ``createdAt`` timestamp is checked against the same effective window. A URL or
-    timestamp supplied by a browser is never used as proof of an on-time upload.
-    """
-    if not upload or not str(upload.get("fileId") or "").strip():
-        # A metadata row without a retrievable server file is not proof of an
-        # answer-sheet submission. In particular, never let a browser-supplied
-        # Drive URL fill that gap.
-        return False
-    recorded_state = upload.get("uploadWindowState")
-    if recorded_state in {"open", "upcoming", "closed"}:
-        return recorded_state == "open"
-
-    created_at = upload.get("createdAt")
-    try:
-        if isinstance(created_at, datetime):
-            stamp = created_at if created_at.tzinfo else created_at.replace(tzinfo=timezone.utc)
-        elif isinstance(created_at, (int, float)) and not isinstance(created_at, bool):
-            # Accept epoch milliseconds and the epoch seconds used by some old rows.
-            epoch_ms = float(created_at)
-            if epoch_ms < 10_000_000_000:
-                epoch_ms *= 1000
-            stamp = datetime.fromtimestamp(epoch_ms / 1000, tz=timezone.utc)
-        else:
-            text = str(created_at or "").strip()
-            if not text:
-                return False
-            if text.lstrip("-").isdigit():
-                epoch_ms = float(text)
-                if epoch_ms < 10_000_000_000:
-                    epoch_ms *= 1000
-                stamp = datetime.fromtimestamp(epoch_ms / 1000, tz=timezone.utc)
-            else:
-                stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
-                if stamp.tzinfo is None:
-                    # Upload records written by this backend are UTC. Do not apply
-                    # the mentor window's IST default to a naive upload timestamp.
-                    stamp = stamp.replace(tzinfo=timezone.utc)
-        return window_state(view, int(stamp.timestamp() * 1000)) == "open"
-    except (TypeError, ValueError, OverflowError, OSError):
-        # Bad legacy metadata must never become proof of an on-time submission.
-        return False
-
-
 async def _candidates(db, test: dict) -> list[dict]:
     """Published questions for the test's subject/chapters."""
     query: dict = {"status": {"$in": list(APPROVED_SET)}}
@@ -445,18 +397,15 @@ async def list_tests(body: StudentLogin):
             and upload
             and upload.get("fileId")
         )
-        on_time_submission_allowed = bool(
-            is_paper_test
-            and state == "closed"
-            and _answer_uploaded_during_open_window(upload, view)
-        )
         answer_upload_allowed = bool(
             is_paper_test and not upload and (state == "open" or late_upload_allowed)
         )
+        # An on-time upload does not extend the marks deadline. Only the
+        # student's effective open window or an explicit mentor reopen grants it.
         marks_submission_allowed = bool(
             is_paper_test
             and upload
-            and (state == "open" or on_time_submission_allowed or late_submission_allowed)
+            and (state == "open" or late_submission_allowed)
         )
         upload_url = (
             f"/api/student-tests/answer-sheet/{upload['fileId']}"
@@ -483,7 +432,7 @@ async def list_tests(body: StudentLogin):
             "hasAnswerSheet": bool(test.get("answer_sheet_url") or test.get("answer_sheet_text")),
             "hasMarkingScheme": bool(test.get("marking_scheme")),
             "hasPaper": bool(test.get("paper_url")),
-            "status": "open" if (late_upload_allowed or late_submission_allowed or on_time_submission_allowed) else state,
+            "status": "open" if (late_upload_allowed or late_submission_allowed) else state,
             "lateUploadAllowed": late_upload_allowed,
             "lateSubmissionAllowed": late_submission_allowed,
             "answerUploadAllowed": answer_upload_allowed,
@@ -602,22 +551,13 @@ async def paper(body: PaperRequest):
         and answer_upload
         and answer_upload.get("fileId")
     )
-    on_time_submission_allowed = bool(
-        is_paper_test
-        and state == "closed"
-        and _answer_uploaded_during_open_window(answer_upload, view)
-    )
-    late_access_allowed = late_upload_allowed or late_submission_allowed
-    marks_access_allowed = late_access_allowed or on_time_submission_allowed
+    paper_access_allowed = late_upload_allowed or late_submission_allowed
     marks_submission_allowed = bool(
-        answer_upload and (state == "open" or on_time_submission_allowed or late_submission_allowed)
+        answer_upload and (state == "open" or late_submission_allowed)
     )
-    # A closed window stops SUBMISSIONS, not the paper itself. The student is still owed
-    # the question paper to read/practise after the deadline (owner, 14-Dec-2026) - the
-    # closed test stays in the list on purpose, and hiding its paper left that entry
-    # opening a 409 wall. `readOnly` tells the client this is a closed-window read so it
-    # can render the paper without an attempt form; /submit still refuses unless an
-    # on-time upload or an explicit mentor reopen permits the paper marks step.
+    # A closed window stops marks submissions, not the paper itself. The student
+    # is still owed the question paper to read/practise after the deadline. Only
+    # an explicit mentor reopen can permit the paper/marks flow after closure.
 
     if is_paper_test:
         if not str(test.get("paper_url") or "").strip():
@@ -646,7 +586,7 @@ async def paper(body: PaperRequest):
             "answerSheetText": test.get("answer_sheet_text") or "",
             "markingScheme": test.get("marking_scheme") or "",
             "markingSchemeUrl": direct_download_url(test.get("marking_scheme_url") or ""),
-            "status": "open" if marks_access_allowed else state,
+            "status": "open" if paper_access_allowed else state,
             "lateUploadAllowed": late_upload_allowed,
             "lateSubmissionAllowed": late_submission_allowed,
             "answerUploadAllowed": not answer_upload and (state == "open" or late_upload_allowed),
@@ -663,7 +603,7 @@ async def paper(body: PaperRequest):
             ),
             # A one-time reopened upload keeps its paper/marks flow available
             # after upload so the student can still enter self-evaluation marks.
-            "readOnly": state == "closed" and not marks_access_allowed,
+            "readOnly": state == "closed" and not paper_access_allowed,
         }
         return {
             "ok": True,
@@ -721,22 +661,26 @@ async def submit(body: SubmitRequest):
     student_view = access_lib.shifted_view(test, makeup_minutes)
     state = window_state(student_view, now_ms)
     late_paper_submission_allowed = False
-    on_time_paper_submission_allowed = False
-    if kind == "paper-test" and state == "closed":
-        late_unlock = await _late_upload_unlock(db, sid, body.testId, include_submitted=True)
+    uploaded_sheet = None
+    if kind == "paper-test":
         uploaded_sheet = await _latest_answer_upload(db, sid, body.testId)
-        on_time_paper_submission_allowed = bool(
-            _answer_uploaded_during_open_window(uploaded_sheet, student_view)
-        )
-        late_paper_submission_allowed = bool(
-            late_unlock
-            and late_unlock.get("status") in {"open", "submitted"}
-            and uploaded_sheet
-            and uploaded_sheet.get("fileId")
-        )
-    if state != "open" and not (on_time_paper_submission_allowed or late_paper_submission_allowed):
+        if state == "closed":
+            late_unlock = await _late_upload_unlock(db, sid, body.testId, include_submitted=True)
+            late_paper_submission_allowed = bool(
+                late_unlock
+                and late_unlock.get("status") in {"open", "submitted"}
+                and uploaded_sheet
+                and uploaded_sheet.get("fileId")
+            )
+    if state != "open" and not late_paper_submission_allowed:
         detail = "Is test ki window abhi shuru nahi hui" if state == "upcoming" else "Is test ki window band ho gayi; ab submission nahi ho sakta"
         raise HTTPException(status_code=409, detail=detail)
+    if kind == "paper-test" and (
+        not uploaded_sheet or not str(uploaded_sheet.get("fileId") or "").strip()
+    ):
+        # A browser-supplied URL is not an answer-sheet upload. Paper marks need
+        # a retrievable server record even while the regular window is open.
+        raise HTTPException(status_code=409, detail="Upload an answer sheet before submitting marks")
     makeup_attempt = (bool(makeup_minutes) and window_state(test, now_ms) == "closed") or late_paper_submission_allowed
     timer_session = await db["student_test_sessions"].find_one({"studentId": sid, "testId": body.testId})
     elapsed_seconds = 0
@@ -746,15 +690,12 @@ async def submit(body: SubmitRequest):
 
     if kind == "paper-test":
         # Self-evaluation: student ke bataye marks hi final maane jaate hain.
-        uploaded_sheet = await _latest_answer_upload(db, sid, body.testId)
+        # The server-recorded file is authoritative; never substitute a caller URL.
         uploaded_url = (
             f"/api/student-tests/answer-sheet/{uploaded_sheet['fileId']}"
             if uploaded_sheet and uploaded_sheet.get("fileId") else ""
         )
-        # The server-recorded file is authoritative. The legacy open-window
-        # fallback is only for a submission with no stored sheet; a client URL
-        # can never replace the saved sheet or prove a closed-window submission.
-        result = paper_submission(test, body.selfMarks, body.remarks, uploaded_url or body.answerUrl)
+        result = paper_submission(test, body.selfMarks, body.remarks, uploaded_url)
         if result.get("error"):
             raise HTTPException(status_code=422, detail=result["error"])
         history = {
@@ -897,10 +838,9 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
     shared, Mongo-backed chunk staging endpoint.
 
     The file is stored in MongoDB (``answer_sheet_files``) and a retrieval URL
-    is returned. The server also records whether this upload arrived in the
-    open window, so marks can remain available after the deadline. The student
-    later enters marks through ``/api/student-tests/submit``; the server uses
-    this recorded file URL rather than trusting a caller-supplied link.
+    is returned. The server also records the upload window for audit. Marks are
+    authorized only while the effective window is open or through an explicit
+    mentor reopen; the server uses the recorded file URL, never a caller link.
     """
     sid = body.studentId.strip().upper()
     await _validate_existing_student_login(sid, body.password)
@@ -942,15 +882,12 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
             f"/api/student-tests/answer-sheet/{existing_upload['fileId']}"
             if existing_upload.get("fileId") else ""
         )
-        on_time_upload = state == "closed" and _answer_uploaded_during_open_window(existing_upload, view)
         marks_allowed = bool(
             state == "open"
             or (
                 state == "closed"
-                and (
-                    on_time_upload
-                    or (unlock and unlock.get("status") in {"open", "submitted"})
-                )
+                and unlock
+                and unlock.get("status") in {"open", "submitted"}
             )
         )
         return {
@@ -1008,9 +945,8 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
                 "mimeType": mime,
                 "size": len(file_bytes),
                 "createdAt": uploaded_at,
-                # Captured on the server at upload time. Marks remain allowed
-                # after the deadline only for a sheet received in this open
-                # window; a late sheet still needs the mentor's unlock below.
+                # Audit the server-observed window without extending the marks
+                # deadline; a late sheet still needs the mentor's unlock below.
                 "uploadWindowState": state,
             },
             "$unset": {"data": ""},
