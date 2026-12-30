@@ -313,9 +313,20 @@ async def _late_upload_unlock(
 
 
 async def _latest_answer_upload(db, student_id: str, test_id: str) -> dict | None:
-    return await db[ANSWER_SHEET_FILES].find_one(
-        {"studentId": student_id, "testId": test_id}, sort=[("createdAt", -1)]
-    )
+    """Return the newest sheet with a server-retrievable file identifier.
+
+    Some interrupted/legacy writes can leave metadata without ``fileId``.  That
+    row is not an uploaded answer sheet: it has no URL the retrieval endpoint can
+    serve, and must not make an otherwise closed-window submission look valid.
+    Keep looking so an older valid sheet is not hidden by a broken newer row.
+    """
+    cursor = db[ANSWER_SHEET_FILES].find(
+        {"studentId": student_id, "testId": test_id}
+    ).sort([("createdAt", -1)])
+    async for upload in cursor:
+        if str(upload.get("fileId") or "").strip():
+            return upload
+    return None
 
 
 def _answer_uploaded_during_open_window(upload: dict | None, view: dict) -> bool:
@@ -326,7 +337,10 @@ def _answer_uploaded_during_open_window(upload: dict | None, view: dict) -> bool
     ``createdAt`` timestamp is checked against the same effective window. A URL or
     timestamp supplied by a browser is never used as proof of an on-time upload.
     """
-    if not upload:
+    if not upload or not str(upload.get("fileId") or "").strip():
+        # A metadata row without a retrievable server file is not proof of an
+        # answer-sheet submission. In particular, never let a browser-supplied
+        # Drive URL fill that gap.
         return False
     recorded_state = upload.get("uploadWindowState")
     if recorded_state in {"open", "upcoming", "closed"}:
@@ -424,7 +438,12 @@ async def list_tests(body: StudentLogin):
         is_paper_test = (test.get("kind") or "mcq-test") == "paper-test"
         late_upload_allowed = bool(is_paper_test and unlock and unlock.get("status") == "open" and not upload)
         late_submission_allowed = bool(
-            is_paper_test and state == "closed" and unlock and unlock.get("status") in {"open", "submitted"} and upload
+            is_paper_test
+            and state == "closed"
+            and unlock
+            and unlock.get("status") in {"open", "submitted"}
+            and upload
+            and upload.get("fileId")
         )
         on_time_submission_allowed = bool(
             is_paper_test
@@ -576,7 +595,12 @@ async def paper(body: PaperRequest):
         is_paper_test and state == "closed" and late_unlock and late_unlock.get("status") == "open" and not answer_upload
     )
     late_submission_allowed = bool(
-        is_paper_test and state == "closed" and late_unlock and late_unlock.get("status") in {"open", "submitted"} and answer_upload
+        is_paper_test
+        and state == "closed"
+        and late_unlock
+        and late_unlock.get("status") in {"open", "submitted"}
+        and answer_upload
+        and answer_upload.get("fileId")
     )
     on_time_submission_allowed = bool(
         is_paper_test
@@ -705,7 +729,10 @@ async def submit(body: SubmitRequest):
             _answer_uploaded_during_open_window(uploaded_sheet, student_view)
         )
         late_paper_submission_allowed = bool(
-            late_unlock and late_unlock.get("status") in {"open", "submitted"} and uploaded_sheet
+            late_unlock
+            and late_unlock.get("status") in {"open", "submitted"}
+            and uploaded_sheet
+            and uploaded_sheet.get("fileId")
         )
     if state != "open" and not (on_time_paper_submission_allowed or late_paper_submission_allowed):
         detail = "Is test ki window abhi shuru nahi hui" if state == "upcoming" else "Is test ki window band ho gayi; ab submission nahi ho sakta"
@@ -724,7 +751,10 @@ async def submit(body: SubmitRequest):
             f"/api/student-tests/answer-sheet/{uploaded_sheet['fileId']}"
             if uploaded_sheet and uploaded_sheet.get("fileId") else ""
         )
-        result = paper_submission(test, body.selfMarks, body.remarks, body.answerUrl or uploaded_url)
+        # The server-recorded file is authoritative. The legacy open-window
+        # fallback is only for a submission with no stored sheet; a client URL
+        # can never replace the saved sheet or prove a closed-window submission.
+        result = paper_submission(test, body.selfMarks, body.remarks, uploaded_url or body.answerUrl)
         if result.get("error"):
             raise HTTPException(status_code=422, detail=result["error"])
         history = {
@@ -869,8 +899,8 @@ async def upload_answer_sheet(body: AnswerSheetUpload):
     The file is stored in MongoDB (``answer_sheet_files``) and a retrieval URL
     is returned. The server also records whether this upload arrived in the
     open window, so marks can remain available after the deadline. The student
-    later passes that URL as ``answerUrl`` to ``/api/student-tests/submit``
-    (paper-test self-evaluation flow).
+    later enters marks through ``/api/student-tests/submit``; the server uses
+    this recorded file URL rather than trusting a caller-supplied link.
     """
     sid = body.studentId.strip().upper()
     await _validate_existing_student_login(sid, body.password)

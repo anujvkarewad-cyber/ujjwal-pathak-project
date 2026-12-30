@@ -398,3 +398,138 @@ await editOneOf(
     "const url = await uploadAnswerSheet({ testId, base64, mimeType: mime, filename: name });",
   ]],
 );
+
+// A Drive URL returned by the legacy transport is not a submission record. Keep
+// the native screen server-driven: refresh must replace (not merge with) local
+// state, and a newly uploaded sheet is shown only after the backend confirms it.
+await edit("mobile/src/screens/MentorTestScreen.tsx", [
+  [
+    "mobile refresh uses only authoritative upload state",
+    `  /** Best-effort re-sync with the server after an upload/marks submit.
+   *  Local state already reflects the action; a failed refresh never rolls it back. */
+  const refreshMeta = async () => {
+    try {
+      const m = await getPaperMeta(testId);
+      setMeta(m);
+      if (m.previousEvaluation) setEvaluated(m.previousEvaluation);
+      if (m.uploadedAnswerUrl) setUploadedUrl((current) => current || m.uploadedAnswerUrl || '');
+      if (m.selfMarksSubmitted && !m.previousEvaluation) {
+        setSelfSubmitted((current) => current || { marks: m.selfMarks, remarks: m.selfRemarks });
+      }
+    } catch {
+      /* keep the locally confirmed state */
+    }
+  };`,
+    `  /** Re-sync with the server after an upload/marks submit.
+   *  Only a server response can establish or clear the saved sheet. */
+  const refreshMeta = async () => {
+    try {
+      const m = await getPaperMeta(testId);
+      setMeta(m);
+      if (m.previousEvaluation) setEvaluated(m.previousEvaluation);
+      // Replace, rather than merge with, any local value. A stale Drive URL
+      // must never survive a server response that has no saved upload.
+      setUploadedUrl(m.uploadedAnswerUrl || '');
+      if (m.selfMarksSubmitted && !m.previousEvaluation) {
+        setSelfSubmitted((current) => current || { marks: m.selfMarks, remarks: m.selfRemarks });
+      }
+      return m;
+    } catch {
+      // Keep the last server-confirmed state; never promote a local URL.
+      return null;
+    }
+  };`,
+  ],
+  [
+    "mobile uploaded state requires a server record",
+    "  const answerUploaded = Boolean(uploadedUrl) || meta?.answerSheetUploaded === true;",
+    "  const answerUploaded = meta?.answerSheetUploaded === true || Boolean(meta?.uploadedAnswerUrl);",
+  ],
+  [
+    "mobile marks documentation requires explicit backend permission",
+    `  // Upload status and marks permissions are separate gates:
+  //  - upload re-opens only on an explicit answerUploadAllowed (late reopen);
+  //  - marks open on explicit permission, or legacy unlock (uploaded/submitted/evaluated).`,
+    `  // Upload status and marks permissions are separate gates:
+  //  - upload re-opens only on an explicit answerUploadAllowed (late reopen);
+  //  - marks open only when the backend explicitly allows marks submission.`,
+  ],
+  [
+    "mobile marks require explicit backend permission",
+    `  const marksOpen =
+    meta?.marksSubmissionAllowed !== false &&
+    (meta?.marksSubmissionAllowed === true || answerUploaded || Boolean(selfSubmitted) || Boolean(evaluated));`,
+    "  const marksOpen = meta?.marksSubmissionAllowed === true;",
+  ],
+  [
+    "mobile upload waits for authoritative confirmation",
+    `      const url = await uploadAnswerSheet({ testId, base64, mimeType: mime, filename: name });
+      setUploadedUrl(url);
+      // Pull the authoritative upload status/permissions from the server so
+      // the form state (uploaded, late-reopen, filename) matches the backend.
+      void refreshMeta();`,
+    `      await uploadAnswerSheet({ testId, base64, mimeType: mime, filename: name });
+      const refreshed = await refreshMeta();
+      if (!refreshed || (!refreshed.answerSheetUploaded && !refreshed.uploadedAnswerUrl)) {
+        throw new Error('Upload was not confirmed on the server. Keep the original file and try again.');
+      }`,
+  ],
+  [
+    "mobile marks submission omits local answer URL",
+    "      await submitSelfMarks({ testId, selfMarks: marks, remarks, answerUrl: uploadedUrl || undefined });",
+    "      await submitSelfMarks({ testId, selfMarks: marks, remarks });",
+  ],
+]);
+
+// The submit service must not forward a caller-supplied link either. The backend
+// resolves the saved upload, and the optional mentor sheet-row record uses the
+// URL returned by that authoritative submit response.
+await edit("mobile/src/services/mentorTests.ts", [
+  [
+    "mobile submit documents ignored legacy URL",
+    "  /** Optional — the backend can resolve the link from the saved upload itself. */",
+    "  /** Legacy input is ignored; the backend resolves the saved upload itself. */",
+  ],
+  [
+    "mobile submit does not forward caller URL",
+    `    // Only attach a link we actually have; never send an empty string that
+    // could overwrite the server-side saved upload reference.
+    ...(opts.answerUrl && opts.answerUrl.trim() ? { answerUrl: opts.answerUrl } : {}),`,
+    `    // The backend resolves the saved upload itself. Caller-supplied links are
+    // deliberately ignored: they are not proof of a backend-recorded sheet.`,
+  ],
+  [
+    "mobile mentor record uses server submit URL",
+    "          answerUrl: opts.answerUrl || '',",
+    "          answerUrl: res?.answerUrl || '',",
+  ],
+]);
+
+// Keep the mobile contract tests aligned with the fail-closed behavior.
+await edit("mobile/test/student-test-upload-status.test.cjs", [
+  [
+    "mobile contract rejects caller URL forwarding",
+    "  assert.equal(again.body.answerUrl, 'https://drive.google.com/file/d/STUDENT-SHEET/view');",
+    "  assert.equal('answerUrl' in again.body, false, 'a client-supplied link is not submission proof');",
+  ],
+  [
+    "mobile contract requires server upload state",
+    String.raw`  assert.match(source, /const answerUploaded = Boolean\(uploadedUrl\) \|\| meta\?\.answerSheetUploaded === true;/);`,
+    String.raw`  assert.match(source, /const answerUploaded = meta\?\.answerSheetUploaded === true \|\| Boolean\(meta\?\.uploadedAnswerUrl\);/);`,
+  ],
+  [
+    "mobile contract requires explicit marks permission",
+    String.raw`  assert.match(source, /meta\?\.marksSubmissionAllowed !== false/);`,
+    String.raw`  assert.match(source, /const marksOpen = meta\?\.marksSubmissionAllowed === true;/);`,
+  ],
+  [
+    "mobile contract removes legacy marks fallback",
+    String.raw`  assert.match(source, /meta\?\.marksSubmissionAllowed === true \|\| answerUploaded/);`,
+    String.raw`  assert.doesNotMatch(source, /meta\?\.marksSubmissionAllowed !== false/);`,
+  ],
+  [
+    "mobile contract omits answer URL from screen submit",
+    String.raw`  assert.match(source, /answerUrl: uploadedUrl \|\| undefined/);`,
+    String.raw`  assert.match(source, /await submitSelfMarks\(\{ testId, selfMarks: marks, remarks \}\);/);`,
+  ],
+]);

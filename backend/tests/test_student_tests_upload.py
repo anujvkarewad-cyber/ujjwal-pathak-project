@@ -197,6 +197,8 @@ def test_on_time_upload_keeps_marks_submission_open_after_window_closes(client, 
     marked = client.post("/api/student-tests/submit", json={
         "studentId": student_id, "password": "test-pass-123", "testId": test_id,
         "selfMarks": 84, "remarks": "checked after the window closed",
+        # A client URL must not replace the backend-recorded sheet.
+        "answerUrl": "https://example.invalid/not-the-recorded-sheet.pdf",
     })
     assert marked.status_code == 200, marked.text
     assert marked.json()["answerUrl"] == uploaded.json()["url"]
@@ -249,6 +251,76 @@ def test_legacy_on_time_upload_timestamp_keeps_marks_submission_open(client, men
     })
     assert marked.status_code == 200, marked.text
     assert marked.json()["answerUrl"] == "/api/student-tests/answer-sheet/AS-legacy-on-time"
+
+
+def test_closed_window_metadata_without_server_file_cannot_use_client_url(client, mentor_headers):
+    """A metadata row without a retrievable file is not submission proof."""
+    from db import ANSWER_SHEET_FILES
+
+    test_id = "PAPER-MISSING-FILE"
+    student_id = "UMP0015"
+    _seed_paper_test(test_id)
+    _seed_student(client, mentor_headers, student_id, "test-pass-123")
+
+    async def seed_closed_window_and_incomplete_upload():
+        db = get_db()
+        await db[MENTOR_TESTS].update_one(
+            {"testId": test_id},
+            {"$set": {
+                "window_start": "2026-01-01T00:00:00+00:00",
+                "window_end": "2026-01-02T00:00:00+00:00",
+                "paper_url": "https://example.test/paper.pdf",
+            }},
+        )
+        await db[ANSWER_SHEET_FILES].insert_one({
+            "studentId": student_id,
+            "testId": test_id,
+            "filename": "missing-file.pdf",
+            "createdAt": "2026-01-01T12:00:00+00:00",
+            "uploadWindowState": "open",
+        })
+
+    asyncio.run(seed_closed_window_and_incomplete_upload())
+    marked = client.post("/api/student-tests/submit", json={
+        "studentId": student_id, "password": "test-pass-123", "testId": test_id,
+        "selfMarks": 70, "remarks": "must not use a client URL",
+        "answerUrl": "https://example.invalid/client-supplied-sheet.pdf",
+    })
+    assert marked.status_code == 409, marked.text
+
+    login = {"studentId": student_id, "password": "test-pass-123"}
+    listed = client.post("/api/student-tests/list", json=login)
+    listed_test = next(item for item in listed.json()["tests"] if item["testId"] == test_id)
+    assert listed_test["answerSheetUploaded"] is False
+    assert listed_test["attempted"] is False
+    assert listed_test["marksSubmissionAllowed"] is False
+    paper = client.post("/api/student-tests/paper", json={**login, "testId": test_id})
+    assert paper.status_code == 200, paper.text
+    assert paper.json()["test"]["answerSheetUploaded"] is False
+    assert paper.json()["test"]["marksSubmissionAllowed"] is False
+
+    payload = {
+        **login, "testId": test_id,
+        "base64": base64.b64encode(b"replacement sheet").decode(),
+        "mimeType": "application/pdf", "filename": "replacement.pdf",
+    }
+    rejected = client.post("/api/student-tests/upload", json=payload)
+    assert rejected.status_code == 409, rejected.text
+
+    # The mentor's explicit reopen still permits a real replacement upload and
+    # the resulting marks submission; incomplete metadata does not consume it.
+    from db import LATE_TEST_UPLOAD_UNLOCKS
+    asyncio.run(get_db()[LATE_TEST_UPLOAD_UNLOCKS].insert_one({
+        "studentId": student_id, "testId": test_id, "status": "open",
+    }))
+    accepted = client.post("/api/student-tests/upload", json=payload)
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["alreadyUploaded"] is False
+    marked_after_reopen = client.post("/api/student-tests/submit", json={
+        **login, "testId": test_id, "selfMarks": 70, "remarks": "reopened",
+    })
+    assert marked_after_reopen.status_code == 200, marked_after_reopen.text
+    assert marked_after_reopen.json()["answerUrl"] == accepted.json()["url"]
 
 
 def test_late_upload_without_reopen_does_not_unlock_marks(client, mentor_headers):
